@@ -25,3 +25,19 @@ Public docs, tests, and configuration SHALL NOT contain a user's private draftin
 #### Scenario: Private consumer links outward
 - **WHEN** a private issue adopts the capability
 - **THEN** it links to the public specification by its public URL.
+
+### Requirement: Privacy scan uses an out-of-band private name
+
+The public privacy test SHALL scan for a synthetic fixture name, token shapes, and credential-bearing URLs. It SHALL accept the real private name only from an untracked mode-600 file or an environment variable, and SHALL NOT embed the real name in a tracked test or public file.
+
+#### Scenario: Real name is supplied out of band
+- **WHEN** the privacy scan runs with the real name from an untracked mode-600 file or environment variable
+- **THEN** the scan checks for it without writing it to a tracked file or stdout.
+
+#### Scenario: Real name is not supplied
+- **WHEN** no out-of-band real name is available
+- **THEN** the scan checks the synthetic fixture, token shapes, and credential URLs and reports the real-name check as skipped.
+
+#### Scenario: Test source contains the real name
+- **WHEN** a tracked test file contains the real private name
+- **THEN** the privacy scan fails.

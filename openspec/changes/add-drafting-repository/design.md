@@ -36,7 +36,7 @@ A new `.devcontainer/bin/drafting` owns config parsing, resolution, privacy, and
 
 ### Decision: `.devcontainer/drafting.json`, untracked, mode 600
 
-The real config lives at `.devcontainer/drafting.json`. A tracked `.devcontainer/drafting.example.json` carries placeholders only. `DRAFTING_CONFIG` selects a different file; it does not change precedence.
+The real config lives at `.devcontainer/drafting.json`. A tracked `.devcontainer/drafting.example.json` carries placeholders only. `DRAFTING_CONFIG` selects a different file; it does not change precedence. Every config source, including the one `DRAFTING_CONFIG` selects, is mode 600 and git-ignored, and the helper refuses a tracked or unignored config file.
 
 **Why:** `.devcontainer/` is environment configuration, not the shared control plane. The private repository name must not be copied with `.opencode/`.
 
@@ -85,13 +85,13 @@ The real config is JSON with these keys. Unknown keys are errors.
 
 ### Decision: `repo visibility` reuses existing auth and prints no token
 
-`repo visibility <slug>` calls the GitHub API through the helper's existing auth selection, prints `private`, `public`, or `unknown`, and exits 0 for private and 3 for public/unknown. It never prints the token. An invalid slug exits 2. GitHub Enterprise support derives the host from `GITHUB_SERVER_URL`; only github.com is covered by the hermetic test.
+`repo visibility <slug>` calls the GitHub API through the helper's existing auth selection, prints `private`, `public`, or `unknown`, and exits 0 for private and 3 for public/unknown. It never prints the token. Stdout is only the visibility word, errors are redacted, shell tracing is disabled, and the API host must match the configured GitHub server and the auth host before a token is sent. An invalid slug exits 2. GitHub Enterprise support derives the host from `GITHUB_SERVER_URL`; only github.com is covered by the hermetic test.
 
 **Why:** Duplicating token selection in a second helper invites drift. A narrow additive subcommand keeps the auth path tested once.
 
 ### Decision: Fallback at the project root, ignored in two places
 
-`host-init.sh` creates `<project>/.drafting` with `umask 077` and mode 700, and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to `git rev-parse --git-path info/exclude` idempotently. The tracked `.gitignore` also carries `/.drafting/`, `/.devcontainer/drafting.json`, and `/.devcontainer/.drafting.lock` as a static guarantee. `host-init.sh` creates the fallback proactively; `use-local` and `ensure` create it on demand; both are idempotent. The helper refuses to create or write the fallback if `git check-ignore -q .drafting` fails.
+`host-init.sh` creates `<project>/.drafting` with `umask 077` and mode 700, and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to `git rev-parse --git-path info/exclude` idempotently. The tracked `.gitignore` also carries `/.drafting/`, `/.devcontainer/drafting.json`, and `/.devcontainer/.drafting.lock` as a static guarantee. `host-init.sh` creates the fallback proactively; `use-local` and `ensure` create it on demand; both are idempotent. The helper refuses to create or write the fallback if `git -C "$project_root" check-ignore -q .drafting` fails.
 
 **Why:** The local exclude protects clones and adopter projects without a tracked path; the tracked `.gitignore` protects this repository even if the host init did not run. Two layers are cheap and fail closed.
 
@@ -115,7 +115,7 @@ Only the root is required. `docs`, `specs` (default `openspec/specs`), `issues`,
 - **GitHub Enterprise visibility differs** → Derive the host from `GITHUB_SERVER_URL`; mark GHE unverified in the first change and cover it with a stub in tests.
 - **Config anchoring to the helper project root** → A clone must invoke its own helper; document the behavior. This is intentional so clones share one drafting root.
 - **Stale verification stamp** → `path` warns after seven days; `check --verify` forces a fresh privacy check. This is an accidental-leak guard, not a boundary against a local attacker who can edit the config.
-- **A public file accidentally gains the private name** → A static privacy assertion in `test/drafting-smoke.sh` scans the public artifacts for the fixture name and token shapes.
+- **A public file accidentally gains the private name** → A static privacy assertion scans for a synthetic fixture name, token shapes, and credential-bearing URLs; the real private name is supplied out of band from an untracked mode-600 file or environment variable and is never embedded in a tracked test. The test source itself is scanned for the real name.
 
 ## Migration Plan
 

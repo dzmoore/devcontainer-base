@@ -8,7 +8,7 @@ Resolves a user-owned private drafting repository, an explicit local directory, 
 
 ### Requirement: Configuration is layered and fails closed
 
-The helper SHALL resolve the drafting source from the CLI, then `DRAFTING_REPO`, then `.devcontainer/drafting.json`, then `<project>/.drafting`. An invalid CLI, environment, or config source SHALL fail without falling through to a less-private mode.
+The helper SHALL resolve the drafting source from the CLI, then `DRAFTING_REPO`, then `.devcontainer/drafting.json`, then `<project>/.drafting`. An invalid CLI, environment, or config source SHALL fail without falling through to a less-private mode. Every config source, including `DRAFTING_CONFIG`, SHALL be mode 600 and git-ignored. The helper SHALL refuse a tracked or unignored config file.
 
 #### Scenario: CLI overrides environment
 - **WHEN** the CLI names a repository and `DRAFTING_REPO` names a different one
@@ -17,6 +17,10 @@ The helper SHALL resolve the drafting source from the CLI, then `DRAFTING_REPO`,
 #### Scenario: Invalid config fails closed
 - **WHEN** `.devcontainer/drafting.json` is malformed or has an unknown key
 - **THEN** the helper exits 2 and does not use the fallback.
+
+#### Scenario: Tracked config is refused
+- **WHEN** `DRAFTING_CONFIG` points at a tracked or unignored file
+- **THEN** the helper exits 2 and writes nothing.
 
 ### Requirement: Remote repositories require private visibility
 
@@ -34,6 +38,30 @@ A remote drafting repository SHALL be named `<owner>/<name>`. The helper SHALL v
 - **WHEN** `repo visibility` reports `private`
 - **THEN** `drafting init` may clone and write the config.
 
+### Requirement: `repo visibility` never prints a token
+
+The `repo visibility` command SHALL reuse the existing auth selection, print only `private`, `public`, or `unknown` on stdout, and SHALL NOT print a token, auth header, or credential-bearing URL on stdout or stderr on success or failure. It SHALL NOT enable shell tracing. The API host SHALL match the configured GitHub server and the auth host before a token is sent.
+
+#### Scenario: Private visibility
+- **WHEN** the API reports a private repository
+- **THEN** stdout is `private`, exit 0, and no token appears.
+
+#### Scenario: Public or unknown visibility
+- **WHEN** the API reports public or cannot determine visibility
+- **THEN** stdout is `public` or `unknown`, exit 3, and no token appears.
+
+#### Scenario: Invalid slug
+- **WHEN** the slug is invalid
+- **THEN** exit 2 and no token appears.
+
+#### Scenario: API failure
+- **WHEN** the API call fails with an auth or network error
+- **THEN** stderr contains a redacted error, exit 3, and no token appears.
+
+#### Scenario: Mismatched server host
+- **WHEN** the configured GitHub server does not match the auth host
+- **THEN** the command exits 3 and sends no token.
+
 ### Requirement: Local mode is explicit and local-only
 
 A configured local path SHALL require `--local` and an absolute existing path. The helper SHALL label it `local-only` and SHALL NOT describe it as private.
@@ -48,7 +76,7 @@ A configured local path SHALL require `--local` and an absolute existing path. T
 
 ### Requirement: The fallback is local-only and git-ignored
 
-With no CLI, environment, or config source, the helper SHALL treat `<project>/.drafting` as the fallback root. `use-local` and `ensure` SHALL create it with mode 700 and warn that it is local-only, unbacked, and unsynced. `path` SHALL NOT create it. It SHALL refuse to create or write the fallback when `git check-ignore -q .drafting` fails.
+With no CLI, environment, or config source, the helper SHALL treat `<project>/.drafting` as the fallback root. `use-local` and `ensure` SHALL create it with mode 700 and warn that it is local-only, unbacked, and unsynced. `path` SHALL NOT create it. It SHALL refuse to create or write the fallback when `git -C "$project_root" check-ignore -q .drafting` fails.
 
 #### Scenario: No source selects an existing fallback
 - **WHEN** no drafting source is configured and `<project>/.drafting` exists
@@ -65,6 +93,10 @@ With no CLI, environment, or config source, the helper SHALL treat `<project>/.d
 #### Scenario: Unignored fallback is refused
 - **WHEN** `.drafting` is not ignored by Git
 - **THEN** the helper exits 1 and does not create or write it.
+
+#### Scenario: Ignore check is anchored to the project root
+- **WHEN** the helper runs from a subdirectory
+- **THEN** it checks the project-root `.drafting` ignore rule, not the subdirectory's.
 
 #### Scenario: Existing fallback data is preserved
 - **WHEN** the user configures a remote repository while `.drafting` contains data
@@ -84,7 +116,7 @@ With no CLI, environment, or config source, the helper SHALL treat `<project>/.d
 
 ### Requirement: Layout roots are conventional and optional
 
-The helper SHALL default `docs`, `specs`, `issues`, and `ledger` to `docs`, `openspec/specs`, `issues`, and `ledger`. The roots SHALL be configurable relative paths that cannot escape the drafting root. Missing roots SHALL warn rather than fail. The helper SHALL NOT require an `openspec/` root in the drafting repository.
+The helper SHALL default `docs`, `specs`, `issues`, and `ledger` to `docs`, `openspec/specs`, `issues`, and `ledger`. The roots SHALL be configurable relative paths that cannot escape the drafting root. Missing roots SHALL warn rather than fail. Each layout subpath SHALL resolve through `realpath` under the drafting root; a symlinked subpath that escapes the root SHALL exit 2. The helper SHALL NOT require an `openspec/` root in the drafting repository.
 
 #### Scenario: Layout override is honored
 - **WHEN** the config sets `layout.docs` to `documents`
@@ -96,6 +128,10 @@ The helper SHALL default `docs`, `specs`, `issues`, and `ledger` to `docs`, `ope
 
 #### Scenario: Escaping layout is rejected
 - **WHEN** a layout value contains `..` or resolves outside the drafting root
+- **THEN** the helper exits 2.
+
+#### Scenario: Symlinked layout subpath escapes
+- **WHEN** `docs` is a symlink that resolves outside the drafting root
 - **THEN** the helper exits 2.
 
 ### Requirement: CLI contract and exit codes

@@ -4,16 +4,16 @@
 
 - [ ] 1.1 Create `.devcontainer/bin/drafting` with `--help`, project-root resolution, the `.drafting/` fallback path, a local-only warning, and exit codes 2 and 4; verify `bash -n .devcontainer/bin/drafting` is clean.
 - [ ] 1.2 Add the `helper` and `fallback-path` cases to a new `test/drafting-smoke.sh`; verify the suite fails before 1.1 and passes after, including the absent-fallback exit 4.
-- [ ] 1.3 Make `host-init.sh` create `.drafting` mode 700 with `umask 077`, add `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to `git rev-parse --git-path info/exclude` idempotently, and add the same patterns to `.gitignore`; verify `bash test/drafting-smoke.sh fallback-ignore` and `bash -n .devcontainer/host-init.sh`.
+- [ ] 1.3 Make `host-init.sh` create `.drafting` mode 700 with `umask 077`, add `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to `git rev-parse --git-path info/exclude` idempotently, and add the same patterns to `.gitignore`; verify `bash test/drafting-smoke.sh fallback-ignore` and `bash -n .devcontainer/host-init.sh`; run the ignore check from a subdirectory.
 
 ## 2. Repository visibility
 
-- [ ] 2.1 Add `repo visibility <owner>/<name>` to `.devcontainer/bin/repo`, reusing `select_auth` and the GitHub API; print `private`, `public`, or `unknown`, exit 3 for public or unknown, exit 2 for an invalid slug, and never print a token; verify `bash test/drafting-smoke.sh repo-visibility` and the existing `repo clone` smoke path.
+- [ ] 2.1 Add `repo visibility <owner>/<name>` to `.devcontainer/bin/repo`, reusing `select_auth` and the GitHub API; print `private`, `public`, or `unknown`, exit 3 for public or unknown, exit 2 for an invalid slug, and never print a token; assert stdout and stderr contain no token on success and failure, assert no `set -x`, and verify a mismatched host sends no token; verify `bash test/drafting-smoke.sh repo-visibility` and the existing `repo clone` smoke path.
 
 ## 3. Configuration and precedence
 
 - [ ] 3.1 Add `.devcontainer/drafting.example.json` with the version, mode, repo, path, layout, visibility, and verified-at keys and placeholder values only; verify `bash test/drafting-smoke.sh example-config` and a scan for a real owner, repository, or token.
-- [ ] 3.2 Implement strict config parsing, `DRAFTING_CONFIG`, `DRAFTING_REPO` as a remote slug only, and precedence CLI > environment > config > fallback; malformed JSON, unknown keys, an invalid mode, a local path in `DRAFTING_REPO`, and `--repo` plus `--local` exit 2 and never fall through; verify `bash test/drafting-smoke.sh precedence invalid-config`.
+- [ ] 3.2 Implement strict config parsing, `DRAFTING_CONFIG`, `DRAFTING_REPO` as a remote slug only, and precedence CLI > environment > config > fallback; malformed JSON, unknown keys, an invalid mode, a local path in `DRAFTING_REPO`, and `--repo` plus `--local` exit 2 and never fall through; refuse a tracked or unignored `DRAFTING_CONFIG`; verify `bash test/drafting-smoke.sh precedence invalid-config`.
 
 ## 4. Local mode and switching
 
@@ -35,7 +35,7 @@
 
 ## 8. Safety, redaction, and concurrency
 
-- [ ] 8.1 Reject credential-bearing origins, symlinked roots, and layout values that contain `..` or escape the root; redact userinfo and token-shaped strings from all output; print only the host for a credential-bearing origin; verify `bash test/drafting-smoke.sh redaction credential-origin`.
+- [ ] 8.1 Reject credential-bearing origins, symlinked roots, a symlinked layout subpath, and layout values that contain `..` or escape the root; redact userinfo and token-shaped strings from all output; print only the host for a credential-bearing origin; verify `bash test/drafting-smoke.sh redaction credential-origin`.
 - [ ] 8.2 Record `verified_at`, warn from `path` when it is older than seven days, and make `check --verify` force a fresh visibility check; verify `bash test/drafting-smoke.sh stale-stamp`.
 - [ ] 8.3 Wrap `init`, `ensure`, and `use-local` in an `flock` on `.devcontainer/.drafting.lock` and write config through a same-directory temp file plus atomic rename; verify `bash test/drafting-smoke.sh parallel-init` and the static writer contract.
 - [ ] 8.4 Detect a detached drafting clone in `status` and `check`, warn without crashing, and fail only under `check --strict`; verify `bash test/drafting-smoke.sh detached`.
@@ -48,7 +48,7 @@
 ## 10. Integration and static privacy
 
 - [ ] 10.1 Update `test/openspec-smoke.sh` to assert `proposal.md`, `design.md`, `tasks.md`, and the three delta specs for `add-drafting-repository`; verify `bash test/openspec-smoke.sh` and `openspec validate add-drafting-repository --strict`.
-- [ ] 10.2 Add a static privacy scan over `git ls-files` for token shapes, credential-bearing URLs, and a synthetic fixture private name; include a fixture that makes the scan fail before the check exists, then scan the real tree and the public change for the synthetic and real names; verify `bash test/drafting-smoke.sh static-privacy`.
+- [ ] 10.2 Add a static privacy scan over `git ls-files`; include a fixture that makes the scan fail before the check exists; scan for the synthetic fixture name, token shapes, and credential-bearing URLs; take the real name only from an untracked mode-600 file or environment variable, never from a tracked file; add a self-check that the test source contains no real name; verify `bash test/drafting-smoke.sh static-privacy`.
 - [ ] 10.3 Run the integration gate: `bash test/devcontainer-smoke.sh static`, `bash test/agents-smoke.sh`, `bash test/docs-smoke.sh`, `bash test/openspec-smoke.sh`, and `openspec validate add-drafting-repository --strict`; record the output in the task report.
 
 ## Workflow follow-up
