@@ -1706,6 +1706,8 @@ PY
   bash "$SCRIPT_DIR/openspec-workflow-smoke.sh"
   say "T1h Docs smoke"
   bash "$SCRIPT_DIR/docs-smoke.sh"
+  say "T1i Git safe.directory"
+  bash "$SCRIPT_DIR/git-safe-directory-test.sh"
 }
 
 run_app_token() {

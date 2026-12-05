@@ -114,6 +114,18 @@ else
   sudo -n ln -s /workspace/repos /worktrees
 fi
 
+# --- git safe.directory ---
+# updateRemoteUserUID only runs on Linux hosts, so a macOS/Colima bind mount can
+# look owned by the host UID (for example 501) instead of the container user
+# (1000). Git then refuses commands with "detected dubious ownership". Add only
+# /workspace to the developer's global safe.directory, and only when Git reports
+# that exact error. This is a best-effort compatibility fallback, not an
+# ownership fix.
+git_safe_directory="/workspace/.devcontainer/bin/git-safe-directory"
+if [ -x "$git_safe_directory" ]; then
+  "$git_safe_directory" /workspace
+fi
+
 # --- opencode host secrets ---
 # The host overlay references secrets as {file:/etc/opencode/...}. Validate
 # those references before OpenCode starts; never print the file contents.
