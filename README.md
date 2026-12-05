@@ -866,7 +866,7 @@ It repairs ownership for `developer` and is safe to run repeatedly.
 
 Git commands in `/workspace` fail with `fatal: detected dubious ownership in repository at '/workspace'`, while `stat` inside the container can still report the container UID for the same files. On a macOS or Colima host the bind mount carries the host UID, for example 501, and the container user is UID 1000. `devcontainer.json` sets `updateRemoteUserUID`, but the Dev Containers specification applies it on Linux hosts only.
 
-`post-create.sh` calls `.devcontainer/bin/git-safe-directory /workspace`. The helper adds `/workspace` to the `developer` user's global `safe.directory` only when `git -C /workspace rev-parse --git-dir` prints that exact error. Repeated runs leave one entry, existing entries survive, and a failed config write prints a warning without stopping setup. The entry is a trust exception for `/workspace` and its subdirectories; it does not change file ownership.
+`post-create.sh` calls `.devcontainer/bin/git-safe-directory /workspace`. The helper adds `/workspace` to the `developer` user's global `safe.directory` only when `git -C /workspace rev-parse --git-dir` prints that exact error. Repeated runs leave one entry, existing entries survive, and a failed config write prints a warning without stopping setup. The entry trusts the `/workspace` repository only. It does not cover clones or worktrees under `/workspace/repos`, and it does not change file ownership.
 
 Run `bash .devcontainer/post-create.sh` in the container to apply the entry, then check it:
 
@@ -874,6 +874,8 @@ Run `bash .devcontainer/post-create.sh` in the container to apply the entry, the
 git config --global --get-all safe.directory
 git -C /workspace status
 ```
+
+If Git reports the same error in a clone or worktree under `/workspace/repos`, run `.devcontainer/bin/git-safe-directory` with its path, for example `/workspace/repos/<owner>/<repo>`.
 
 To match ownership instead of trusting the path, build with the host UID and the GID the container reports for the mount. `stat -c '%u:%g' /workspace` prints both values. In the observed macOS/Colima case they are `USER_UID=501` and `USER_GID=1000`:
 
