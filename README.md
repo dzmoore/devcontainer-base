@@ -237,7 +237,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 
 ### Change tool versions
 
-Bump the relevant `ARG` at the top of `.devcontainer/Dockerfile`, then rebuild. For kubectl, Helm, and OpenSpec, update the matching per-architecture `SHA256` digest ARGs in the same change. For nvm, change `NVM_VERSION` and `NVM_INSTALL_SHA256` together. A Node.js bump changes only `NODE_VERSION` among the build args. Also update the pinned `26.13.1` literals in `test/devcontainer-smoke.sh` and `test/docs-smoke.sh`, and every `26.13.1` mention in this README. The build runs `nvm alias default` and `nvm use default`, so `$NVM_DIR/current` follows the new version. `NVM_NO_SOURCE_FALLBACK=1` fails the build instead of compiling Node from source.
+Bump the relevant `ARG` at the top of `.devcontainer/Dockerfile`, then rebuild. For kubectl, Helm, and OpenSpec, update the matching per-architecture `SHA256` digest ARGs in the same change. For nvm, change `NVM_VERSION` and `NVM_INSTALL_SHA256` together. A Node.js bump changes only `NODE_VERSION` among the build args. Also update the pinned `26.13.1` literals in `test/devcontainer-smoke.sh` and `test/docs-smoke.sh`, and every `26.13.1` mention in this README. An OpenCode bump changes only `OPENCODE_VERSION` among the build args; `test/docs-smoke.sh` derives the version from that ARG and fails until the badge, the AI & workflow row, and the pinned-tools table match. The build runs `nvm alias default` and `nvm use default`, so `$NVM_DIR/current` follows the new version. `NVM_NO_SOURCE_FALLBACK=1` fails the build instead of compiling Node from source.
 
 ```bash
 devcontainer build --workspace-folder .
