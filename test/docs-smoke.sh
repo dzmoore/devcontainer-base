@@ -82,6 +82,29 @@ for needle in \
   absent "$readme" "$needle" "README.md does not contain $needle"
 done
 
+# 1e. The README's three OpenCode version literals track the Dockerfile pin.
+#     Derive the expected version from the build arg so the docs cannot drift
+#     from the image again.
+dockerfile=".devcontainer/Dockerfile"
+if [ ! -f "$dockerfile" ]; then
+  bad "Dockerfile exists ($dockerfile missing)"
+else
+  opencode_version="$(sed -n 's/^ARG OPENCODE_VERSION=//p' "$dockerfile" |
+    head -n 1)"
+  if [ -z "$opencode_version" ]; then
+    bad "Dockerfile pins a non-empty OPENCODE_VERSION"
+  else
+    pass "Dockerfile pins OPENCODE_VERSION ($opencode_version)"
+    contains "$readme" "OpenCode-${opencode_version}-" \
+      "README.md badge names OpenCode ${opencode_version}"
+    contains "$readme" "| **AI & workflow** | OpenCode ${opencode_version}," \
+      "README.md AI & workflow row names OpenCode ${opencode_version}"
+    contains "$readme" \
+      "| [OpenCode](https://opencode.ai) | \`${opencode_version}\` |" \
+      "README.md pinned-tools table names OpenCode ${opencode_version}"
+  fi
+fi
+
 # 2. The vendored Superpowers runtime is gone from the README.
 for needle in \
   'superpowers.lock' \

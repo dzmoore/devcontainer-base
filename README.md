@@ -8,7 +8,7 @@
 
 [![Dev Containers](https://img.shields.io/badge/Dev_Containers-spec-2753E3?style=flat-square&logo=visualstudiocode&logoColor=white)](https://containers.dev)
 [![Debian 12](https://img.shields.io/badge/Debian-12-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org)
-[![OpenCode](https://img.shields.io/badge/OpenCode-2.3.0-000000?style=flat-square)](https://opencode.ai)
+[![OpenCode](https://img.shields.io/badge/OpenCode-2.4.5-000000?style=flat-square)](https://opencode.ai)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](LICENSE)
 
 [Overview](#overview) • [What's included](#whats-included) • [Quick start](#quick-start) • [Use it in your project](#use-it-in-your-project) • [Configuration](#configuration) • [Testing](#testing) • [Troubleshooting](#troubleshooting)
@@ -40,7 +40,7 @@ A reusable [Dev Container](https://containers.dev) definition that turns a fresh
 | **Containers** | Docker-in-Docker, Docker Compose, Buildx |
 | **Kubernetes** | kubectl, Helm, kind, kubectx, kubens |
 | **CLI tools** | git, GitHub CLI (`gh`), fzf, ripgrep (`rg`), Glow (`glow`) with `less` pager, curl, OpenSSH client, unzip, zip, yq |
-| **AI & workflow** | OpenCode 2.3.0, OpenSpec 2.1.1, Neovim 0.12.6, Starship 1.27.0 |
+| **AI & workflow** | OpenCode 2.4.5, OpenSpec 2.1.1, Neovim 0.12.6, Starship 1.27.0 |
 | **Rendering** | Firefox ESR (headless) for the official Excalidraw CLI and PNG diagram rendering |
 | **Shell** | aliases from `aliases.sh`, a `k` wrapper (`k ns`, `k ctx`, otherwise kubectl), kubectl and Helm completion, bracketed paste, TERM fallback, Starship prompt |
 | **Persistence** | named volumes for OpenCode, OpenTUI, uv, Neovim, and Kubernetes config; repo clones live in the workspace |
@@ -56,7 +56,7 @@ A reusable [Dev Container](https://containers.dev) definition that turns a fresh
 | [Glow](https://github.com/charmbracelet/glow) | `v3.0.0` |
 | [kubectl](https://kubernetes.io/docs/reference/kubectl/) | `v1.37.2` |
 | [Helm](https://helm.sh) | `v4.3.1` |
-| [OpenCode](https://opencode.ai) | `2.3.0` |
+| [OpenCode](https://opencode.ai) | `2.4.5` |
 | [Neovim](https://neovim.io) | `v0.12.6` |
 | [Starship](https://starship.rs) | `v1.27.0` |
 | [nvm](https://github.com/nvm-sh/nvm) | `v0.41.0` |
@@ -237,7 +237,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 
 ### Change tool versions
 
-Bump the relevant `ARG` at the top of `.devcontainer/Dockerfile`, then rebuild. For kubectl, Helm, and OpenSpec, update the matching per-architecture `SHA256` digest ARGs in the same change. For nvm, change `NVM_VERSION` and `NVM_INSTALL_SHA256` together. A Node.js bump changes only `NODE_VERSION` among the build args. Also update the pinned `26.13.1` literals in `test/devcontainer-smoke.sh` and `test/docs-smoke.sh`, and every `26.13.1` mention in this README. The build runs `nvm alias default` and `nvm use default`, so `$NVM_DIR/current` follows the new version. `NVM_NO_SOURCE_FALLBACK=1` fails the build instead of compiling Node from source.
+Bump the relevant `ARG` at the top of `.devcontainer/Dockerfile`, then rebuild. For kubectl, Helm, and OpenSpec, update the matching per-architecture `SHA256` digest ARGs in the same change. For nvm, change `NVM_VERSION` and `NVM_INSTALL_SHA256` together. A Node.js bump changes only `NODE_VERSION` among the build args. Also update the pinned `26.13.1` literals in `test/devcontainer-smoke.sh` and `test/docs-smoke.sh`, and every `26.13.1` mention in this README. An OpenCode bump changes only `OPENCODE_VERSION` among the build args; `test/docs-smoke.sh` derives the version from that ARG and fails until the badge, the AI & workflow row, and the pinned-tools table match. The build runs `nvm alias default` and `nvm use default`, so `$NVM_DIR/current` follows the new version. `NVM_NO_SOURCE_FALLBACK=1` fails the build instead of compiling Node from source.
 
 ```bash
 devcontainer build --workspace-folder .
