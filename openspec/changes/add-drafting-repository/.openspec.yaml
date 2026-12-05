@@ -1,4 +1,5 @@
 schema: spec-driven
 created: 2026-12-01
-goal: Let devcontainer-base resolve a user-owned private drafting repository or
-  a local .drafting fallback, generically and safely.
+goal: Let devcontainer-base resolve a user-owned private drafting repository as an
+  OpenSpec store, or a local .drafting store fallback, while the base stays
+  store-optional.

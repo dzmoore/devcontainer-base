@@ -1,3 +1,3 @@
 # add-drafting-repository
 
-Add a configurable drafting repository for docs, specs, issues, and the Beads ledger, with a local ignored fallback.
+Add a configurable drafting repository as an OpenSpec store for docs, specs, changes, issues, and the Beads ledger, with a local store fallback.

@@ -28,16 +28,44 @@ Public docs, tests, and configuration SHALL NOT contain a user's private draftin
 
 ### Requirement: Privacy scan uses an out-of-band private name
 
-The public privacy test SHALL scan for a synthetic fixture name, token shapes, and credential-bearing URLs. It SHALL accept the real private name only from an untracked mode-600 file or an environment variable, and SHALL NOT embed the real name in a tracked test or public file.
+The public privacy test SHALL scan for a synthetic fixture name, token shapes, credential-bearing URLs, private-key headers (`BEGIN ... PRIVATE KEY`), cloud key IDs (`AKIA`), and the repository's existing secret-scanner patterns. It SHALL accept the real private name only from an untracked mode-600 file or an environment variable, and SHALL NOT embed it in a tracked test or public file. It SHALL NOT print it to stdout, stderr, or CI diagnostics.
 
 #### Scenario: Real name is supplied out of band
 - **WHEN** the privacy scan runs with the real name from an untracked mode-600 file or environment variable
-- **THEN** the scan checks for it without writing it to a tracked file or stdout.
+- **THEN** the scan checks for it without writing it to a tracked file, stdout, stderr, or CI diagnostics.
 
 #### Scenario: Real name is not supplied
 - **WHEN** no out-of-band real name is available
-- **THEN** the scan checks the synthetic fixture, token shapes, and credential URLs and reports the real-name check as skipped.
+- **THEN** the scan checks the synthetic fixture, token and key shapes, credential URLs, and the existing scanner patterns, and reports the real-name check as skipped.
 
 #### Scenario: Test source contains the real name
 - **WHEN** a tracked test file contains the real private name
 - **THEN** the privacy scan fails.
+
+### Requirement: Drafting changes route through the store
+
+Control-plane changes SHALL use the base repository's own `openspec/` root. Drafting changes SHALL pass `--store <id>` to `openspec new change`, `openspec status`, `openspec validate`, and `openspec archive`, and SHALL obtain the ID from `drafting path --store`. The helper SHALL expose the ID and SHALL NOT wrap the OpenSpec commands.
+
+#### Scenario: A change belongs to the drafting store
+- **WHEN** a change edits drafting specs or changes
+- **THEN** every OpenSpec command for it carries `--store <id>`.
+
+#### Scenario: A change belongs to the control plane
+- **WHEN** a change modifies `devcontainer-base`
+- **THEN** its OpenSpec commands use the local root and no `--store` flag.
+
+#### Scenario: The store ID comes from the helper
+- **WHEN** an agent needs the store ID
+- **THEN** it reads `drafting path --store` and passes that value.
+
+### Requirement: The base stays store-optional
+
+`devcontainer-base` SHALL keep its control-plane specs in its own `openspec/` root. It SHALL NOT add a `store:` line to `openspec/config.yaml`, SHALL NOT move those specs into a drafting store, and SHALL NOT require a `references` entry; `references: [<id>]` remains optional.
+
+#### Scenario: No store line in the base
+- **WHEN** the base `openspec/config.yaml` is read
+- **THEN** it carries no `store:` line and its specs stay in the base root.
+
+#### Scenario: References stay optional
+- **WHEN** the base config has no `references` entry
+- **THEN** drafting changes still route with `--store`.
