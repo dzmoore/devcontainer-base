@@ -203,6 +203,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `.devcontainer/bin/gh-app-token` | GitHub App installation token CLI: token, JSON, check, exec, and Git credential modes |
 | `.devcontainer/bin/gh-app` | Wrapper that runs `gh` with a freshly minted installation token |
 | `.devcontainer/bin/repo` | Multi-repo helper: clone, fork, list, switch, pr, and worktree |
+| `.devcontainer/bin/git-safe-directory` | Conditional Git `safe.directory` fallback for `/workspace` |
 | `.devcontainer/aliases.sh` | Interactive shell aliases |
 | `.devcontainer/starship.toml` | Starship prompt configuration |
 | `opencode.jsonc` | OpenCode project config; minimal, defines no MCP servers, and loads no plugin |
@@ -231,6 +232,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `test/openspec-smoke.sh` | OpenSpec tree, generated skills, and the image-provided `openspec` version check |
 | `test/openspec-workflow-smoke.sh` | Disposable-repo init, propose, validate, and archive flow |
 | `test/docs-smoke.sh` | README, NOTICE, and migration-note contract |
+| `test/git-safe-directory-test.sh` | Conditional Git `safe.directory` fallback for the bind-mounted workspace |
 | `test/paste-smoke.py` | PTY paste regression test |
 
 `devcontainer.json` runs `post-create.sh` as the `postCreateCommand` and waits for it to finish before returning control.
@@ -739,7 +741,7 @@ The tests use Python 3 on the host for JSON parsing and the PTY paste test, and 
 | Mode | What it does |
 | --- | --- |
 | `guard` | Verifies destructive-operation guards reject unsafe paths and volume prefixes |
-| `static` | Validates JSON, feature lock, environment, mounts, Dockerfile, and shell syntax, then runs the focused smoke scripts `test/agents-smoke.sh`, `test/skills-smoke.sh`, `test/openspec-smoke.sh`, `test/openspec-workflow-smoke.sh`, and `test/docs-smoke.sh`; requires `openspec` 2.1.1 and `git` on PATH |
+| `static` | Validates JSON, feature lock, environment, mounts, Dockerfile, and shell syntax, then runs the focused smoke scripts `test/agents-smoke.sh`, `test/skills-smoke.sh`, `test/openspec-smoke.sh`, `test/openspec-workflow-smoke.sh`, `test/docs-smoke.sh`, and `test/git-safe-directory-test.sh`; requires `openspec` 2.1.1 and `git` on PATH |
 | `app-token` | Runs the host-side GitHub App token tests; no container or real GitHub API needed |
 | `build` | Runs `static`, then builds the image and Dev Container Features |
 | `pre` | Starts the container with `--skip-post-create` and checks base tooling |
@@ -859,6 +861,30 @@ bash .devcontainer/post-create.sh
 ```
 
 It repairs ownership for `developer` and is safe to run repeatedly.
+
+### `git` fails with `detected dubious ownership` in `/workspace`
+
+Git commands in `/workspace` fail with `fatal: detected dubious ownership in repository at '/workspace'`, while `stat` inside the container can still report the container UID for the same files. On a macOS or Colima host the bind mount carries the host UID, for example 501, and the container user is UID 1000. `devcontainer.json` sets `updateRemoteUserUID`, but the Dev Containers specification applies it on Linux hosts only.
+
+`post-create.sh` calls `.devcontainer/bin/git-safe-directory /workspace`. The helper adds `/workspace` to the `developer` user's global `safe.directory` only when `git -C /workspace rev-parse --git-dir` prints that exact error. Repeated runs leave one entry, existing entries survive, and a failed config write prints a warning without stopping setup. The entry is a trust exception for `/workspace` and its subdirectories; it does not change file ownership.
+
+Run `bash .devcontainer/post-create.sh` in the container to apply the entry, then check it:
+
+```bash
+git config --global --get-all safe.directory
+git -C /workspace status
+```
+
+To match ownership instead of trusting the path, build with the host UID and the GID the container reports for the mount. `stat -c '%u:%g' /workspace` prints both values. In the observed macOS/Colima case they are `USER_UID=501` and `USER_GID=1000`:
+
+```jsonc
+"build": {
+  "dockerfile": "Dockerfile",
+  "args": { "USER_UID": "501", "USER_GID": "1000" }
+}
+```
+
+`id -g` on the macOS host reports 20, the host group; set `USER_GID` to the GID the container sees.
 
 ### `--frozen-lockfile` fails
 
