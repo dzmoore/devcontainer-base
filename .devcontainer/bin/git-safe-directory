@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Conditional Git safe.directory fallback.
+#
+# A macOS/Colima bind mount can appear owned by the host UID even though the
+# container user owns the checkout, so Git refuses commands with
+# "detected dubious ownership". Add a path to the caller's global
+# safe.directory only when Git reports that exact error. This is a best-effort
+# compatibility fallback, not an ownership fix, and never aborts setup.
+set -u
+
+path="${1:-/workspace}"
+
+# Trigger Git's ownership check without scanning the worktree. stdout is
+# discarded; stderr is captured so the exact error can be inspected.
+err="$(git -C "$path" rev-parse --git-dir 2>&1 >/dev/null)" || true
+case "$err" in
+  *"detected dubious ownership"*) ;;
+  *) exit 0 ;;
+esac
+
+if git config --global --get-all safe.directory 2>/dev/null | grep -qxF -- "$path"; then
+  exit 0
+fi
+
+if ! git config --global --add safe.directory "$path"; then
+  echo "WARNING: could not add '$path' to git safe.directory; Git may refuse a checkout with a different owner" >&2
+fi
+exit 0
