@@ -34,9 +34,94 @@ EOF
 }
 
 die_usage() {
-  printf 'drafting: %s\n' "$*" >&2
-  usage >&2
+  printf 'drafting: %s\n' "$*" | redact_text >&2
+  usage | redact_text >&2
   exit 2
+}
+
+# Central redaction. Every diagnostic that can relay command output, a URL, or
+# an environment value runs through here first so a token, Authorization header,
+# userinfo, or private key never reaches stdout or stderr. It reads text on
+# stdin and writes the redacted text on stdout.
+redact_text() {
+  python3 -c '
+import re
+import sys
+
+text = sys.stdin.read()
+text = re.sub(
+    r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+    "[REDACTED PRIVATE KEY]",
+    text,
+    flags=re.S,
+)
+text = re.sub(r"(?i)Authorization\s*:[^\n]*", "[REDACTED]", text)
+text = re.sub(r"(?i)Bearer\s+\S+", "[REDACTED]", text)
+text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1", text)
+text = re.sub(r"gh[pousr]_[A-Za-z0-9]{20,}", "[REDACTED TOKEN]", text)
+text = re.sub(r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED TOKEN]", text)
+sys.stdout.write(text)
+'
+}
+
+# Run a command under a private umask, capture its combined output, relay the
+# redacted form to stderr, and return the command's status. Used where the
+# helper currently relays OpenSpec or Git output that may embed a credential.
+relay_redacted() {
+  local output status=0
+  if output="$(umask 077; "$@" 2>&1)"; then
+    :
+  else
+    status=$?
+  fi
+  if [ -n "$output" ]; then
+    printf '%s\n' "$output" | redact_text >&2
+  fi
+  return "$status"
+}
+
+# Like relay_redacted, but stays silent on success. Used where a successful
+# setup would otherwise print routine progress.
+relay_redacted_on_failure() {
+  local output status=0
+  if output="$(umask 077; "$@" 2>&1)"; then
+    return 0
+  else
+    status=$?
+  fi
+  if [ -n "$output" ]; then
+    printf '%s\n' "$output" | redact_text >&2
+  fi
+  return "$status"
+}
+
+# Run a command, capture its stdout in CAPTURE_STDOUT, relay its redacted stderr,
+# and return its status. Used for a clone whose stdout is the destination and
+# whose stderr may name a credential-bearing URL.
+capture_redacted() {
+  local errfile status=0
+  errfile="$(mktemp "${TMPDIR:-/tmp}/drafting-capture.XXXXXX")" || return 1
+  if CAPTURE_STDOUT="$("$@" 2>"$errfile")"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ -s "$errfile" ]; then
+    redact_text <"$errfile" >&2
+  fi
+  rm -f -- "$errfile"
+  return "$status"
+}
+
+# Reject a configured, default, local, or fallback root that is itself a symlink
+# before any realpath call resolves it. The raw path is preserved by callers
+# until this check runs.
+reject_symlink_root() {
+  local path="${1-}"
+  [ -n "$path" ] || return 0
+  if [ -L "$path" ]; then
+    die_config "drafting root must not be a symlink: $path"
+  fi
 }
 
 # Return 0 when $1 is at least version $2 under version-sort ordering.
@@ -157,7 +242,17 @@ PY
 
 store_list_json() {
   command -v openspec >/dev/null 2>&1 || return 1
-  openspec store list --json
+  capture_redacted openspec store list --json || return $?
+  printf '%s\n' "$CAPTURE_STDOUT"
+}
+
+# Doctor JSON with its stderr redacted. Kept separate so callers can parse the
+# JSON on stdout and never relay a credential-bearing remote from stderr.
+store_doctor_json() {
+  local id="${1-}"
+  [ -n "$id" ] || return 1
+  capture_redacted openspec store doctor "$id" --json || return $?
+  printf '%s\n' "$CAPTURE_STDOUT"
 }
 
 store_is_registered() {
@@ -183,7 +278,7 @@ sys.exit(1)
 store_is_healthy() {
   local id="${1-}"
   validate_store_id "$id" || return 2
-  openspec store doctor "$id" --json | python3 -c '
+  store_doctor_json "$id" | python3 -c '
 import json
 import sys
 
@@ -204,6 +299,50 @@ for store in data.get("stores", []):
     if root.get("healthy") is True and metadata.get("valid") is True and not errors:
         sys.exit(0)
 sys.exit(1)
+' "$id"
+}
+
+# A one-line doctor summary for an unhealthy store: the health and metadata
+# booleans plus any status codes. It is read through the CLI and never includes a
+# credential-bearing remote.
+store_doctor_summary() {
+  local id="${1-}"
+  if ! validate_store_id "$id"; then
+    printf 'store %s is not diagnosable\n' "$id"
+    return 0
+  fi
+  if ! command -v openspec >/dev/null 2>&1; then
+    printf 'openspec is unavailable\n'
+    return 0
+  fi
+  openspec store doctor "$id" --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("doctor output is unreadable")
+    raise SystemExit(0)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("openspec_root") or {}
+    metadata = store.get("metadata") or {}
+    parts = [
+        "openspec_root.healthy=%s" % str(root.get("healthy")).lower(),
+        "metadata.valid=%s" % str(metadata.get("valid")).lower(),
+    ]
+    codes = sorted(
+        str(item.get("code") or item.get("severity") or "status")
+        for item in (store.get("status") or [])
+    )
+    if codes:
+        parts.append("status=" + ",".join(codes))
+    print("; ".join(parts))
+    raise SystemExit(0)
+print("store %s is not in the doctor output" % identifier)
 ' "$id"
 }
 
@@ -321,7 +460,7 @@ store_routing_flag() {
 REMOTE_COMPONENT_PATTERN='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
 
 die_config() {
-  printf 'drafting: %s\n' "$*" >&2
+  printf 'drafting: %s\n' "$*" | redact_text >&2
   exit 2
 }
 
@@ -529,7 +668,7 @@ for key, value in zip(keys, resolved):
     print("%s=%s" % (key, value))
 PY
   )"; then
-    printf 'drafting: invalid config %s: %s\n' "$path" "$output" >&2
+    printf 'drafting: invalid config %s: %s\n' "$path" "$output" | redact_text >&2
     exit 2
   fi
   printf '%s\n' "$output"
@@ -676,6 +815,8 @@ resolve_drafting() {
       /*) ;;
       *) die_config "--local requires an absolute path" ;;
     esac
+    reject_symlink_root "$root"
+    root="$(realpath -m -- "$root")"
     if [ "$have_cli_store" -eq 1 ]; then
       store="$cli_store"
     elif [ "$config_present" -eq 1 ]; then
@@ -717,9 +858,11 @@ resolve_drafting() {
       root="${REPO_ROOT:-/workspace/repos}/$selected_repo"
     fi
     case "$root" in
-      /*) root="$(realpath -m -- "$root")" ;;
-      *) root="$(realpath -m -- "$project_root/$root")" ;;
+      /*) ;;
+      *) root="$project_root/$root" ;;
     esac
+    reject_symlink_root "$root"
+    root="$(realpath -m -- "$root")"
     if [ "$config_present" -eq 1 ]; then
       openspec_root="$cfg_openspec_root"
       docs="$cfg_docs"
@@ -761,22 +904,35 @@ resolve_drafting() {
     verified_at="$cfg_verified_at"
     if [ "$cfg_mode" = "local" ]; then
       root="$cfg_path"
-      if [ "$(realpath -m -- "$root")" = "$(realpath -m -- "$project_root/.drafting")" ]; then
+      case "$root" in
+        /*) ;;
+        *) root="$project_root/$root" ;;
+      esac
+      reject_symlink_root "$root"
+      root="$(realpath -m -- "$root")"
+      if [ "$root" = "$(realpath -m -- "$project_root/.drafting")" ]; then
         mode="fallback"
         source="fallback"
       fi
     elif [ -n "$cfg_path" ]; then
-      case "$cfg_path" in
-        /*) root="$(realpath -m -- "$cfg_path")" ;;
-        *) root="$(realpath -m -- "$project_root/$cfg_path")" ;;
+      root="$cfg_path"
+      case "$root" in
+        /*) ;;
+        *) root="$project_root/$root" ;;
       esac
+      reject_symlink_root "$root"
+      root="$(realpath -m -- "$root")"
     else
-      root="$(realpath -m -- "${REPO_ROOT:-/workspace/repos}/$cfg_repo")"
+      root="${REPO_ROOT:-/workspace/repos}/$cfg_repo"
+      reject_symlink_root "$root"
+      root="$(realpath -m -- "$root")"
     fi
   else
     mode="fallback"
     source="fallback"
     root="$project_root/.drafting"
+    reject_symlink_root "$root"
+    root="$(realpath -m -- "$root")"
     visibility="local-only"
     if [ "$have_cli_store" -eq 1 ]; then
       store="$cli_store"
@@ -788,7 +944,7 @@ resolve_drafting() {
       if [ "$soft" -eq 1 ]; then
         D_ROOT_MISSING=1
       else
-        printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
+        printf 'drafting: drafting root %s is unavailable\n' "$root" | redact_text >&2
         exit 4
       fi
     fi
@@ -825,13 +981,13 @@ resolve_drafting() {
 # ---------------------------------------------------------------------------
 
 die_operational() {
-  printf 'drafting: %s\n' "$*" >&2
+  printf 'drafting: %s\n' "$*" | redact_text >&2
   exit 1
 }
 
 warn_local_fallback() {
   printf 'drafting: warning: %s is a local-only fallback; it is unbacked and unsynced\n' \
-    "$1" >&2
+    "$1" | redact_text >&2
 }
 
 # The stable fallback ID from decision 7: 12 hex characters of the SHA-256 of
@@ -894,8 +1050,9 @@ resolve_local_store_id() {
 register_and_check_local_store() {
   local id="$1" root="$2" output
   if ! output="$(umask 077; register_store_path "$id" "$root" 2>&1)"; then
-    printf 'drafting: failed to register store %s at %s\n' "$id" "$root" >&2
-    printf '%s\n' "$output" >&2
+    printf 'drafting: failed to register store %s at %s\n' "$id" "$root" |
+      redact_text >&2
+    printf '%s\n' "$output" | redact_text >&2
     exit 1
   fi
   if ! store_is_healthy "$id"; then
@@ -994,13 +1151,54 @@ sys.stdout.write(json.dumps({
 PY
 }
 
-# Extract only the host from a URL so a privacy refusal never echoes userinfo.
+# Extract only the host from a URL or scp-like origin so a privacy refusal never
+# echoes userinfo or a port.
 origin_host() {
   local origin="$1" host
-  host="${origin#*://}"
-  host="${host%%/*}"
+  case "$origin" in
+    *://*) host="${origin#*://}" ;;
+    *) host="$origin" ;;
+  esac
   host="${host##*@}"
+  host="${host%%/*}"
+  case "$host" in
+    \[*\]:*) host="${host%:*}" ;;
+    \[*\]) ;;
+    *:*) host="${host%%:*}" ;;
+  esac
   printf '%s\n' "$host"
+}
+
+# True when the origin carries a credential. A scheme URL with user:token
+# userinfo, a scp-like user:token@host:path, and a token-shaped username are all
+# refused. A normal SSH origin (`git@host:owner/repo` or `ssh://git@host`) does
+# not carry a credential and stays allowed.
+origin_has_credentials() {
+  local origin="$1" userinfo
+  case "$origin" in
+    *://*@*)
+      userinfo="${origin#*://}"
+      userinfo="${userinfo%%@*}"
+      case "$userinfo" in
+        *:*) return 0 ;;
+      esac
+      if printf '%s' "$userinfo" |
+        grep -Eq '^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$'; then
+        return 0
+      fi
+      ;;
+    *@*:*)
+      userinfo="${origin%%@*}"
+      case "$userinfo" in
+        *:*) return 0 ;;
+      esac
+      if printf '%s' "$userinfo" |
+        grep -Eq '^(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$'; then
+        return 0
+      fi
+      ;;
+  esac
+  return 1
 }
 
 # Write the config through a same-directory temp file, chmod 600, and an atomic
@@ -1036,7 +1234,10 @@ with_writer_lock() {
   fi
   (umask 077; : >"$lock") || die_operational "cannot create $lock"
   chmod 600 -- "$lock" || die_operational "cannot set mode 600 on $lock"
-  (flock -x 9; "$@") 9>"$lock" || exit $?
+  # No `|| exit $?`: leaving the subshell as a simple command keeps errexit
+  # enabled inside the body, so a die_* or failed assignment inside a command
+  # substitution propagates its real exit code instead of continuing.
+  (flock -x 9; "$@") 9>"$lock"
 }
 
 _init_local_body() {
@@ -1049,7 +1250,7 @@ _init_local_body() {
     if [ -n "$(find "$root" -mindepth 1 -print -quit)" ]; then
       die_operational "local path $root is not empty and has no OpenSpec root; refusing to initialize"
     fi
-    if ! openspec init --tools none --no-animation "$root" >&2; then
+    if ! relay_redacted openspec init --tools none --no-animation "$root"; then
       die_operational "openspec init failed for $root"
     fi
     if ! openspec_root_present "$root"; then
@@ -1061,7 +1262,7 @@ _init_local_body() {
   body="$(local_config_json "$root" "$id" "openspec")"
   write_private_config "$cfg" "$body"
   printf 'drafting: warning: %s is a local-only drafting store; privacy is not verified\n' \
-    "$root" >&2
+    "$root" | redact_text >&2
   printf '%s\n' "$root"
 }
 
@@ -1076,14 +1277,12 @@ verify_remote_clone() {
   if ! origin="$(git -C "$root" remote get-url origin 2>/dev/null)"; then
     die_operational "clone $root has no origin remote"
   fi
-  case "$origin" in
-    *://*@*)
-      host="$(origin_host "$origin")"
-      printf 'drafting: clone origin for %s carries credentials; refusing\n' \
-        "$host" >&2
-      exit 3
-      ;;
-  esac
+  if origin_has_credentials "$origin"; then
+    host="$(origin_host "$origin")"
+    printf 'drafting: clone origin for %s carries credentials; refusing\n' \
+      "$host" | redact_text >&2
+    exit 3
+  fi
 }
 
 # Resolve and validate the clone's committed metadata without exiting, because
@@ -1119,18 +1318,20 @@ _init_remote_body() {
 
   # Only an explicit exit 0 with stdout exactly "private" proceeds. A public,
   # unknown, or failed visibility probe is a privacy refusal before any clone.
-  if ! visibility="$("$helper_dir/repo" visibility "$slug")"; then
-    printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+  if ! capture_redacted "$helper_dir/repo" visibility "$slug"; then
+    printf 'drafting: repository visibility is not private; refusing to clone\n' | redact_text >&2
     exit 3
   fi
+  visibility="$CAPTURE_STDOUT"
   if [ "$visibility" != "private" ]; then
-    printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+    printf 'drafting: repository visibility is not private; refusing to clone\n' | redact_text >&2
     exit 3
   fi
 
-  if ! root="$("$helper_dir/repo" clone "$slug")"; then
+  if ! capture_redacted "$helper_dir/repo" clone "$slug"; then
     die_operational "failed to clone $slug"
   fi
+  root="$CAPTURE_STDOUT"
   [ -n "$root" ] || die_operational "clone helper printed no destination for $slug"
   [ ! -L "$root" ] || die_config "clone root must not be a symlink: $root"
   root="$(realpath -m -- "$root")"
@@ -1161,7 +1362,7 @@ _init_remote_body() {
     if [ "$init_store" -ne 1 ]; then
       die_operational "clone $root has no OpenSpec root; rerun with --init-store"
     fi
-    if ! openspec init --tools none --no-animation "$root" >&2; then
+    if ! relay_redacted openspec init --tools none --no-animation "$root"; then
       die_operational "openspec init failed for $root"
     fi
     if ! openspec_root_present "$root"; then
@@ -1189,17 +1390,17 @@ _init_remote_body() {
 
   if ! store_is_registered "$id"; then
     if [ -n "$meta_id" ]; then
-      if ! (umask 077; register_store_metadata_path "$root") >&2; then
+      if ! relay_redacted register_store_metadata_path "$root"; then
         die_operational "failed to register store '$id' at $root"
       fi
     else
-      if ! (umask 077; register_store_path "$id" "$root") >&2; then
+      if ! relay_redacted register_store_path "$id" "$root"; then
         die_operational "failed to register store '$id' at $root"
       fi
     fi
   fi
   if ! store_is_healthy "$id"; then
-    die_operational "store '$id' at $root is not healthy"
+    die_operational "store '$id' at $root is not healthy: $(store_doctor_summary "$id")"
   fi
 
   verified_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1308,8 +1509,8 @@ _use_local_body() {
       chmod 700 -- "$fallback" ||
         die_operational "cannot set mode 700 on $fallback"
     fi
-    if ! (umask 077; openspec store setup "$id" --path "$fallback" \
-      --no-init-git --json) >/dev/null; then
+    if ! relay_redacted_on_failure openspec store setup "$id" --path "$fallback" \
+      --no-init-git --json; then
       die_operational "failed to set up fallback store '$id' at $fallback"
     fi
     register_and_check_local_store "$id" "$fallback"
@@ -1407,23 +1608,23 @@ ensure_store_at() {
     die_operational "store ID '$id' is already registered at $other; refusing to use $root"
   fi
   if store_is_stale "$id"; then
-    if ! (umask 077; openspec store unregister "$id" --json) >&2; then
+    if ! relay_redacted openspec store unregister "$id" --json; then
       die_operational "failed to unregister stale store '$id'"
     fi
   fi
   if ! store_is_registered "$id"; then
     if [ -f "$root/.openspec-store/store.yaml" ]; then
-      if ! (umask 077; register_store_metadata_path "$root") >&2; then
+      if ! relay_redacted register_store_metadata_path "$root"; then
         die_operational "failed to register store '$id' at $root"
       fi
     else
-      if ! (umask 077; register_store_path "$id" "$root") >&2; then
+      if ! relay_redacted register_store_path "$id" "$root"; then
         die_operational "failed to register store '$id' at $root"
       fi
     fi
   fi
   if ! store_is_healthy "$id"; then
-    die_operational "store '$id' at $root is not healthy"
+    die_operational "store '$id' at $root is not healthy: $(store_doctor_summary "$id")"
   fi
 }
 
@@ -1463,17 +1664,19 @@ ensure_store_id() {
 _ensure_remote_body() {
   local root="$D_ROOT" id visibility clone_root other
   if [ ! -d "$root" ]; then
-    if ! visibility="$("$helper_dir/repo" visibility "$D_REPO")"; then
-      printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+    if ! capture_redacted "$helper_dir/repo" visibility "$D_REPO"; then
+      printf 'drafting: repository visibility is not private; refusing to clone\n' | redact_text >&2
       exit 3
     fi
+    visibility="$CAPTURE_STDOUT"
     if [ "$visibility" != "private" ]; then
-      printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+      printf 'drafting: repository visibility is not private; refusing to clone\n' | redact_text >&2
       exit 3
     fi
-    if ! clone_root="$("$helper_dir/repo" clone "$D_REPO")"; then
+    if ! capture_redacted "$helper_dir/repo" clone "$D_REPO"; then
       die_operational "failed to clone $D_REPO"
     fi
+    clone_root="$CAPTURE_STDOUT"
     [ -n "$clone_root" ] ||
       die_operational "clone helper printed no destination for $D_REPO"
     [ ! -L "$clone_root" ] ||
@@ -1482,6 +1685,19 @@ _ensure_remote_body() {
     verify_remote_clone "$root"
     refresh_config_verified_at
   else
+    # An environment-selected existing clone has no config stamp to trust, so
+    # verify visibility before registering or materializing it (group-08 F1).
+    if [ "$D_SOURCE" = "env" ] && [ "$D_VISIBILITY" != "private" ]; then
+      if ! capture_redacted "$helper_dir/repo" visibility "$D_REPO"; then
+        printf 'drafting: repository visibility is not private; refusing\n' | redact_text >&2
+        exit 3
+      fi
+      visibility="$CAPTURE_STDOUT"
+      if [ "$visibility" != "private" ]; then
+        printf 'drafting: repository visibility is not private; refusing\n' | redact_text >&2
+        exit 3
+      fi
+    fi
     verify_remote_clone "$root"
   fi
 
@@ -1494,14 +1710,14 @@ _ensure_remote_body() {
 _ensure_local_body() {
   local root="$D_ROOT" id
   if [ ! -d "$root" ] || [ -L "$root" ]; then
-    printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
+    printf 'drafting: drafting root %s is unavailable\n' "$root" | redact_text >&2
     exit 4
   fi
   id="$(ensure_store_id "$root" "$D_STORE" "$D_SOURCE")"
   ensure_store_at "$id" "$root"
   ensure_layout_dirs "$root"
   printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
-    "$root" >&2
+    "$root" | redact_text >&2
   printf '%s\n' "$root"
 }
 
@@ -1537,8 +1753,8 @@ _ensure_fallback_body() {
   fi
 
   if ! openspec_root_present "$fallback"; then
-    if ! (umask 077; openspec store setup "$id" --path "$fallback" \
-      --no-init-git --json) >&2; then
+    if ! relay_redacted openspec store setup "$id" --path "$fallback" \
+      --no-init-git --json; then
       die_operational "failed to set up fallback store '$id' at $fallback"
     fi
   fi
@@ -1564,7 +1780,8 @@ do_ensure() {
     unset DRAFTING_RESOLVE_SOFT
   fi
   if [ "$resolve_status" -ne 0 ]; then
-    printf 'drafting: %s\n' "${D_CONFIG_ERROR:-cannot resolve a drafting source}" >&2
+    printf 'drafting: %s\n' "${D_CONFIG_ERROR:-cannot resolve a drafting source}" |
+      redact_text >&2
     exit 2
   fi
   case "$D_MODE" in
@@ -1574,14 +1791,14 @@ do_ensure() {
       # visibility before cloning it.
       if [ "$D_SOURCE" != "env" ] && [ "$D_VISIBILITY" != "private" ]; then
         printf 'drafting: %s visibility is not private; refusing\n' \
-          "${D_VISIBILITY:-unknown}" >&2
+          "${D_VISIBILITY:-unknown}" | redact_text >&2
         exit 3
       fi
       with_writer_lock _ensure_remote_body
       ;;
     local)
       if [ "${D_ROOT_MISSING:-0}" -eq 1 ]; then
-        printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" >&2
+        printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" | redact_text >&2
         exit 4
       fi
       with_writer_lock _ensure_local_body
@@ -1623,10 +1840,25 @@ layout_rel() {
 }
 
 # Resolve a layout value under the drafting root without requiring it to exist.
+# The value must stay relative, must not contain '..', and its realpath (which
+# follows an existing symlink) must remain under the root. A missing subpath is
+# still returned so the caller can warn; only an escape is a config error.
 layout_abs() {
-  local name="$1" rel
+  local name="$1" rel root abs
   rel="$(layout_rel "$name")" || return 2
-  realpath -m -- "$D_ROOT/$rel"
+  case "$rel" in
+    /*) die_config "layout.$name must be relative" ;;
+  esac
+  case "/$rel/" in
+    */../*) die_config "layout.$name must not contain '..'" ;;
+  esac
+  root="$(realpath -m -- "$D_ROOT")"
+  abs="$(realpath -m -- "$root/$rel")"
+  case "$abs" in
+    "$root"|"$root"/*) ;;
+    *) die_config "layout.$name escapes the drafting root" ;;
+  esac
+  printf '%s\n' "$abs"
 }
 
 # Report registered, unregistered, or stale from `openspec store list --json`.
@@ -1738,14 +1970,14 @@ do_path() {
   fi
 
   if [ ! -d "$D_ROOT" ]; then
-    printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" >&2
+    printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" | redact_text >&2
     exit 4
   fi
   if [ "$D_MODE" = "fallback" ]; then
     warn_local_fallback "$D_ROOT"
   elif [ "$D_MODE" = "local" ]; then
     printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
-      "$D_ROOT" >&2
+      "$D_ROOT" | redact_text >&2
   fi
 
   local value
@@ -1755,7 +1987,7 @@ do_path() {
     value="$(layout_abs "$want")"
     if [ ! -e "$value" ]; then
       printf 'drafting: warning: layout %s path %s does not exist\n' \
-        "$want" "$value" >&2
+        "$want" "$value" | redact_text >&2
     fi
   fi
   printf '%s\n' "$value"
@@ -1817,6 +2049,17 @@ do_status() {
 
   registration="$(store_registration_state "$D_STORE")"
   doctor="$(store_doctor_state "$D_STORE")"
+
+  # A missing or credential-bearing origin is a warning for status, never a
+  # crash, and never echoes userinfo.
+  local origin
+  if [ "$D_MODE" = "remote" ] && [ -d "$D_ROOT" ]; then
+    if ! origin="$(git -C "$D_ROOT" remote get-url origin 2>/dev/null)"; then
+      warnings+=("drafting root $D_ROOT has no origin remote")
+    elif origin_has_credentials "$origin"; then
+      warnings+=("drafting root origin for $(origin_host "$origin") carries credentials; refusing to use it")
+    fi
+  fi
 
   if [ -n "$D_STORE" ]; then
     if [ "$registration" = "stale" ]; then
@@ -1912,7 +2155,7 @@ PY
 
   local warning
   for warning in ${warnings[@]+"${warnings[@]}"}; do
-    printf 'drafting: warning: %s\n' "$warning" >&2
+    printf 'drafting: warning: %s\n' "$warning" | redact_text >&2
   done
 
   exit "$exit_code"
