@@ -1068,6 +1068,311 @@ do_use_local() {
   with_writer_lock _use_local_body "$cfg"
 }
 
+# ---------------------------------------------------------------------------
+# Read-only commands: path and status
+#
+# Both resolve through resolve_drafting and never clone, register, create, or
+# write. `path` prints one value on stdout; `status` prints a human block or one
+# JSON object and sends warnings to stderr. `path` never touches the store
+# registry; `status` only reads it through `openspec store list` and
+# `openspec store doctor`.
+# ---------------------------------------------------------------------------
+
+# Echo the configured relative layout value for a subpath name.
+layout_rel() {
+  case "$1" in
+    docs) printf '%s\n' "$D_LAYOUT_DOCS" ;;
+    specs) printf '%s\n' "$D_LAYOUT_SPECS" ;;
+    changes) printf '%s\n' "$D_LAYOUT_CHANGES" ;;
+    issues) printf '%s\n' "$D_LAYOUT_ISSUES" ;;
+    ledger) printf '%s\n' "$D_LAYOUT_LEDGER" ;;
+    *) return 2 ;;
+  esac
+}
+
+# Resolve a layout value under the drafting root without requiring it to exist.
+layout_abs() {
+  local name="$1" rel
+  rel="$(layout_rel "$name")" || return 2
+  realpath -m -- "$D_ROOT/$rel"
+}
+
+# Report registered, unregistered, or stale from `openspec store list --json`.
+# A missing ID, an unsafe ID, an unavailable CLI, or unparsable JSON is unknown.
+store_registration_state() {
+  local id="${1-}" state
+  if [ -z "$id" ] || ! validate_store_id "$id"; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if ! state="$(store_list_json 2>/dev/null | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("unknown")
+    raise SystemExit(0)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("root") or ""
+    print("registered" if root and os.path.isdir(root) else "stale")
+    raise SystemExit(0)
+print("unregistered")
+' "$id")"; then
+    printf 'unknown\n'
+    return 0
+  fi
+  printf '%s\n' "$state"
+}
+
+# Report healthy or unhealthy from the doctor JSON. A missing/unsafe ID or a
+# doctor error (for example store_not_found) is unknown, never healthy.
+store_doctor_state() {
+  local id="${1-}" state
+  if [ -z "$id" ] || ! validate_store_id "$id"; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if ! command -v openspec >/dev/null 2>&1; then
+    printf 'unknown\n'
+    return 0
+  fi
+  if ! state="$(openspec store doctor "$id" --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("unknown")
+    raise SystemExit(0)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("openspec_root") or {}
+    metadata = store.get("metadata") or {}
+    errors = [
+        item for item in (store.get("status") or [])
+        if item.get("severity") == "error"
+    ]
+    if root.get("healthy") is True and metadata.get("valid") is True and not errors:
+        print("healthy")
+    else:
+        print("unhealthy")
+    raise SystemExit(0)
+print("unknown")
+' "$id")"; then
+    printf 'unknown\n'
+    return 0
+  fi
+  printf '%s\n' "$state"
+}
+
+do_path() {
+  local selected=0 want="root"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --docs|--specs|--changes|--issues|--ledger|--store)
+        selected=$((selected + 1))
+        want="${1#--}"
+        shift
+        ;;
+      -*)
+        die_usage "unknown option for drafting path: $1"
+        ;;
+      *)
+        die_usage "drafting path takes flags only: $1"
+        ;;
+    esac
+  done
+  if [ "$selected" -gt 1 ]; then
+    die_usage "drafting path accepts exactly one of --docs --specs --changes --issues --ledger --store"
+  fi
+
+  resolve_drafting
+
+  if [ "$want" = "store" ]; then
+    if [ -z "$D_STORE" ]; then
+      die_config "no store ID is configured for the drafting source"
+    fi
+    printf '%s\n' "$D_STORE"
+    return 0
+  fi
+
+  if [ ! -d "$D_ROOT" ]; then
+    printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" >&2
+    exit 4
+  fi
+  if [ "$D_MODE" = "fallback" ]; then
+    warn_local_fallback "$D_ROOT"
+  fi
+
+  local value
+  if [ "$want" = "root" ]; then
+    value="$D_ROOT"
+  else
+    value="$(layout_abs "$want")"
+    if [ ! -e "$value" ]; then
+      printf 'drafting: warning: layout %s path %s does not exist\n' \
+        "$want" "$value" >&2
+    fi
+  fi
+  printf '%s\n' "$value"
+}
+
+do_status() {
+  local as_json=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json)
+        as_json=1
+        shift
+        ;;
+      -*)
+        die_usage "unknown option for drafting status: $1"
+        ;;
+      *)
+        die_usage "drafting status takes no positional arguments: $1"
+        ;;
+    esac
+  done
+
+  resolve_drafting
+
+  local label present active registration doctor exit_code=0
+  local -a warnings=()
+  local name path
+
+  case "$D_MODE" in
+    local|fallback)
+      label="local-only"
+      warnings+=("$D_ROOT is local-only; it is unbacked and unsynced and its privacy is not verified")
+      ;;
+    *)
+      label="private"
+      ;;
+  esac
+
+  if [ -d "$project_root/.drafting" ]; then
+    present=true
+  else
+    present=false
+  fi
+  if [ "$D_MODE" = "fallback" ]; then
+    active=true
+  else
+    active=false
+  fi
+
+  registration="$(store_registration_state "$D_STORE")"
+  doctor="$(store_doctor_state "$D_STORE")"
+
+  if [ -n "$D_STORE" ]; then
+    if [ "$registration" = "stale" ]; then
+      warnings+=("store $D_STORE is registered to a missing path; run drafting ensure")
+    elif [ "$registration" = "unregistered" ]; then
+      warnings+=("store $D_STORE is not registered on this machine; run drafting ensure")
+    fi
+    if [ "$doctor" = "unhealthy" ]; then
+      warnings+=("store $D_STORE doctor reports an unhealthy OpenSpec root")
+    fi
+  fi
+
+  local docs specs changes issues ledger
+  docs="$(layout_abs docs)"
+  specs="$(layout_abs specs)"
+  changes="$(layout_abs changes)"
+  issues="$(layout_abs issues)"
+  ledger="$(layout_abs ledger)"
+  for name in docs specs changes issues ledger; do
+    path="$(layout_abs "$name")"
+    if [ ! -e "$path" ]; then
+      warnings+=("layout $name path $path does not exist")
+    fi
+  done
+
+  if [ "$D_MODE" = "remote" ] && [ "$D_VISIBILITY" != "private" ]; then
+    warnings+=("visibility $D_VISIBILITY is not private; refusing to use $D_ROOT")
+    exit_code=3
+  fi
+  if [ "$D_MODE" = "remote" ] && [ ! -d "$D_ROOT" ]; then
+    warnings+=("drafting root $D_ROOT is unavailable")
+    if [ "$exit_code" -eq 0 ]; then
+      exit_code=4
+    fi
+  fi
+
+  if [ "$as_json" -eq 1 ]; then
+    python3 - "$D_SOURCE" "$D_MODE" "$D_ROOT" "$label" "$D_VISIBILITY" \
+      "$D_STORE" "$registration" "$doctor" "$present" "$active" \
+      "$docs" "$specs" "$changes" "$issues" "$ledger" \
+      ${warnings[@]+"${warnings[@]}"} <<'PY'
+import json
+import sys
+
+args = sys.argv[1:]
+fixed = args[:15]
+warnings = args[15:]
+source, mode, root, label, visibility, store, registration, doctor, present, \
+    active, docs, specs, changes, issues, ledger = fixed
+
+data = {
+    "source": source,
+    "mode": mode,
+    "root": root,
+    "label": label,
+    "visibility": visibility,
+    "layout": {
+        "docs": docs,
+        "specs": specs,
+        "changes": changes,
+        "issues": issues,
+        "ledger": ledger,
+    },
+    "warnings": warnings,
+    "fallback": {
+        "present": present == "true",
+        "active": active == "true",
+    },
+    "store": store if store else None,
+    "registration": registration,
+    "doctor": doctor,
+}
+sys.stdout.write(json.dumps(data) + "\n")
+PY
+  else
+    printf 'source: %s\n' "$D_SOURCE"
+    printf 'mode: %s\n' "$D_MODE"
+    printf 'root: %s\n' "$D_ROOT"
+    printf 'label: %s\n' "$label"
+    printf 'visibility: %s\n' "$D_VISIBILITY"
+    printf 'store: %s\n' "${D_STORE:--}"
+    printf 'registration: %s\n' "$registration"
+    printf 'doctor: %s\n' "$doctor"
+    printf 'fallback.present: %s\n' "$present"
+    printf 'fallback.active: %s\n' "$active"
+    printf 'layout.docs: %s\n' "$docs"
+    printf 'layout.specs: %s\n' "$specs"
+    printf 'layout.changes: %s\n' "$changes"
+    printf 'layout.issues: %s\n' "$issues"
+    printf 'layout.ledger: %s\n' "$ledger"
+    printf 'warnings: %s\n' "${#warnings[@]}"
+  fi
+
+  local warning
+  for warning in ${warnings[@]+"${warnings[@]}"}; do
+    printf 'drafting: warning: %s\n' "$warning" >&2
+  done
+
+  exit "$exit_code"
+}
+
 main() {
   local command="${1:-}"
   case "$command" in
@@ -1089,10 +1394,7 @@ main() {
   case "$command" in
     path)
       shift
-      if [ "$#" -ne 0 ]; then
-        die_usage "drafting path takes no options in this change"
-      fi
-      resolve_fallback_path
+      do_path "$@"
       ;;
     init)
       shift
@@ -1102,7 +1404,11 @@ main() {
       shift
       do_use_local "$@"
       ;;
-    status|ensure|check)
+    status)
+      shift
+      do_status "$@"
+      ;;
+    ensure|check)
       printf 'drafting: %s is not implemented in this change\n' "$command" >&2
       exit 1
       ;;

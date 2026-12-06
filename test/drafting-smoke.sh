@@ -208,6 +208,123 @@ expected_fallback_id() {
   printf 'drafting-local-%s\n' "${digest:0:12}"
 }
 
+# The default layout value for each subpath flag.
+default_layout_rel() {
+  case "$1" in
+    docs) printf 'docs\n' ;;
+    specs) printf 'openspec/specs\n' ;;
+    changes) printf 'openspec/changes\n' ;;
+    issues) printf 'issues\n' ;;
+    ledger) printf 'ledger\n' ;;
+  esac
+}
+
+assert_exit() {
+  local label="$1" want="$2"
+  if [ "$RUN_STATUS" -eq "$want" ]; then
+    pass "$label: exit $want"
+  else
+    bad "$label: exit $want (got $RUN_STATUS)"
+  fi
+}
+
+# Read a (possibly dotted) key from a JSON file. Booleans print true/false and a
+# null prints <null>.
+json_field() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    value = json.load(handle)
+for key in sys.argv[2].split("."):
+    value = value[key]
+if isinstance(value, bool):
+    print("true" if value else "false")
+elif value is None:
+    print("<null>")
+else:
+    print(value)
+PY
+}
+
+assert_json_field() {
+  local label="$1" file="$2" key="$3" want="$4" got
+  if ! got="$(json_field "$file" "$key" 2>/dev/null)"; then
+    bad "$label: $key=$want (unreadable)"
+    return 0
+  fi
+  if [ "$got" = "$want" ]; then
+    pass "$label: $key=$want"
+  else
+    bad "$label: $key=$want (got '$got')"
+  fi
+}
+
+# Assert one JSON object with the required keys and value domains.
+assert_status_schema() {
+  local label="$1" file="$2" detail
+  if detail="$(python3 - "$file" 2>&1 <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+if not isinstance(data, dict):
+    raise SystemExit("root is not a JSON object")
+required = [
+    "source", "mode", "root", "label", "visibility", "layout", "warnings",
+    "fallback", "store", "registration", "doctor",
+]
+missing = [key for key in required if key not in data]
+if missing:
+    raise SystemExit("missing key(s): %s" % ", ".join(missing))
+domains = {
+    "source": {"cli", "env", "config", "fallback"},
+    "mode": {"remote", "local", "fallback"},
+    "label": {"private", "local-only"},
+    "visibility": {"private", "public", "unknown", "local-only"},
+    "registration": {"registered", "unregistered", "stale", "unknown"},
+    "doctor": {"healthy", "unhealthy", "unknown"},
+}
+for key, allowed in domains.items():
+    if data[key] not in allowed:
+        raise SystemExit("%s=%r is outside its domain" % (key, data[key]))
+layout = data["layout"]
+if not isinstance(layout, dict):
+    raise SystemExit("layout is not an object")
+if set(layout) != {"docs", "specs", "changes", "issues", "ledger"}:
+    raise SystemExit("layout keys are wrong: %r" % sorted(layout))
+for key, value in layout.items():
+    if not isinstance(value, str) or not value.startswith("/"):
+        raise SystemExit("layout.%s is not an absolute path" % key)
+if not isinstance(data["warnings"], list):
+    raise SystemExit("warnings is not a list")
+if not all(isinstance(item, str) for item in data["warnings"]):
+    raise SystemExit("warnings holds a non-string")
+fallback = data["fallback"]
+if not isinstance(fallback, dict):
+    raise SystemExit("fallback is not an object")
+if set(fallback) != {"present", "active"}:
+    raise SystemExit("fallback keys are wrong: %r" % sorted(fallback))
+for key in ("present", "active"):
+    if not isinstance(fallback[key], bool):
+        raise SystemExit("fallback.%s is not a boolean" % key)
+if data["store"] is not None and not isinstance(data["store"], str):
+    raise SystemExit("store is not a string or null")
+print("ok")
+PY
+)"; then
+    if [ "$detail" = "ok" ]; then
+      pass "$label: JSON has the required keys and value domains"
+    else
+      bad "$label: JSON schema ($detail)"
+    fi
+  else
+    bad "$label: JSON schema ($detail)"
+  fi
+}
+
 # Source the helper in a subshell, call resolve_drafting, and print the resolved
 # globals as KEY=value lines. A nonzero resolve exit leaves stdout empty.
 call_resolve() {
@@ -2687,11 +2804,599 @@ EOF
   fi
 }
 
+case_path_readonly() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "path-readonly: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local fallback="$PROJECT/.drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  mkdir -p "$fallback"
+  chmod 700 "$fallback"
+  local expected
+  expected="$(realpath -m -- "$fallback")"
+
+  # The implicit fallback prints exactly one absolute path on stdout and the
+  # local-only warning on stderr only.
+  run_capture "$ROOT/default.out" "$ROOT/default.err" "$helper" path
+  assert_exit "path-readonly: default fallback" 0
+  if [ "$RUN_STDOUT" = "$expected" ]; then
+    pass "path-readonly: default prints exactly the absolute fallback path"
+  else
+    bad "path-readonly: default prints exactly the absolute fallback path (got '$RUN_STDOUT')"
+  fi
+  local word
+  for word in local-only unbacked unsynced; do
+    if printf '%s\n' "$RUN_STDERR" | grep -qi -- "$word"; then
+      pass "path-readonly: fallback warning mentions $word"
+    else
+      bad "path-readonly: fallback warning mentions $word"
+    fi
+    if printf '%s\n' "$RUN_STDOUT" | grep -qi -- "$word"; then
+      bad "path-readonly: fallback warning keeps $word off stdout"
+    else
+      pass "path-readonly: fallback warning keeps $word off stdout"
+    fi
+  done
+
+  # Each subpath flag prints the layout path under the root and warns that the
+  # missing subpath does not exist, still exiting 0.
+  local flag rel want
+  for flag in docs specs changes issues ledger; do
+    rel="$(default_layout_rel "$flag")"
+    want="$(realpath -m -- "$fallback/$rel")"
+    run_capture "$ROOT/$flag.out" "$ROOT/$flag.err" "$helper" path "--$flag"
+    assert_exit "path-readonly: --$flag" 0
+    if [ "$RUN_STDOUT" = "$want" ]; then
+      pass "path-readonly: --$flag prints $rel under the root"
+    else
+      bad "path-readonly: --$flag prints $rel under the root (got '$RUN_STDOUT', want '$want')"
+    fi
+    if printf '%s\n' "$RUN_STDERR" | grep -qF -- "does not exist" &&
+      printf '%s\n' "$RUN_STDERR" | grep -qF -- "$want"; then
+      pass "path-readonly: --$flag warns about the missing subpath on stderr"
+    else
+      bad "path-readonly: --$flag warns about the missing subpath on stderr"
+    fi
+  done
+
+  # Multiple flags, an unknown flag, and a positional argument are usage errors.
+  run_capture "$ROOT/multi.out" "$ROOT/multi.err" "$helper" path --docs --specs
+  assert_exit "path-readonly: multiple flags" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "path-readonly: multiple flags write nothing to stdout"
+  else
+    bad "path-readonly: multiple flags write nothing to stdout"
+  fi
+  run_capture "$ROOT/multi2.out" "$ROOT/multi2.err" "$helper" path --store --ledger
+  assert_exit "path-readonly: --store with a layout flag" 2
+  run_capture "$ROOT/unknown.out" "$ROOT/unknown.err" "$helper" path --bogus
+  assert_exit "path-readonly: unknown flag" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "path-readonly: unknown flag writes nothing to stdout"
+  else
+    bad "path-readonly: unknown flag writes nothing to stdout"
+  fi
+
+  # Nothing was cloned, created, or written while the root existed.
+  if [ ! -e "$cfg" ]; then
+    pass "path-readonly: path writes no config"
+  else
+    bad "path-readonly: path writes no config"
+  fi
+  if [ ! -e "$XDG_DATA_HOME/openspec/stores/registry.yaml" ]; then
+    pass "path-readonly: path creates no store registry"
+  else
+    bad "path-readonly: path creates no store registry"
+  fi
+  if [ -z "$(find "$fallback" -mindepth 1 -print -quit)" ]; then
+    pass "path-readonly: path materializes nothing in the fallback"
+  else
+    bad "path-readonly: path materializes nothing in the fallback"
+  fi
+
+  # A missing root exits 4 for the root and every subpath, and creates nothing.
+  rm -rf "$fallback"
+  run_capture "$ROOT/absent.out" "$ROOT/absent.err" "$helper" path
+  assert_exit "path-readonly: missing root" 4
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "path-readonly: missing root writes nothing to stdout"
+  else
+    bad "path-readonly: missing root writes nothing to stdout"
+  fi
+  if [ ! -e "$fallback" ]; then
+    pass "path-readonly: missing root is not created"
+  else
+    bad "path-readonly: missing root is not created"
+  fi
+  run_capture "$ROOT/absent-docs.out" "$ROOT/absent-docs.err" \
+    "$helper" path --docs
+  assert_exit "path-readonly: missing root with --docs" 4
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "path-readonly: missing root with --docs writes nothing to stdout"
+  else
+    bad "path-readonly: missing root with --docs writes nothing to stdout"
+  fi
+}
+
+case_store_path() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "store-path: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "store-path: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local store_root="$ROOT/store-root"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup store-id --path "$store_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "store-path: store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  local registry="$XDG_DATA_HOME/openspec/stores/registry.yaml"
+
+  # A custom openspec_root moves specs and changes under it.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$store_root",
+  "store": "store-id",
+  "openspec_root": "control"
+}
+JSON
+  run_capture "$ROOT/store.out" "$ROOT/store.err" "$helper" path --store
+  assert_exit "store-path: --store" 0
+  if [ "$RUN_STDOUT" = "store-id" ]; then
+    pass "store-path: --store prints only the store ID"
+  else
+    bad "store-path: --store prints only the store ID (got '$RUN_STDOUT')"
+  fi
+  if [ -z "$RUN_STDERR" ]; then
+    pass "store-path: --store writes nothing to stderr"
+  else
+    bad "store-path: --store writes nothing to stderr (got '$RUN_STDERR')"
+  fi
+  run_capture "$ROOT/specs.out" "$ROOT/specs.err" "$helper" path --specs
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/control/specs")" ]; then
+    pass "store-path: --specs follows a custom openspec_root"
+  else
+    bad "store-path: --specs follows a custom openspec_root (got '$RUN_STDOUT')"
+  fi
+  run_capture "$ROOT/changes.out" "$ROOT/changes.err" "$helper" path --changes
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/control/changes")" ]; then
+    pass "store-path: --changes follows a custom openspec_root"
+  else
+    bad "store-path: --changes follows a custom openspec_root (got '$RUN_STDOUT')"
+  fi
+
+  # Without an override, specs and changes default under openspec/.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$store_root",
+  "store": "store-id"
+}
+JSON
+  run_capture "$ROOT/default-specs.out" "$ROOT/default-specs.err" \
+    "$helper" path --specs
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/openspec/specs")" ]; then
+    pass "store-path: --specs defaults under openspec/"
+  else
+    bad "store-path: --specs defaults under openspec/ (got '$RUN_STDOUT')"
+  fi
+  run_capture "$ROOT/default-changes.out" "$ROOT/default-changes.err" \
+    "$helper" path --changes
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/openspec/changes")" ]; then
+    pass "store-path: --changes defaults under openspec/"
+  else
+    bad "store-path: --changes defaults under openspec/ (got '$RUN_STDOUT')"
+  fi
+
+  # --store still prints the configured ID when the store is unregistered, and
+  # the read itself does not rewrite the registry.
+  run_capture "$ROOT/unreg.out" "$ROOT/unreg.err" \
+    "$real_openspec" store unregister store-id --json
+  local registry_after=""
+  if [ -f "$registry" ]; then
+    registry_after="$(sha256sum "$registry" | awk '{print $1}')"
+  fi
+  run_capture "$ROOT/unreg-path.out" "$ROOT/unreg-path.err" \
+    "$helper" path --store
+  assert_exit "store-path: --store while unregistered" 0
+  if [ "$RUN_STDOUT" = "store-id" ]; then
+    pass "store-path: --store prints the ID even when unregistered"
+  else
+    bad "store-path: --store prints the ID even when unregistered (got '$RUN_STDOUT')"
+  fi
+  if [ -n "$registry_after" ] && [ -f "$registry" ] &&
+    [ "$registry_after" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "store-path: path leaves the store registry unchanged"
+  elif [ -z "$registry_after" ] && [ ! -f "$registry" ]; then
+    pass "store-path: path creates no store registry of its own"
+  else
+    bad "store-path: path leaves the store registry unchanged"
+  fi
+
+  # A missing store ID is exit 2, not a path.
+  rm -f "$cfg"
+  mkdir -p "$PROJECT/.drafting"
+  run_capture "$ROOT/no-id.out" "$ROOT/no-id.err" "$helper" path --store
+  assert_exit "store-path: missing store ID" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "store-path: missing store ID writes nothing to stdout"
+  else
+    bad "store-path: missing store ID writes nothing to stdout"
+  fi
+}
+
+case_status() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "status: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "status: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local fallback="$PROJECT/.drafting"
+  local remote_root="$ROOT/remote-root"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup status-id --path "$remote_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "status: remote store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  mkdir -p "$fallback"
+  chmod 700 "$fallback"
+  printf 'keep\n' >"$fallback/keep.txt"
+
+  status_has() {
+    if printf '%s\n' "$RUN_STDOUT" | grep -qF -- "$1"; then
+      pass "status: $2"
+    else
+      bad "status: $2"
+    fi
+  }
+
+  # A remote private config with an existing .drafting keeps it and reports the
+  # fallback inactive.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/status-repo",
+  "path": "$remote_root",
+  "store": "status-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  local cfg_before
+  cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/remote.out" "$ROOT/remote.err" "$helper" status
+  assert_exit "status: remote private config" 0
+  status_has "source: config" "human output names the source"
+  status_has "mode: remote" "human output names the mode"
+  status_has "root: $(realpath -m -- "$remote_root")" "human output names the root"
+  status_has "label: private" "human output names the label"
+  status_has "visibility: private" "human output names the visibility"
+  status_has "store: status-id" "human output names the store"
+  status_has "registration: registered" "human output names the registration"
+  status_has "doctor: healthy" "human output names the doctor state"
+  status_has "fallback.present: true" "human output reports the fallback present"
+  status_has "fallback.active: false" "human output reports the fallback inactive"
+  if [ "$(cat "$fallback/keep.txt" 2>/dev/null)" = "keep" ]; then
+    pass "status: remote config leaves existing .drafting data intact"
+  else
+    bad "status: remote config leaves existing .drafting data intact"
+  fi
+  if [ "$cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "status: status leaves the config unchanged"
+  else
+    bad "status: status leaves the config unchanged"
+  fi
+  if [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "status: status takes no writer lock"
+  else
+    bad "status: status takes no writer lock"
+  fi
+
+  # A local config reports local-only and the unbacked/unsynced warnings.
+  local local_root="$ROOT/local-root"
+  run_capture "$ROOT/local-setup.out" "$ROOT/local-setup.err" \
+    "$real_openspec" store setup local-id --path "$local_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "status: local store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$local_root",
+  "store": "local-id"
+}
+JSON
+  run_capture "$ROOT/local.out" "$ROOT/local.err" "$helper" status
+  assert_exit "status: local config" 0
+  status_has "mode: local" "local config reports the local mode"
+  status_has "label: local-only" "local config reports the local-only label"
+  status_has "visibility: local-only" "local config reports local-only visibility"
+  local word
+  for word in local-only unbacked unsynced; do
+    if printf '%s\n' "$RUN_STDERR" | grep -qi -- "$word"; then
+      pass "status: local config warning mentions $word"
+    else
+      bad "status: local config warning mentions $word"
+    fi
+  done
+
+  # With no config the fallback is active and remains read-only.
+  rm -f "$cfg"
+  run_capture "$ROOT/fallback.out" "$ROOT/fallback.err" "$helper" status
+  assert_exit "status: fallback config" 0
+  status_has "source: fallback" "fallback reports the fallback source"
+  status_has "mode: fallback" "fallback reports the fallback mode"
+  status_has "label: local-only" "fallback reports the local-only label"
+  status_has "fallback.present: true" "fallback reports itself present"
+  status_has "fallback.active: true" "fallback reports itself active"
+  if [ "$(cat "$fallback/keep.txt" 2>/dev/null)" = "keep" ]; then
+    pass "status: fallback keeps existing data intact"
+  else
+    bad "status: fallback keeps existing data intact"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "status: fallback status writes no config"
+  else
+    bad "status: fallback status writes no config"
+  fi
+
+  # A configured remote that is not cloned reports the missing root and exits 4.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/absent-repo",
+  "path": "$ROOT/absent-root",
+  "store": "status-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/absent.out" "$ROOT/absent.err" "$helper" status
+  assert_exit "status: missing remote root" 4
+  status_has "root: $(realpath -m -- "$ROOT/absent-root")" \
+    "missing remote root still reports the root"
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'unavailable\|missing\|warning'; then
+    pass "status: missing remote root warns on stderr"
+  else
+    bad "status: missing remote root warns on stderr"
+  fi
+}
+
+case_store_status() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "store-status: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "store-status: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local store_root="$ROOT/json-store"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup json-id --path "$store_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "store-status: store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$store_root",
+  "store": "json-id"
+}
+JSON
+  local registry="$XDG_DATA_HOME/openspec/stores/registry.yaml"
+  local registry_before=""
+  if [ -f "$registry" ]; then
+    registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  fi
+
+  # Registered and healthy: one parseable object with every key.
+  run_capture "$ROOT/healthy.out" "$ROOT/healthy.err" "$helper" status --json
+  assert_exit "store-status: registered healthy" 0
+  assert_status_schema "store-status: registered healthy" "$ROOT/healthy.out"
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    source config
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    mode local
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    root "$(realpath -m -- "$store_root")"
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    label local-only
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    visibility local-only
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    store json-id
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    registration registered
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    doctor healthy
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    fallback.present false
+  assert_json_field "store-status: registered healthy" "$ROOT/healthy.out" \
+    fallback.active false
+  if [ -n "$registry_before" ] && [ -f "$registry" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "store-status: status leaves the store registry unchanged"
+  else
+    bad "store-status: status leaves the store registry unchanged"
+  fi
+
+  # A registered store whose OpenSpec root is broken is unhealthy, not unknown.
+  rm -f "$store_root/openspec/config.yaml"
+  run_capture "$ROOT/unhealthy.out" "$ROOT/unhealthy.err" \
+    "$helper" status --json
+  assert_exit "store-status: unhealthy" 0
+  assert_status_schema "store-status: unhealthy" "$ROOT/unhealthy.out"
+  assert_json_field "store-status: unhealthy" "$ROOT/unhealthy.out" \
+    registration registered
+  assert_json_field "store-status: unhealthy" "$ROOT/unhealthy.out" \
+    doctor unhealthy
+
+  # An unregistered ID is distinguished from the other states.
+  run_capture "$ROOT/unreg.out" "$ROOT/unreg.err" \
+    "$real_openspec" store unregister json-id --json
+  run_capture "$ROOT/unregistered.out" "$ROOT/unregistered.err" \
+    "$helper" status --json
+  assert_exit "store-status: unregistered" 0
+  assert_status_schema "store-status: unregistered" "$ROOT/unregistered.out"
+  assert_json_field "store-status: unregistered" "$ROOT/unregistered.out" \
+    registration unregistered
+  assert_json_field "store-status: unregistered" "$ROOT/unregistered.out" \
+    doctor unknown
+
+  # A registration whose root was deleted is stale and doctor is unhealthy.
+  local stale_root="$ROOT/stale-store"
+  run_capture "$ROOT/stale-setup.out" "$ROOT/stale-setup.err" \
+    "$real_openspec" store setup stale-id --path "$stale_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "store-status: stale store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  rm -rf "$stale_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/stale-repo",
+  "path": "$stale_root",
+  "store": "stale-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/stale.out" "$ROOT/stale.err" "$helper" status --json
+  assert_exit "store-status: stale root is unavailable" 4
+  assert_status_schema "store-status: stale" "$ROOT/stale.out"
+  assert_json_field "store-status: stale" "$ROOT/stale.out" \
+    root "$(realpath -m -- "$stale_root")"
+  assert_json_field "store-status: stale" "$ROOT/stale.out" store stale-id
+  assert_json_field "store-status: stale" "$ROOT/stale.out" \
+    registration stale
+  assert_json_field "store-status: stale" "$ROOT/stale.out" \
+    doctor unhealthy
+
+  # Public and unknown visibility print the object and exit 3.
+  local pub_root="$ROOT/pub-store"
+  run_capture "$ROOT/pub-setup.out" "$ROOT/pub-setup.err" \
+    "$real_openspec" store setup pub-id --path "$pub_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "store-status: public store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/pub-repo",
+  "path": "$pub_root",
+  "store": "pub-id",
+  "visibility": "public",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/public.out" "$ROOT/public.err" "$helper" status --json
+  assert_exit "store-status: public visibility" 3
+  assert_status_schema "store-status: public" "$ROOT/public.out"
+  assert_json_field "store-status: public" "$ROOT/public.out" \
+    visibility public
+  assert_json_field "store-status: public" "$ROOT/public.out" \
+    registration registered
+  assert_json_field "store-status: public" "$ROOT/public.out" doctor healthy
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'public\|refus'; then
+    pass "store-status: public refusal is named in warnings"
+  else
+    bad "store-status: public refusal is named in warnings"
+  fi
+
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/pub-repo",
+  "path": "$pub_root",
+  "store": "pub-id",
+  "visibility": "unknown",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/unknown.out" "$ROOT/unknown.err" "$helper" status --json
+  assert_exit "store-status: unknown visibility" 3
+  assert_status_schema "store-status: unknown visibility" "$ROOT/unknown.out"
+  assert_json_field "store-status: unknown visibility" "$ROOT/unknown.out" \
+    visibility unknown
+
+  # status created nothing in the project or the fallback.
+  if [ ! -e "$PROJECT/.drafting" ]; then
+    pass "store-status: status creates no fallback"
+  else
+    bad "store-status: status creates no fallback"
+  fi
+  if [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "store-status: status takes no writer lock"
+  else
+    bad "store-status: status takes no writer lock"
+  fi
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config local-mode local-register local-fallback
+    invalid-config store-config local-mode local-register local-fallback \
+    path-readonly store-path status store-status
 fi
 
 for requested in "$@"; do
@@ -2710,6 +3415,10 @@ for requested in "$@"; do
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;
+    path-readonly) case_path_readonly ;;
+    store-path) case_store_path ;;
+    status) case_status ;;
+    store-status) case_store_status ;;
     *)
       bad "unknown case '$requested'"
       ;;
