@@ -25,6 +25,7 @@ Usage:
   repo switch <branch> [--create]
   repo pr <number>
   repo worktree <name> <branch>
+  repo visibility <owner>/<repo>
 
 Clones go under /workspace/repos/<owner>/<repo>; local sources go under
 /workspace/repos/local/<name>. Worktrees go under
@@ -56,6 +57,197 @@ validate_slug() {
   name="${slug#*/}"
   validate_component "$owner" "repository owner"
   validate_component "$name" "repository name"
+}
+
+# Visibility has its own slug validation so an invalid input exits 2 without
+# changing the exit code of any existing repo command.
+visibility_usage_error() {
+  printf 'repo: %s\n' "$*" >&2
+  exit 2
+}
+
+validate_visibility_component() {
+  local value="$1" label="$2"
+  case "$value" in
+    ''|-*|.|..) visibility_usage_error "invalid $label" ;;
+  esac
+  [[ "$value" =~ $COMPONENT_RE ]] || visibility_usage_error "invalid $label"
+}
+
+validate_visibility_slug() {
+  local slug="$1" owner name
+  case "$slug" in
+    */*/*|*/|/*)
+      visibility_usage_error "invalid repository; expected <owner>/<repo>"
+      ;;
+    */*) ;;
+    *)
+      visibility_usage_error "invalid repository; expected <owner>/<repo>"
+      ;;
+  esac
+  owner="${slug%%/*}"
+  name="${slug#*/}"
+  validate_visibility_component "$owner" "repository owner"
+  validate_visibility_component "$name" "repository name"
+}
+
+# Print the bare host from a URL, dropping any credentials and port.
+url_host() {
+  local url="$1" rest host
+  rest="${url#*://}"
+  rest="${rest%%/*}"
+  rest="${rest##*@}"
+  case "$rest" in
+    \[*\]:*)
+      host="${rest#\[}"
+      host="${host%%\]*}"
+      ;;
+    *:*)
+      host="${rest%%:*}"
+      ;;
+    *)
+      host="$rest"
+      ;;
+  esac
+  printf '%s\n' "$host" | tr '[:upper:]' '[:lower:]'
+}
+
+visibility_api_url() {
+  local server_host="$1"
+  if [ -n "${GITHUB_API_URL:-}" ]; then
+    printf '%s\n' "$GITHUB_API_URL"
+  elif [ "$server_host" = github.com ]; then
+    printf 'https://api.github.com\n'
+  else
+    printf 'https://%s\n' "$server_host"
+  fi
+}
+
+visibility_hosts_pair() {
+  local server_host="$1" api_host="$2"
+  if [ "$server_host" = github.com ]; then
+    [ "$api_host" = api.github.com ]
+    return
+  fi
+  [ "$api_host" = "$server_host" ] || [ "$api_host" = "api.$server_host" ]
+}
+
+# Drop secret values, auth headers, token shapes, and URL userinfo from text
+# before it can reach stdout or stderr.
+redact_text() {
+  python3 -c "$(cat <<'PY'
+import os
+import re
+import sys
+
+text = sys.stdin.read()
+for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN"):
+    secret = os.environ.get(key, "")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+patterns = (
+    (r"(?im)^[ \t]*(?:proxy-)?authorization[ \t]*:[^\n]*$", "[REDACTED]"),
+    (r"(?i)\b(?:proxy-)?authorization\s*:\s*(?:bearer|token|basic)?\s*[^\s]+",
+     "[REDACTED]"),
+    (r"(?i)\b(?:bearer|token)\s+[A-Za-z0-9._~+/=-]{8,}", "[REDACTED]"),
+    (r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", "[REDACTED]"),
+    (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED]"),
+    (r"\bglpat-[A-Za-z0-9_-]{20,}\b", "[REDACTED]"),
+    (r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED]"),
+    (r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1"),
+)
+for pattern, replacement in patterns:
+    text = re.sub(pattern, replacement, text)
+sys.stdout.write(text)
+PY
+)"
+}
+
+parse_visibility_json() {
+  python3 -c "$(cat <<'PY'
+import json
+import sys
+
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except (ValueError, UnicodeDecodeError):
+    print("unknown")
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("unknown")
+    raise SystemExit(0)
+private = data.get("private")
+visibility = data.get("visibility")
+if private is True and visibility in (None, "private"):
+    print("private")
+elif private is False and visibility in (None, "public"):
+    print("public")
+elif private is None and visibility == "private":
+    print("private")
+elif private is None and visibility == "public":
+    print("public")
+else:
+    print("unknown")
+PY
+)"
+}
+
+cmd_visibility() {
+  [ "$#" -eq 1 ] || visibility_usage_error "usage: repo visibility <owner>/<repo>"
+  local slug="$1" server_host api_host auth_host response_file api_status
+  local response error visibility
+  validate_visibility_slug "$slug"
+
+  server_host="$(url_host "$GITHUB_SERVER")"
+  if [ -z "$server_host" ]; then
+    printf 'unknown\n'
+    printf 'repo: visibility: cannot determine the GitHub server host\n' >&2
+    exit 3
+  fi
+  api_host="$(url_host "$(visibility_api_url "$server_host")")"
+  if ! visibility_hosts_pair "$server_host" "$api_host"; then
+    printf 'unknown\n'
+    printf 'repo: visibility: GitHub API host does not match the server host\n' >&2
+    exit 3
+  fi
+  if [ -n "${GH_HOST:-}" ]; then
+    auth_host="$(printf '%s\n' "$GH_HOST" | tr '[:upper:]' '[:lower:]')"
+    if [ "$auth_host" != "$server_host" ]; then
+      printf 'unknown\n'
+      printf 'repo: visibility: GitHub auth host does not match the server host\n' >&2
+      exit 3
+    fi
+  fi
+
+  select_auth
+  response_file="$(mktemp "${TMPDIR:-/tmp}/repo-visibility.XXXXXX")"
+  set +e
+  error="$(gh_run api "repos/$slug" 2>&1 >"$response_file")"
+  api_status=$?
+  set -e
+  response="$(cat "$response_file")"
+  rm -f -- "$response_file"
+
+  if [ "$api_status" -ne 0 ]; then
+    printf 'unknown\n'
+    if [ -n "$error" ]; then
+      printf 'repo: visibility: GitHub API request failed: %s\n' \
+        "$(printf '%s' "$error" | redact_text)" >&2
+    else
+      printf 'repo: visibility: GitHub API request failed\n' >&2
+    fi
+    exit 3
+  fi
+
+  visibility="$(printf '%s' "$response" | parse_visibility_json 2>/dev/null)" \
+    || visibility=""
+  case "$visibility" in
+    private) printf 'private\n'; exit 0 ;;
+    public) printf 'public\n'; exit 3 ;;
+    *) printf 'unknown\n'; exit 3 ;;
+  esac
 }
 
 ensure_root() {
@@ -411,6 +603,7 @@ case "$command" in
   switch) cmd_switch "$@" ;;
   pr) cmd_pr "$@" ;;
   worktree) cmd_worktree "$@" ;;
+  visibility) cmd_visibility "$@" ;;
   -h|--help|help) usage ;;
   *)
     usage >&2

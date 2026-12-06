@@ -798,8 +798,281 @@ EOF
   fi
 }
 
+case_repo_visibility() {
+  new_isolated_root
+  PROJECT="$ROOT/project"
+  mkdir -p "$PROJECT/.devcontainer/bin"
+  local source_helper="$REPO/.devcontainer/bin/repo"
+  if [ ! -f "$source_helper" ]; then
+    bad "repo-visibility: .devcontainer/bin/repo exists"
+    return 0
+  fi
+  install -m 700 "$source_helper" "$PROJECT/.devcontainer/bin/repo"
+  local helper="$PROJECT/.devcontainer/bin/repo"
+
+  # The helper must never turn on shell tracing.
+  if grep -Eq '(^|[^[:alnum:]_])set[[:space:]]+-[[:alnum:]]*x' "$source_helper"; then
+    bad "repo-visibility: repo helper does not enable set -x"
+  else
+    pass "repo-visibility: repo helper does not enable set -x"
+  fi
+
+  # A fake gh on PATH records its argv and token exposure and returns a
+  # visibility chosen by FAKE_VIS.
+  local fakebin="$ROOT/bin"
+  mkdir -p "$fakebin"
+  cat >"$fakebin/gh" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'argv:'
+  for arg in "$@"; do printf ' <%s>' "$arg"; done
+  printf '\n'
+  if [ -n "${GH_TOKEN:-}" ]; then
+    printf 'gh-token: set\n'
+  else
+    printf 'gh-token: unset\n'
+  fi
+} >>"${GH_LOG:?}"
+case "${FAKE_VIS:-private}" in
+  private) printf '{"private":true,"visibility":"private"}\n' ;;
+  public) printf '{"private":false,"visibility":"public"}\n' ;;
+  internal) printf '{"private":false,"visibility":"internal"}\n' ;;
+  contradictory) printf '{"private":false,"visibility":"mystery"}\n' ;;
+  malformed) printf 'this is not json\n' ;;
+  failure)
+    printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" >&2
+    printf 'request failed for credential %s\n' "${GH_TOKEN:-}" >&2
+    exit 1
+    ;;
+  *) printf '{}\n' ;;
+esac
+EOF
+  chmod +x "$fakebin/gh"
+
+  local synthetic_token='ghp_SYNTHETIC0123456789abcdefABCDEF'
+  local log="$ROOT/gh.log"
+  export GH_LOG="$log"
+  : >"$log"
+
+  local -a base=(env
+    -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN
+    -u GITHUB_APP_CLIENT_ID -u GITHUB_APP_ID -u GITHUB_APP_INSTALLATION_ID
+    -u GITHUB_APP_PRIVATE_KEY_FILE -u GITHUB_APP_ENV_FILE -u GITHUB_ENV_FILE
+    -u GH_HOST
+    PATH="$fakebin:$PATH"
+    HOME="$HOME"
+    GITHUB_TOKEN="$synthetic_token"
+    GITHUB_SERVER_URL=https://github.com
+    GITHUB_API_URL=https://api.github.com
+    FAKE_VIS=private)
+
+  # Assert a command's stdout/stderr carry no token, auth header, or
+  # credential-bearing URL.
+  check_clean() {
+    local label="$1" out="$2" err="$3" leaked=0 file
+    for file in "$out" "$err"; do
+      if grep -qF -- "$synthetic_token" "$file"; then
+        bad "repo-visibility: $label leaks the synthetic token"
+        leaked=1
+      fi
+      if grep -Eqi 'authorization[[:space:]]*:' "$file"; then
+        bad "repo-visibility: $label leaks an Authorization header"
+        leaked=1
+      fi
+      if grep -qE '://[^/@[:space:]]+@' "$file"; then
+        bad "repo-visibility: $label prints a credential-bearing URL"
+        leaked=1
+      fi
+    done
+    if [ "$leaked" -eq 0 ]; then
+      pass "repo-visibility: $label keeps secrets out of stdout and stderr"
+    fi
+  }
+
+  # Private: stdout exactly private and exit 0.
+  : >"$log"
+  run_capture "$ROOT/private.out" "$ROOT/private.err" \
+    "${base[@]}" FAKE_VIS=private "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "repo-visibility: private exits 0"
+  else
+    bad "repo-visibility: private exits 0 (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "private" ]; then
+    pass "repo-visibility: private prints exactly private"
+  else
+    bad "repo-visibility: private prints exactly private (got '$RUN_STDOUT')"
+  fi
+  check_clean "private" "$ROOT/private.out" "$ROOT/private.err"
+  if [ -s "$log" ] && grep -qF '<repos/octo/private-repo>' "$log"; then
+    pass "repo-visibility: private queries repos/<owner>/<name>"
+  else
+    bad "repo-visibility: private queries repos/<owner>/<name>"
+  fi
+  if grep -qF 'gh-token: set' "$log"; then
+    pass "repo-visibility: private sends the selected token to gh"
+  else
+    bad "repo-visibility: private sends the selected token to gh"
+  fi
+
+  # Public: stdout public and exit 3.
+  : >"$log"
+  run_capture "$ROOT/public.out" "$ROOT/public.err" \
+    "${base[@]}" FAKE_VIS=public "$helper" visibility octo/public-repo
+  if [ "$RUN_STATUS" -eq 3 ]; then
+    pass "repo-visibility: public exits 3"
+  else
+    bad "repo-visibility: public exits 3 (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "public" ]; then
+    pass "repo-visibility: public prints exactly public"
+  else
+    bad "repo-visibility: public prints exactly public (got '$RUN_STDOUT')"
+  fi
+  check_clean "public" "$ROOT/public.out" "$ROOT/public.err"
+
+  # Internal visibility is unknown: exit 3.
+  : >"$log"
+  run_capture "$ROOT/internal.out" "$ROOT/internal.err" \
+    "${base[@]}" FAKE_VIS=internal "$helper" visibility octo/internal-repo
+  if [ "$RUN_STATUS" -eq 3 ] && [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: internal prints unknown and exits 3"
+  else
+    bad "repo-visibility: internal prints unknown and exits 3 (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  check_clean "internal" "$ROOT/internal.out" "$ROOT/internal.err"
+
+  # A contradictory/non-public visibility value is unknown: exit 3.
+  : >"$log"
+  run_capture "$ROOT/contradictory.out" "$ROOT/contradictory.err" \
+    "${base[@]}" FAKE_VIS=contradictory "$helper" visibility octo/mystery-repo
+  if [ "$RUN_STATUS" -eq 3 ] && [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: contradictory API output prints unknown and exits 3"
+  else
+    bad "repo-visibility: contradictory API output prints unknown and exits 3 (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  check_clean "contradictory" "$ROOT/contradictory.out" "$ROOT/contradictory.err"
+
+  # Malformed API output is unknown: exit 3.
+  : >"$log"
+  run_capture "$ROOT/malformed.out" "$ROOT/malformed.err" \
+    "${base[@]}" FAKE_VIS=malformed "$helper" visibility octo/malformed-repo
+  if [ "$RUN_STATUS" -eq 3 ] && [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: malformed API output prints unknown and exits 3"
+  else
+    bad "repo-visibility: malformed API output prints unknown and exits 3 (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  check_clean "malformed" "$ROOT/malformed.out" "$ROOT/malformed.err"
+
+  # API failure with a synthetic token in stderr: unknown, exit 3, redacted.
+  : >"$log"
+  run_capture "$ROOT/failure.out" "$ROOT/failure.err" \
+    "${base[@]}" FAKE_VIS=failure "$helper" visibility octo/failure-repo
+  if [ "$RUN_STATUS" -eq 3 ]; then
+    pass "repo-visibility: API failure exits 3"
+  else
+    bad "repo-visibility: API failure exits 3 (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: API failure prints exactly unknown"
+  else
+    bad "repo-visibility: API failure prints exactly unknown (got '$RUN_STDOUT')"
+  fi
+  if grep -qF '[REDACTED]' "$ROOT/failure.err"; then
+    pass "repo-visibility: API failure stderr is redacted"
+  else
+    bad "repo-visibility: API failure stderr is redacted"
+  fi
+  check_clean "API failure" "$ROOT/failure.out" "$ROOT/failure.err"
+
+  # Invalid slug: exit 2 before any gh invocation.
+  : >"$log"
+  run_capture "$ROOT/invalid.out" "$ROOT/invalid.err" \
+    "${base[@]}" FAKE_VIS=private "$helper" visibility octo/private/extra
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "repo-visibility: invalid slug exits 2"
+  else
+    bad "repo-visibility: invalid slug exits 2 (got $RUN_STATUS)"
+  fi
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "repo-visibility: invalid slug writes nothing to stdout"
+  else
+    bad "repo-visibility: invalid slug writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+  if [ ! -s "$log" ]; then
+    pass "repo-visibility: invalid slug invokes no gh"
+  else
+    bad "repo-visibility: invalid slug invokes no gh"
+  fi
+  check_clean "invalid slug" "$ROOT/invalid.out" "$ROOT/invalid.err"
+
+  # A mismatched GH_HOST exits 3 and sends no token.
+  : >"$log"
+  run_capture "$ROOT/ghhost.out" "$ROOT/ghhost.err" \
+    "${base[@]}" FAKE_VIS=private GH_HOST=other.example \
+    "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 3 ] && [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: mismatched GH_HOST prints unknown and exits 3"
+  else
+    bad "repo-visibility: mismatched GH_HOST prints unknown and exits 3 (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  if [ ! -s "$log" ]; then
+    pass "repo-visibility: mismatched GH_HOST invokes no gh"
+  else
+    bad "repo-visibility: mismatched GH_HOST invokes no gh"
+  fi
+  check_clean "mismatched GH_HOST" "$ROOT/ghhost.out" "$ROOT/ghhost.err"
+
+  # A mismatched GITHUB_API_URL exits 3 and sends no token.
+  : >"$log"
+  run_capture "$ROOT/apihost.out" "$ROOT/apihost.err" \
+    "${base[@]}" FAKE_VIS=private GITHUB_API_URL=https://api.other.example \
+    "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 3 ] && [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: mismatched API host prints unknown and exits 3"
+  else
+    bad "repo-visibility: mismatched API host prints unknown and exits 3 (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  if [ ! -s "$log" ]; then
+    pass "repo-visibility: mismatched API host invokes no gh"
+  else
+    bad "repo-visibility: mismatched API host invokes no gh"
+  fi
+  check_clean "mismatched API host" "$ROOT/apihost.out" "$ROOT/apihost.err"
+
+  # A credential-bearing server URL is never printed on success.
+  : >"$log"
+  run_capture "$ROOT/credurl.out" "$ROOT/credurl.err" \
+    "${base[@]}" FAKE_VIS=private \
+    GITHUB_SERVER_URL="https://user:$synthetic_token@github.com" \
+    GITHUB_API_URL=https://api.github.com \
+    "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 0 ] && [ "$RUN_STDOUT" = "private" ]; then
+    pass "repo-visibility: credential-bearing server URL still prints only private"
+  else
+    bad "repo-visibility: credential-bearing server URL still prints only private (status $RUN_STATUS, got '$RUN_STDOUT')"
+  fi
+  check_clean "credential-bearing server URL" "$ROOT/credurl.out" "$ROOT/credurl.err"
+
+  # usage lists the new command without changing the old ones.
+  run_capture "$ROOT/help.out" "$ROOT/help.err" "$helper" --help
+  if grep -Eq 'repo visibility <owner>/<repo>' "$ROOT/help.out"; then
+    pass "repo-visibility: usage lists repo visibility <owner>/<repo>"
+  else
+    bad "repo-visibility: usage lists repo visibility <owner>/<repo>"
+  fi
+  local command
+  for command in clone fork list switch pr worktree; do
+    if grep -Eq "(^|[[:space:]])repo $command([[:space:]]|$)" "$ROOT/help.out"; then
+      pass "repo-visibility: usage still lists repo $command"
+    else
+      bad "repo-visibility: usage still lists repo $command"
+    fi
+  done
+}
+
 if [ "$#" -eq 0 ]; then
-  printf 'Usage: %s helper fallback-path fallback-ignore store-capability store-registry store-routing\n' \
+  printf 'Usage: %s helper fallback-path fallback-ignore store-capability store-registry store-routing repo-visibility\n' \
     "$(basename -- "$0")" >&2
   exit 2
 fi
@@ -812,6 +1085,7 @@ for requested in "$@"; do
     store-capability) case_store_capability ;;
     store-registry) case_store_registry ;;
     store-routing) case_store_routing ;;
+    repo-visibility) case_repo_visibility ;;
     *)
       bad "unknown case '$requested'"
       ;;
