@@ -1509,10 +1509,17 @@ do_check() {
     check_fail store-doctor "no store ID to diagnose"
   fi
 
-  if fallback_is_ignored; then
-    check_ok fallback-ignore
+  # Only the active fallback, or an existing .drafting directory, depends on
+  # the ignore rule. An inactive and absent fallback must not fail a healthy
+  # remote or local configuration in a project without the rule.
+  if [ "${D_MODE:-}" = "fallback" ] || [ -e "$project_root/.drafting" ]; then
+    if fallback_is_ignored; then
+      check_ok fallback-ignore
+    else
+      check_fail fallback-ignore ".drafting is not ignored by Git"
+    fi
   else
-    check_fail fallback-ignore ".drafting is not ignored by Git"
+    check_ok fallback-ignore "fallback not active"
   fi
 
   for name in docs specs changes issues ledger; do

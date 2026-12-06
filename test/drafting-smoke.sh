@@ -3615,6 +3615,53 @@ JSON
     fi
   fi
 
+  # An inactive fallback is not gated by the ignore rule. A healthy remote
+  # config in a project with no .drafting ignore rule and no .drafting
+  # directory is OK; an existing .drafting directory still requires the rule.
+  local inactive="$ROOT/inactive-fallback"
+  if make_git_project "$inactive" 0; then
+    local inactive_helper="$inactive/.devcontainer/bin/drafting"
+    local inactive_store="$ROOT/inactive-store"
+    run_capture "$ROOT/inactive-setup.out" "$ROOT/inactive-setup.err" \
+      "$real_openspec" store setup inactive-id --path "$inactive_store" \
+      --no-init-git --json
+    if [ "$RUN_STATUS" -ne 0 ]; then
+      bad "check: inactive fallback store fixture is created"
+    else
+      write_config "$inactive/.devcontainer/drafting.json" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/inactive-repo",
+  "path": "$inactive_store",
+  "store": "inactive-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+      run_capture "$ROOT/inactive.out" "$ROOT/inactive.err" \
+        "$inactive_helper" check
+      assert_exit "check: inactive fallback without ignore rule" 0
+      check_has "OK fallback-ignore" \
+        "inactive fallback reports the ignore check as not applicable"
+      if printf '%s\n' "$RUN_STDOUT" |
+        grep -qE '^(WARN|FAIL) fallback-ignore'; then
+        bad "check: inactive fallback does not fail the ignore check"
+      else
+        pass "check: inactive fallback does not fail the ignore check"
+      fi
+
+      mkdir -p "$inactive/.drafting"
+      run_capture "$ROOT/inactive-dir.out" "$ROOT/inactive-dir.err" \
+        "$inactive_helper" check
+      assert_exit "check: inactive fallback directory unignored" 1
+      check_has "FAIL fallback-ignore" \
+        "an existing unignored .drafting is still a failure"
+    fi
+  else
+    bad "check: inactive fallback project fixture is created"
+  fi
+
   # A missing root fails with exit 4 and is not created.
   rm -f "$cfg"
   rm -rf "$PROJECT/.drafting"
