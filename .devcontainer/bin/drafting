@@ -2,8 +2,9 @@
 # Drafting helper. Resolves a private drafting repository, an explicit local
 # path, or the local .drafting fallback. This change implements the CLI
 # contract, project-root resolution, the fallback path, the OpenSpec 2.1.1
-# capability check, safe store registry helpers, and layered config resolution;
-# the writer commands land in later changes.
+# capability check, safe store registry helpers, layered config resolution, and
+# the local/fallback writers (`init --local` and `use-local`); remote writers
+# land in later changes.
 set -euo pipefail
 
 # Resolve the project root from the helper's real location, never the current
@@ -17,8 +18,8 @@ project_root="$(cd -- "$helper_dir/../.." && pwd -P)"
 usage() {
   cat <<'EOF'
 Usage:
-  drafting init [--repo <owner>/<name> | --local <path>] [--init-store]
-  drafting use-local [--local <path>]
+  drafting init [--repo <owner>/<name> | --local <path>] [--init-store] [--store <id>]
+  drafting use-local
   drafting status [--json]
   drafting path [--store | --docs | --specs | --changes | --issues | --ledger]
   drafting ensure
@@ -738,6 +739,312 @@ resolve_drafting() {
   D_LAYOUT_LEDGER="$ledger"
 }
 
+# ---------------------------------------------------------------------------
+# Local and fallback writers
+#
+# `init --local` registers an explicit local OpenSpec root; `use-local`
+# materializes the project's implicit .drafting fallback. Both validate every
+# input, write the config last, and take the writer lock so two runs cannot
+# interleave. Config writes are a mode-600 temp file in the same directory plus
+# an atomic rename.
+# ---------------------------------------------------------------------------
+
+die_operational() {
+  printf 'drafting: %s\n' "$*" >&2
+  exit 1
+}
+
+warn_local_fallback() {
+  printf 'drafting: warning: %s is a local-only fallback; it is unbacked and unsynced\n' \
+    "$1" >&2
+}
+
+# The stable fallback ID from decision 7: 12 hex characters of the SHA-256 of
+# the physical project root, hashed with no trailing newline.
+local_fallback_id() {
+  local root="${1-}" digest
+  [ -n "$root" ] || return 2
+  digest="$(printf '%s' "$root" | sha256sum | awk '{print $1}')" || return 1
+  printf 'drafting-local-%s\n' "${digest:0:12}"
+}
+
+# An OpenSpec root is present when the CLI created its config. Health comes
+# from the doctor JSON after registration, never from this probe alone.
+openspec_root_present() {
+  [ -f "$1/openspec/config.yaml" ]
+}
+
+# Resolve a local path exactly once: it must exist, be a real directory (not a
+# symlink), and be absolute. Any other shape is a usage error.
+validate_local_directory() {
+  local path="${1-}"
+  [ -n "$path" ] || die_usage "--local requires a path"
+  case "$path" in
+    /*) ;;
+    *) die_usage "--local requires an absolute path" ;;
+  esac
+  [ -e "$path" ] || die_usage "local path does not exist: $path"
+  [ ! -L "$path" ] || die_usage "local path must not be a symlink: $path"
+  [ -d "$path" ] || die_usage "local path is not a directory: $path"
+  realpath -- "$path"
+}
+
+# Store ID precedence for an explicit local path: --store, then the path's own
+# metadata, then the validated basename. A config `store` is never reused here:
+# it may belong to a different remote repository.
+resolve_local_store_id() {
+  local root="$1" explicit="${2-}" metadata base
+  if [ -n "$explicit" ]; then
+    validate_store_id "$explicit" || die_config "invalid store ID '$explicit'"
+    printf '%s\n' "$explicit"
+    return 0
+  fi
+  if [ -f "$root/.openspec-store/store.yaml" ]; then
+    if ! metadata="$(store_metadata_id "$root")"; then
+      die_config "store metadata at $root/.openspec-store/store.yaml is invalid"
+    fi
+    printf '%s\n' "$metadata"
+    return 0
+  fi
+  base="$(basename -- "$root")"
+  validate_store_id "$base" ||
+    die_config "cannot derive a store ID from '$root'; pass --store"
+  printf '%s\n' "$base"
+}
+
+# Register and then verify health from the doctor JSON. A duplicate ID at
+# another path fails registration; the CLI's status message (which names the
+# existing path) is relayed to stderr so the caller sees both checkouts.
+register_and_check_local_store() {
+  local id="$1" root="$2" output
+  if ! output="$(register_store_path "$id" "$root" 2>&1)"; then
+    printf 'drafting: failed to register store %s at %s\n' "$id" "$root" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+  if ! store_is_healthy "$id"; then
+    die_operational "store '$id' at $root is not healthy"
+  fi
+}
+
+# The config target for a writer: DRAFTING_CONFIG when set (relative to the
+# project root) or .devcontainer/drafting.json by default.
+config_write_path() {
+  local raw
+  if [ -n "${DRAFTING_CONFIG:-}" ]; then
+    raw="$DRAFTING_CONFIG"
+  else
+    raw="$project_root/.devcontainer/drafting.json"
+  fi
+  case "$raw" in
+    /*) ;;
+    *) raw="$project_root/$raw" ;;
+  esac
+  realpath -m -- "$raw"
+}
+
+# Refuse a config that would land outside the project root, is tracked, is not
+# ignored by Git, or (when it already exists) is not mode 600.
+check_config_target() {
+  local path="$1" rel mode
+  case "$path" in
+    "$project_root"/*) ;;
+    *) die_config "config file must resolve inside the project root" ;;
+  esac
+  rel="${path#"$project_root"/}"
+  if git -C "$project_root" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+    die_config "config file is tracked; refusing $rel"
+  fi
+  if ! git -C "$project_root" check-ignore -q -- "$rel"; then
+    die_config "config file is not git-ignored: $rel"
+  fi
+  if [ -f "$path" ]; then
+    mode="$(stat -c '%a' -- "$path" 2>/dev/null || true)"
+    [ "$mode" = "600" ] ||
+      die_config "config file must be mode 600 (found ${mode:-unknown})"
+  fi
+}
+
+local_config_json() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "version": 1,
+    "mode": "local",
+    "path": sys.argv[1],
+    "store": sys.argv[2],
+    "openspec_root": sys.argv[3],
+    "visibility": "local-only",
+}, indent=2) + "\n")
+PY
+}
+
+# Write the config through a same-directory temp file, chmod 600, and an atomic
+# rename. The temp file is removed if any step fails.
+write_private_config() {
+  local path="$1" body="$2" dir tmp
+  check_config_target "$path"
+  dir="$(dirname -- "$path")"
+  mkdir -p -- "$dir" || die_operational "cannot create $dir"
+  tmp="$(mktemp "$dir/.drafting.json.XXXXXX")" ||
+    die_operational "cannot create a temporary config file in $dir"
+  if ! { chmod 600 -- "$tmp" &&
+    printf '%s\n' "$body" >"$tmp" &&
+    mv -f -- "$tmp" "$path"; }; then
+    rm -f -- "$tmp"
+    die_operational "cannot write config $path"
+  fi
+}
+
+# Serialize writers on .devcontainer/.drafting.lock. The body runs in a
+# subshell holding the flock; its exit status becomes ours.
+with_writer_lock() {
+  local lockdir="$project_root/.devcontainer"
+  local lock="$lockdir/.drafting.lock"
+  mkdir -p -- "$lockdir" || die_operational "cannot create $lockdir"
+  (flock -x 9; "$@") 9>"$lock" || exit $?
+}
+
+_init_local_body() {
+  local root="$1" cli_store="$2" init_store="$3" cfg="$4"
+  local id body
+  if ! openspec_root_present "$root"; then
+    if [ "$init_store" -ne 1 ]; then
+      die_operational "local path $root has no OpenSpec root; rerun with --init-store"
+    fi
+    if [ -n "$(find "$root" -mindepth 1 -print -quit)" ]; then
+      die_operational "local path $root is not empty and has no OpenSpec root; refusing to initialize"
+    fi
+    if ! openspec init --tools none --no-animation "$root" >&2; then
+      die_operational "openspec init failed for $root"
+    fi
+    if ! openspec_root_present "$root"; then
+      die_operational "openspec init did not create an OpenSpec root at $root"
+    fi
+  fi
+  id="$(resolve_local_store_id "$root" "$cli_store")"
+  register_and_check_local_store "$id" "$root"
+  body="$(local_config_json "$root" "$id" "openspec")"
+  write_private_config "$cfg" "$body"
+  printf 'drafting: warning: %s is a local-only drafting store; privacy is not verified\n' \
+    "$root" >&2
+  printf '%s\n' "$root"
+}
+
+do_init_local() {
+  local local_arg="" cli_store="" init_store=0 root cfg
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --local)
+        [ "$#" -ge 2 ] || die_usage "--local requires <path>"
+        local_arg="$2"
+        shift 2
+        ;;
+      --local=*)
+        local_arg="${1#*=}"
+        shift
+        ;;
+      --store)
+        [ "$#" -ge 2 ] || die_usage "--store requires <id>"
+        cli_store="$2"
+        shift 2
+        ;;
+      --store=*)
+        cli_store="${1#*=}"
+        shift
+        ;;
+      --init-store)
+        init_store=1
+        shift
+        ;;
+      --repo|--repo=*)
+        die_operational "drafting init --repo is not implemented in this change"
+        ;;
+      -*)
+        die_usage "unknown option for drafting init: $1"
+        ;;
+      *)
+        die_usage "local path '$1' requires --local"
+        ;;
+    esac
+  done
+  [ -n "$local_arg" ] || die_usage "drafting init requires --local <path>"
+  if [ -n "$cli_store" ]; then
+    validate_store_id "$cli_store" || die_config "invalid store ID '$cli_store'"
+  fi
+  root="$(validate_local_directory "$local_arg")"
+  cfg="$(config_write_path)"
+  check_config_target "$cfg"
+  with_writer_lock _init_local_body "$root" "$cli_store" "$init_store" "$cfg"
+}
+
+_use_local_body() {
+  local cfg="$1"
+  local fallback="$project_root/.drafting"
+  local id existing body
+  if [ -L "$fallback" ]; then
+    die_config "fallback $fallback must not be a symlink"
+  fi
+  id="$(local_fallback_id "$project_root")"
+  validate_store_id "$id" || die_config "invalid fallback store ID '$id'"
+  if [ -d "$fallback" ] &&
+    [ -n "$(find "$fallback" -mindepth 1 -print -quit)" ]; then
+    if ! openspec_root_present "$fallback"; then
+      die_operational "fallback $fallback contains data that is not an OpenSpec store; leaving it intact"
+    fi
+    if [ -f "$fallback/.openspec-store/store.yaml" ]; then
+      if ! existing="$(store_metadata_id "$fallback")"; then
+        die_operational "fallback $fallback has invalid store metadata"
+      fi
+      if [ "$existing" != "$id" ]; then
+        die_operational "fallback $fallback belongs to store '$existing', not '$id'"
+      fi
+    fi
+    register_and_check_local_store "$id" "$fallback"
+  else
+    if [ ! -d "$fallback" ]; then
+      (umask 077; mkdir -m 700 -- "$fallback") ||
+        die_operational "cannot create $fallback"
+    else
+      chmod 700 -- "$fallback" ||
+        die_operational "cannot set mode 700 on $fallback"
+    fi
+    if ! openspec store setup "$id" --path "$fallback" \
+      --no-init-git --json >/dev/null; then
+      die_operational "failed to set up fallback store '$id' at $fallback"
+    fi
+    register_and_check_local_store "$id" "$fallback"
+  fi
+  body="$(local_config_json "$fallback" "$id" "openspec")"
+  write_private_config "$cfg" "$body"
+  warn_local_fallback "$fallback"
+  printf '%s\n' "$fallback"
+}
+
+# The fallback must be Git-ignored before it is created or written. The mandated
+# probe is `.drafting`; host-init's ignore pattern is directory-only
+# (`/.drafting/`), which Git does not report for a path that does not exist yet,
+# so also probe the trailing-slash form. A pattern that ignores neither shape
+# still fails closed.
+fallback_is_ignored() {
+  git -C "$project_root" check-ignore -q .drafting && return 0
+  git -C "$project_root" check-ignore -q .drafting/ && return 0
+  return 1
+}
+
+do_use_local() {
+  local cfg
+  [ "$#" -eq 0 ] || die_usage "drafting use-local takes no options"
+  if ! fallback_is_ignored; then
+    die_operational "fallback $project_root/.drafting is not git-ignored; refusing to create or write it"
+  fi
+  cfg="$(config_write_path)"
+  check_config_target "$cfg"
+  with_writer_lock _use_local_body "$cfg"
+}
+
 main() {
   local command="${1:-}"
   case "$command" in
@@ -764,7 +1071,15 @@ main() {
       fi
       resolve_fallback_path
       ;;
-    init|use-local|status|ensure|check)
+    init)
+      shift
+      do_init_local "$@"
+      ;;
+    use-local)
+      shift
+      do_use_local "$@"
+      ;;
+    status|ensure|check)
       printf 'drafting: %s is not implemented in this change\n' "$command" >&2
       exit 1
       ;;

@@ -93,6 +93,121 @@ write_store_metadata() {
   printf 'version: 1\nid: %s\n' "$id" >"$root/.openspec-store/store.yaml"
 }
 
+# Create a disposable Git project with a helper copy and the drafting ignore
+# rules. Pass 0 as the second argument to leave .drafting unignored so a case can
+# prove the ignore refusal.
+make_git_project() {
+  local dir="$1" ignore_drafting="${2:-1}"
+  if [ ! -f "$REPO/.devcontainer/bin/drafting" ]; then
+    return 1
+  fi
+  mkdir -p "$dir/.devcontainer/bin"
+  install -m 700 "$REPO/.devcontainer/bin/drafting" \
+    "$dir/.devcontainer/bin/drafting"
+  {
+    if [ "$ignore_drafting" -eq 1 ]; then
+      printf '/.drafting/\n'
+    fi
+    printf '/.devcontainer/drafting.json\n/.devcontainer/.drafting.lock\n'
+  } >"$dir/.gitignore"
+  git init -q "$dir"
+}
+
+# Read one top-level key from a JSON config file. A missing key prints the
+# sentinel <missing> so an assertion can distinguish it from an empty string.
+config_value() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+key = sys.argv[2]
+if key not in data:
+    print("<missing>")
+elif isinstance(data[key], bool):
+    print("true" if data[key] else "false")
+else:
+    print(data[key])
+PY
+}
+
+assert_config_value() {
+  local label="$1" file="$2" key="$3" want="$4" got
+  if ! got="$(config_value "$file" "$key" 2>/dev/null)"; then
+    bad "$label: $key=$want (unreadable config)"
+    return 0
+  fi
+  if [ "$got" = "$want" ]; then
+    pass "$label: $key=$want"
+  else
+    bad "$label: $key=$want (got '$got')"
+  fi
+}
+
+assert_config_key_absent() {
+  local label="$1" file="$2" key="$3"
+  if python3 - "$file" "$key" 2>/dev/null <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+sys.exit(0 if sys.argv[2] in data else 1)
+PY
+  then
+    bad "$label: key $key is absent"
+  else
+    pass "$label: key $key is absent"
+  fi
+}
+
+assert_mode() {
+  local label="$1" path="$2" want="$3" got
+  got="$(stat -c '%a' -- "$path" 2>/dev/null || true)"
+  if [ "$got" = "$want" ]; then
+    pass "$label: mode $want"
+  else
+    bad "$label: mode $want (got ${got:-missing})"
+  fi
+}
+
+# True when the store doctor JSON reports a healthy OpenSpec root and valid
+# metadata for the ID.
+doctor_healthy() {
+  local id="$1"
+  openspec store doctor "$id" --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("openspec_root") or {}
+    metadata = store.get("metadata") or {}
+    errors = [
+        item for item in (store.get("status") or [])
+        if item.get("severity") == "error"
+    ]
+    if root.get("healthy") is True and metadata.get("valid") is True and not errors:
+        sys.exit(0)
+sys.exit(1)
+' "$id"
+}
+
+# The stable fallback ID from decision 7: 12 hex characters of the SHA-256 of
+# the physical project root, with no trailing newline in the hashed input.
+expected_fallback_id() {
+  local root="$1" digest
+  digest="$(printf '%s' "$(realpath -m -- "$root")" | sha256sum | awk '{print $1}')"
+  printf 'drafting-local-%s\n' "${digest:0:12}"
+}
+
 # Source the helper in a subshell, call resolve_drafting, and print the resolved
 # globals as KEY=value lines. A nonzero resolve exit leaves stdout empty.
 call_resolve() {
@@ -1893,11 +2008,557 @@ JSON
   assert_resolve_status "store-config: missing local directory" 4
 }
 
+case_local_mode() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "local-mode: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "local-mode: openspec is installed"
+    return 0
+  fi
+  local shim="$ROOT/shim"
+  mkdir -p "$shim"
+  cat >"$shim/openspec" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do printf '<%s>' "\$arg"; done >>"$ROOT/openspec.log"
+printf '\n' >>"$ROOT/openspec.log"
+exec "$real_openspec" "\$@"
+EOF
+  chmod +x "$shim/openspec"
+  export PATH="$shim:$PATH"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  # A local path supplied without --local is a usage error, not a source.
+  mkdir -p "$ROOT/positional"
+  run_capture "$ROOT/no-flag.out" "$ROOT/no-flag.err" \
+    "$helper" init "$ROOT/positional"
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-mode: path without --local exits 2"
+  else
+    bad "local-mode: path without --local exits 2 (got $RUN_STATUS)"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "local-mode: path without --local writes no config"
+  else
+    bad "local-mode: path without --local writes no config"
+  fi
+
+  # A relative path is refused.
+  mkdir -p "$ROOT/relative-dir"
+  run_capture "$ROOT/relative.out" "$ROOT/relative.err" \
+    bash -c 'cd -- "$1" && shift && exec "$@"' _ \
+    "$ROOT" "$helper" init --local relative-dir
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-mode: relative path exits 2"
+  else
+    bad "local-mode: relative path exits 2 (got $RUN_STATUS)"
+  fi
+
+  # A symlink to a real directory is refused.
+  mkdir -p "$ROOT/link-target"
+  ln -s "$ROOT/link-target" "$ROOT/link"
+  run_capture "$ROOT/symlink.out" "$ROOT/symlink.err" \
+    "$helper" init --local "$ROOT/link"
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-mode: symlink path exits 2"
+  else
+    bad "local-mode: symlink path exits 2 (got $RUN_STATUS)"
+  fi
+
+  # A missing path is a usage error up front.
+  run_capture "$ROOT/missing.out" "$ROOT/missing.err" \
+    "$helper" init --local "$ROOT/does-not-exist"
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-mode: missing path exits 2"
+  else
+    bad "local-mode: missing path exits 2 (got $RUN_STATUS)"
+  fi
+
+  # An empty non-OpenSpec directory needs explicit --init-store.
+  local empty="$ROOT/empty-local"
+  mkdir -p "$empty"
+  run_capture "$ROOT/empty.out" "$ROOT/empty.err" \
+    "$helper" init --local "$empty"
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "local-mode: empty non-OpenSpec without --init-store exits 1"
+  else
+    bad "local-mode: empty non-OpenSpec without --init-store exits 1 (got $RUN_STATUS)"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "local-mode: empty non-OpenSpec writes no config"
+  else
+    bad "local-mode: empty non-OpenSpec writes no config"
+  fi
+
+  # With --init-store the empty directory becomes a registered local store.
+  : >"$ROOT/openspec.log"
+  run_capture "$ROOT/init-store.out" "$ROOT/init-store.err" \
+    "$helper" init --local "$empty" --init-store
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-mode: --init-store succeeds"
+  else
+    bad "local-mode: --init-store succeeds (got $RUN_STATUS)"
+  fi
+  local expected_root
+  expected_root="$(realpath -m -- "$empty")"
+  if [ "$RUN_STDOUT" = "$expected_root" ]; then
+    pass "local-mode: success prints the resolved root on stdout"
+  else
+    bad "local-mode: success prints the resolved root on stdout (got '$RUN_STDOUT')"
+  fi
+  if grep -qF '<init>' "$ROOT/openspec.log"; then
+    pass "local-mode: --init-store runs openspec init"
+  else
+    bad "local-mode: --init-store runs openspec init"
+  fi
+  if [ -f "$cfg" ]; then
+    pass "local-mode: --init-store writes a config"
+  else
+    bad "local-mode: --init-store writes a config"
+  fi
+  assert_mode "local-mode: config is mode 600" "$cfg" 600
+  assert_config_value "local-mode: config version" "$cfg" version 1
+  assert_config_value "local-mode: config mode" "$cfg" mode local
+  assert_config_value "local-mode: config path" "$cfg" path "$expected_root"
+  assert_config_value "local-mode: config store" "$cfg" store empty-local
+  assert_config_value "local-mode: config openspec_root" "$cfg" openspec_root openspec
+  assert_config_value "local-mode: config visibility" "$cfg" visibility local-only
+  assert_config_key_absent "local-mode: config has no repo" "$cfg" repo
+  if [ -f "$empty/.openspec-store/store.yaml" ]; then
+    pass "local-mode: --init-store writes store metadata"
+  else
+    bad "local-mode: --init-store writes store metadata"
+  fi
+  if doctor_healthy empty-local; then
+    pass "local-mode: --init-store doctor is healthy"
+  else
+    bad "local-mode: --init-store doctor is healthy"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'local-only'; then
+    pass "local-mode: success labels the store local-only"
+  else
+    bad "local-mode: success labels the store local-only"
+  fi
+
+  # A non-empty non-OpenSpec directory is refused, even with --init-store, and
+  # its data is preserved.
+  local nonempty="$ROOT/nonempty-local"
+  mkdir -p "$nonempty"
+  printf 'keep me\n' >"$nonempty/keep.txt"
+  rm -f -- "$cfg"
+  run_capture "$ROOT/nonempty.out" "$ROOT/nonempty.err" \
+    "$helper" init --local "$nonempty" --init-store
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "local-mode: non-empty non-OpenSpec exits 1"
+  else
+    bad "local-mode: non-empty non-OpenSpec exits 1 (got $RUN_STATUS)"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "local-mode: non-empty non-OpenSpec writes no config"
+  else
+    bad "local-mode: non-empty non-OpenSpec writes no config"
+  fi
+  if [ -f "$nonempty/keep.txt" ] &&
+    [ "$(cat "$nonempty/keep.txt")" = "keep me" ]; then
+    pass "local-mode: non-empty data is preserved"
+  else
+    bad "local-mode: non-empty data is preserved"
+  fi
+
+  # A healthy existing OpenSpec root is registered without running init again.
+  local healthy="$ROOT/healthy-local"
+  "$real_openspec" init --tools none --no-animation "$healthy" >/dev/null 2>&1
+  local healthy_config_before
+  healthy_config_before="$(sha256sum "$healthy/openspec/config.yaml" | awk '{print $1}')"
+  : >"$ROOT/openspec.log"
+  run_capture "$ROOT/healthy.out" "$ROOT/healthy.err" \
+    "$helper" init --local "$healthy" --store healthy-id
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-mode: healthy existing root registers"
+  else
+    bad "local-mode: healthy existing root registers (got $RUN_STATUS)"
+  fi
+  if grep -qF '<init>' "$ROOT/openspec.log"; then
+    bad "local-mode: healthy existing root runs no openspec init"
+  else
+    pass "local-mode: healthy existing root runs no openspec init"
+  fi
+  if [ "$healthy_config_before" = \
+    "$(sha256sum "$healthy/openspec/config.yaml" | awk '{print $1}')" ]; then
+    pass "local-mode: healthy existing root is left intact"
+  else
+    bad "local-mode: healthy existing root is left intact"
+  fi
+  assert_config_value "local-mode: healthy root config store" "$cfg" store healthy-id
+  if [ -f "$healthy/.openspec-store/store.yaml" ]; then
+    pass "local-mode: healthy existing root gains store metadata"
+  else
+    bad "local-mode: healthy existing root gains store metadata"
+  fi
+  if doctor_healthy healthy-id; then
+    pass "local-mode: healthy existing root doctor is healthy"
+  else
+    bad "local-mode: healthy existing root doctor is healthy"
+  fi
+}
+
+case_local_register() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "local-register: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "local-register: openspec is installed"
+    return 0
+  fi
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  # Path metadata is authoritative over the basename when --store is absent.
+  local meta_root="$ROOT/meta-root"
+  run_capture "$ROOT/meta-setup.out" "$ROOT/meta-setup.err" \
+    "$real_openspec" store setup meta-id --path "$meta_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "local-register: metadata fixture setup succeeds (got $RUN_STATUS)"
+    return 0
+  fi
+  run_capture "$ROOT/meta-unregister.out" "$ROOT/meta-unregister.err" \
+    "$real_openspec" store unregister meta-id --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "local-register: metadata fixture unregisters (got $RUN_STATUS)"
+    return 0
+  fi
+  run_capture "$ROOT/meta.out" "$ROOT/meta.err" \
+    "$helper" init --local "$meta_root"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-register: unregistered healthy root registers"
+  else
+    bad "local-register: unregistered healthy root registers (got $RUN_STATUS)"
+  fi
+  assert_config_value "local-register: metadata ID wins" "$cfg" store meta-id
+  if doctor_healthy meta-id; then
+    pass "local-register: metadata ID doctor is healthy"
+  else
+    bad "local-register: metadata ID doctor is healthy"
+  fi
+
+  # An explicit --store ID works on a metadata-free healthy root.
+  local plain="$ROOT/plain-root"
+  "$real_openspec" init --tools none --no-animation "$plain" >/dev/null 2>&1
+  run_capture "$ROOT/plain.out" "$ROOT/plain.err" \
+    "$helper" init --local "$plain" --store cli-id
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-register: --store succeeds on a metadata-free root"
+  else
+    bad "local-register: --store succeeds on a metadata-free root (got $RUN_STATUS)"
+  fi
+  assert_config_value "local-register: --store ID is written" "$cfg" store cli-id
+  if grep -q '^id: cli-id$' "$plain/.openspec-store/store.yaml" 2>/dev/null; then
+    pass "local-register: --store ID is written to metadata"
+  else
+    bad "local-register: --store ID is written to metadata"
+  fi
+  if doctor_healthy cli-id; then
+    pass "local-register: --store ID doctor is healthy"
+  else
+    bad "local-register: --store ID doctor is healthy"
+  fi
+
+  # A duplicate ID registered at another path exits 1 and writes no config.
+  local dup_a="$ROOT/duplicate-a"
+  run_capture "$ROOT/dup-a.out" "$ROOT/dup-a.err" \
+    "$real_openspec" store setup dup-id --path "$dup_a" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "local-register: duplicate fixture setup succeeds (got $RUN_STATUS)"
+    return 0
+  fi
+  local dup_b="$ROOT/duplicate-b"
+  "$real_openspec" init --tools none --no-animation "$dup_b" >/dev/null 2>&1
+  rm -f -- "$cfg"
+  run_capture "$ROOT/dup.out" "$ROOT/dup.err" \
+    "$helper" init --local "$dup_b" --store dup-id
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "local-register: duplicate ID at another path exits 1"
+  else
+    bad "local-register: duplicate ID at another path exits 1 (got $RUN_STATUS)"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "local-register: duplicate ID writes no config"
+  else
+    bad "local-register: duplicate ID writes no config"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qF "$dup_a"; then
+    pass "local-register: duplicate error names the existing path"
+  else
+    bad "local-register: duplicate error names the existing path"
+  fi
+
+  # A metadata-free healthy root with no --store uses the validated basename.
+  local basename_root="$ROOT/plain-basename"
+  "$real_openspec" init --tools none --no-animation "$basename_root" >/dev/null 2>&1
+  run_capture "$ROOT/basename.out" "$ROOT/basename.err" \
+    "$helper" init --local "$basename_root"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-register: basename ID succeeds"
+  else
+    bad "local-register: basename ID succeeds (got $RUN_STATUS)"
+  fi
+  assert_config_value "local-register: basename ID is used" "$cfg" store plain-basename
+  if doctor_healthy plain-basename; then
+    pass "local-register: basename ID doctor is healthy"
+  else
+    bad "local-register: basename ID doctor is healthy"
+  fi
+}
+
+case_local_fallback() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "local-fallback: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "local-fallback: openspec is installed"
+    return 0
+  fi
+  local fallback="$PROJECT/.drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local expected_id
+  expected_id="$(expected_fallback_id "$PROJECT")"
+
+  # A first use-local creates the fallback store and the local config.
+  run_capture "$ROOT/use.out" "$ROOT/use.err" "$helper" use-local
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-fallback: use-local succeeds"
+  else
+    bad "local-fallback: use-local succeeds (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$fallback")" ]; then
+    pass "local-fallback: use-local prints the fallback root on stdout"
+  else
+    bad "local-fallback: use-local prints the fallback root on stdout (got '$RUN_STDOUT')"
+  fi
+  local word
+  for word in local-only unbacked unsynced; do
+    if printf '%s\n' "$RUN_STDERR" | grep -qi -- "$word"; then
+      pass "local-fallback: warning mentions $word"
+    else
+      bad "local-fallback: warning mentions $word"
+    fi
+  done
+  if [ -d "$fallback" ]; then
+    pass "local-fallback: use-local creates .drafting"
+  else
+    bad "local-fallback: use-local creates .drafting"
+  fi
+  assert_mode "local-fallback: fallback is mode 700" "$fallback" 700
+  if [ -f "$fallback/openspec/config.yaml" ]; then
+    pass "local-fallback: fallback has an OpenSpec root"
+  else
+    bad "local-fallback: fallback has an OpenSpec root"
+  fi
+  if [ -f "$cfg" ]; then
+    pass "local-fallback: use-local writes a config"
+  else
+    bad "local-fallback: use-local writes a config"
+  fi
+  assert_mode "local-fallback: config is mode 600" "$cfg" 600
+  assert_config_value "local-fallback: config version" "$cfg" version 1
+  assert_config_value "local-fallback: config mode" "$cfg" mode local
+  assert_config_value "local-fallback: config path" "$cfg" path "$(realpath -m -- "$fallback")"
+  assert_config_value "local-fallback: config store" "$cfg" store "$expected_id"
+  assert_config_value "local-fallback: config openspec_root" "$cfg" openspec_root openspec
+  assert_config_value "local-fallback: config visibility" "$cfg" visibility local-only
+  assert_config_key_absent "local-fallback: config has no repo" "$cfg" repo
+  if printf '%s\n' "$expected_id" | grep -Eqx 'drafting-local-[0-9a-f]{12}'; then
+    pass "local-fallback: store ID matches the stable pattern"
+  else
+    bad "local-fallback: store ID matches the stable pattern (got '$expected_id')"
+  fi
+  if grep -qx "id: $expected_id" \
+    "$fallback/.openspec-store/store.yaml" 2>/dev/null; then
+    pass "local-fallback: metadata carries the stable ID"
+  else
+    bad "local-fallback: metadata carries the stable ID"
+  fi
+  if doctor_healthy "$expected_id"; then
+    pass "local-fallback: fallback doctor is healthy"
+  else
+    bad "local-fallback: fallback doctor is healthy"
+  fi
+
+  # A second run is idempotent and keeps the same store ID.
+  run_capture "$ROOT/use2.out" "$ROOT/use2.err" "$helper" use-local
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-fallback: second use-local is idempotent"
+  else
+    bad "local-fallback: second use-local is idempotent (got $RUN_STATUS)"
+  fi
+  assert_config_value "local-fallback: second run keeps the store ID" \
+    "$cfg" store "$expected_id"
+  if doctor_healthy "$expected_id"; then
+    pass "local-fallback: second run doctor is healthy"
+  else
+    bad "local-fallback: second run doctor is healthy"
+  fi
+
+  # A subdirectory invocation anchors the fallback at the helper's project.
+  local project2="$ROOT/project2"
+  if ! make_git_project "$project2" 1; then
+    bad "local-fallback: second project fixture is created"
+    return 0
+  fi
+  mkdir -p "$project2/sub/dir"
+  run_capture "$ROOT/sub.out" "$ROOT/sub.err" \
+    bash -c 'cd -- "$1" && shift && exec "$@"' _ \
+    "$project2/sub/dir" "$project2/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-fallback: subdirectory invocation succeeds"
+  else
+    bad "local-fallback: subdirectory invocation succeeds (got $RUN_STATUS)"
+  fi
+  if [ -d "$project2/.drafting" ]; then
+    pass "local-fallback: subdirectory invocation creates the project fallback"
+  else
+    bad "local-fallback: subdirectory invocation creates the project fallback"
+  fi
+  assert_mode "local-fallback: project fallback is mode 700" \
+    "$project2/.drafting" 700
+  if [ ! -e "$project2/sub/dir/.drafting" ]; then
+    pass "local-fallback: subdirectory invocation creates no subdirectory fallback"
+  else
+    bad "local-fallback: subdirectory invocation creates no subdirectory fallback"
+  fi
+  assert_mode "local-fallback: second project config is mode 600" \
+    "$project2/.devcontainer/drafting.json" 600
+  assert_config_value "local-fallback: second project store ID" \
+    "$project2/.devcontainer/drafting.json" store "$(expected_fallback_id "$project2")"
+
+  # A failed ignore check exits 1 before any store setup or write.
+  local project3="$ROOT/project3"
+  if ! make_git_project "$project3" 0; then
+    bad "local-fallback: unignored project fixture is created"
+    return 0
+  fi
+  local fakebin="$ROOT/fakebin"
+  mkdir -p "$fakebin"
+  cat >"$fakebin/openspec" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf '2.1.1\n'
+  exit 0
+fi
+if [ "${1:-}" = "store" ] && [ "${2:-}" = "list" ]; then
+  printf '{"stores":[],"status":[]}\n'
+  exit 0
+fi
+if [ "${1:-}" = "store" ] && [ "${2:-}" = "doctor" ]; then
+  printf '{"stores":[],"status":[]}\n'
+  exit 0
+fi
+for arg in "$@"; do printf '<%s>' "$arg"; done >>"${FAKE_LOG:?}"
+printf '\n' >>"${FAKE_LOG:?}"
+exit 1
+EOF
+  chmod +x "$fakebin/openspec"
+  local fake_log="$ROOT/fake.log"
+  : >"$fake_log"
+  run_capture "$ROOT/ignored.out" "$ROOT/ignored.err" \
+    env PATH="$fakebin:$PATH" FAKE_LOG="$fake_log" \
+    "$project3/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "local-fallback: unignored fallback exits 1"
+  else
+    bad "local-fallback: unignored fallback exits 1 (got $RUN_STATUS)"
+  fi
+  if [ ! -e "$project3/.drafting" ]; then
+    pass "local-fallback: unignored fallback creates no .drafting"
+  else
+    bad "local-fallback: unignored fallback creates no .drafting"
+  fi
+  if [ ! -e "$project3/.devcontainer/drafting.json" ]; then
+    pass "local-fallback: unignored fallback writes no config"
+  else
+    bad "local-fallback: unignored fallback writes no config"
+  fi
+  if [ ! -s "$fake_log" ]; then
+    pass "local-fallback: unignored fallback runs no store setup"
+  else
+    bad "local-fallback: unignored fallback runs no store setup"
+  fi
+
+  # Existing non-store data is preserved and setup is refused.
+  local project4="$ROOT/project4"
+  if ! make_git_project "$project4" 1; then
+    bad "local-fallback: data project fixture is created"
+    return 0
+  fi
+  mkdir -p "$project4/.drafting"
+  printf 'precious\n' >"$project4/.drafting/keep.txt"
+  run_capture "$ROOT/data.out" "$ROOT/data.err" \
+    "$project4/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "local-fallback: existing non-store data exits 1"
+  else
+    bad "local-fallback: existing non-store data exits 1 (got $RUN_STATUS)"
+  fi
+  if [ -f "$project4/.drafting/keep.txt" ] &&
+    [ "$(cat "$project4/.drafting/keep.txt")" = "precious" ]; then
+    pass "local-fallback: existing data is preserved"
+  else
+    bad "local-fallback: existing data is preserved"
+  fi
+  if [ ! -e "$project4/.devcontainer/drafting.json" ]; then
+    pass "local-fallback: existing data writes no config"
+  else
+    bad "local-fallback: existing data writes no config"
+  fi
+
+  # An existing empty .drafting is repaired to mode 700 and materialized.
+  local project5="$ROOT/project5"
+  if ! make_git_project "$project5" 1; then
+    bad "local-fallback: empty project fixture is created"
+    return 0
+  fi
+  mkdir -p "$project5/.drafting"
+  chmod 755 "$project5/.drafting"
+  run_capture "$ROOT/empty.out" "$ROOT/empty.err" \
+    "$project5/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-fallback: existing empty fallback is materialized"
+  else
+    bad "local-fallback: existing empty fallback is materialized (got $RUN_STATUS)"
+  fi
+  assert_mode "local-fallback: repaired fallback is mode 700" \
+    "$project5/.drafting" 700
+  if doctor_healthy "$(expected_fallback_id "$project5")"; then
+    pass "local-fallback: repaired fallback doctor is healthy"
+  else
+    bad "local-fallback: repaired fallback doctor is healthy"
+  fi
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config
+    invalid-config store-config local-mode local-register local-fallback
 fi
 
 for requested in "$@"; do
@@ -1913,6 +2574,9 @@ for requested in "$@"; do
     precedence) case_precedence ;;
     invalid-config) case_invalid_config ;;
     store-config) case_store_config ;;
+    local-mode) case_local_mode ;;
+    local-register) case_local_register ;;
+    local-fallback) case_local_fallback ;;
     *)
       bad "unknown case '$requested'"
       ;;
