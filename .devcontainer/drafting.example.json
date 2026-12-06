@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "<owner>/<name>",
+  "path": "/workspace/repos/<owner>/<name>",
+  "store": "<store-id>",
+  "openspec_root": "openspec",
+  "layout": {
+    "docs": "docs",
+    "specs": "openspec/specs",
+    "changes": "openspec/changes",
+    "issues": "issues",
+    "ledger": "ledger"
+  },
+  "visibility": "private",
+  "verified_at": "1970-01-01T00:00:00Z"
+}

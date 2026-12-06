@@ -59,6 +59,86 @@ make_project_fixture() {
   fi
 }
 
+# Create a disposable Git project that carries the drafting ignore patterns and
+# a copy of the helper. Config cases write ignored, mode-600 files under it.
+make_config_fixture() {
+  PROJECT="$ROOT/project"
+  mkdir -p "$PROJECT/.devcontainer/bin" "$PROJECT/.devcontainer/configs"
+  HELPER="$PROJECT/.devcontainer/bin/drafting"
+  if [ ! -f "$REPO/.devcontainer/bin/drafting" ]; then
+    return 0
+  fi
+  install -m 700 "$REPO/.devcontainer/bin/drafting" "$HELPER"
+  cat >"$PROJECT/.gitignore" <<'EOF'
+/.drafting/
+/.devcontainer/drafting.json
+/.devcontainer/.drafting.lock
+/.devcontainer/configs/
+EOF
+  git init -q "$PROJECT"
+}
+
+# Write a mode-600 config file from stdin.
+write_config() {
+  local path="$1"
+  mkdir -p "$(dirname -- "$path")"
+  cat >"$path"
+  chmod 600 "$path"
+}
+
+# Write OpenSpec store metadata for a disposable remote clone.
+write_store_metadata() {
+  local root="$1" id="$2"
+  mkdir -p "$root/.openspec-store"
+  printf 'version: 1\nid: %s\n' "$id" >"$root/.openspec-store/store.yaml"
+}
+
+# Source the helper in a subshell, call resolve_drafting, and print the resolved
+# globals as KEY=value lines. A nonzero resolve exit leaves stdout empty.
+call_resolve() {
+  run_capture "$ROOT/resolve.out" "$ROOT/resolve.err" \
+    bash -c '
+      source "$1"
+      shift
+      resolve_drafting "$@"
+      printf "SOURCE=%s\nMODE=%s\nROOT=%s\nSTORE=%s\nOPENSPEC_ROOT=%s\nVISIBILITY=%s\nDOCS=%s\nSPECS=%s\nCHANGES=%s\nISSUES=%s\nLEDGER=%s\n" \
+        "$D_SOURCE" "$D_MODE" "$D_ROOT" "$D_STORE" "$D_OPENSPEC_ROOT" \
+        "$D_VISIBILITY" "$D_LAYOUT_DOCS" "$D_LAYOUT_SPECS" \
+        "$D_LAYOUT_CHANGES" "$D_LAYOUT_ISSUES" "$D_LAYOUT_LEDGER"
+    ' _ "$HELPER" "$@"
+}
+
+resolve_field() {
+  printf '%s\n' "$RUN_STDOUT" | sed -n "s/^$1=//p"
+}
+
+assert_resolve_status() {
+  local label="$1" want="$2"
+  if [ "$RUN_STATUS" -eq "$want" ]; then
+    pass "$label: exit $want"
+  else
+    bad "$label: exit $want (got $RUN_STATUS)"
+  fi
+  if [ "$want" -eq 0 ]; then
+    return 0
+  fi
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "$label: writes nothing to stdout"
+  else
+    bad "$label: writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+}
+
+assert_resolve_field() {
+  local label="$1" field="$2" want="$3" got
+  got="$(resolve_field "$field")"
+  if [ "$got" = "$want" ]; then
+    pass "$label: $field=$want"
+  else
+    bad "$label: $field=$want (got '$got')"
+  fi
+}
+
 # Run a command, capturing stdout, stderr, and the exit status in globals.
 run_capture() {
   local out_file="$1" err_file="$2"
@@ -1138,10 +1218,686 @@ EOF
   fi
 }
 
+case_example_config() {
+  local example="$REPO/.devcontainer/drafting.example.json"
+  if [ ! -f "$example" ]; then
+    bad "example-config: .devcontainer/drafting.example.json exists"
+    return 0
+  fi
+  pass "example-config: .devcontainer/drafting.example.json exists"
+
+  local parsed
+  if ! parsed="$(python3 - "$example" 2>&1 <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+except (OSError, ValueError) as exc:
+    print("cannot parse JSON: %s" % exc)
+    raise SystemExit(1)
+
+if not isinstance(data, dict):
+    print("config root is not a JSON object")
+    raise SystemExit(1)
+
+required = [
+    "version", "mode", "repo", "path", "store", "openspec_root",
+    "layout", "visibility", "verified_at",
+]
+missing = [key for key in required if key not in data]
+if missing:
+    print("missing key(s): %s" % ", ".join(missing))
+    raise SystemExit(1)
+
+layout = data["layout"]
+if not isinstance(layout, dict):
+    print("layout is not a JSON object")
+    raise SystemExit(1)
+layout_keys = ["docs", "specs", "changes", "issues", "ledger"]
+missing = [key for key in layout_keys if key not in layout]
+if missing:
+    print("missing layout key(s): %s" % ", ".join(missing))
+    raise SystemExit(1)
+
+for key in ("version", "mode", "repo", "path", "store", "openspec_root",
+            "visibility", "verified_at"):
+    print("%s=%s" % (key.upper(), data[key]))
+for key in layout_keys:
+    print("%s=%s" % (key.upper(), layout[key]))
+PY
+)"; then
+    bad "example-config: example parses as JSON with every key ($parsed)"
+    return 0
+  fi
+  pass "example-config: example parses as JSON with every key"
+
+  example_field() {
+    printf '%s\n' "$parsed" | sed -n "s/^$1=//p"
+  }
+  local value
+  for value in VERSION MODE REPO PATH STORE OPENSPEC_ROOT VISIBILITY \
+    VERIFIED_AT DOCS SPECS CHANGES ISSUES LEDGER; do
+    if [ -n "$(example_field "$value")" ]; then
+      pass "example-config: has a non-empty $value value"
+    else
+      bad "example-config: has a non-empty $value value"
+    fi
+  done
+  if [ "$(example_field VERSION)" = "1" ]; then
+    pass "example-config: version is 1"
+  else
+    bad "example-config: version is 1 (got '$(example_field VERSION)')"
+  fi
+  if [ "$(example_field MODE)" = "remote" ]; then
+    pass "example-config: mode is remote"
+  else
+    bad "example-config: mode is remote (got '$(example_field MODE)')"
+  fi
+  if [ "$(example_field SPECS)" = "openspec/specs" ]; then
+    pass "example-config: layout.specs uses the openspec/specs default"
+  else
+    bad "example-config: layout.specs uses the openspec/specs default (got '$(example_field SPECS)')"
+  fi
+  if [ "$(example_field CHANGES)" = "openspec/changes" ]; then
+    pass "example-config: layout.changes uses the openspec/changes default"
+  else
+    bad "example-config: layout.changes uses the openspec/changes default (got '$(example_field CHANGES)')"
+  fi
+  local layout_name
+  for layout_name in docs issues ledger; do
+    if [ "$(example_field "${layout_name^^}")" = "$layout_name" ]; then
+      pass "example-config: layout.$layout_name is the '$layout_name' default"
+    else
+      bad "example-config: layout.$layout_name is the '$layout_name' default (got '$(example_field "${layout_name^^}")')"
+    fi
+  done
+
+  if [ "$(example_field REPO)" = "<owner>/<name>" ]; then
+    pass "example-config: repo is a placeholder slug"
+  else
+    bad "example-config: repo is a placeholder slug (got '$(example_field REPO)')"
+  fi
+  if [ "$(example_field STORE)" = "<store-id>" ]; then
+    pass "example-config: store is a placeholder ID"
+  else
+    bad "example-config: store is a placeholder ID (got '$(example_field STORE)')"
+  fi
+  if [ "$(example_field PATH)" = "/workspace/repos/<owner>/<name>" ]; then
+    pass "example-config: path is a placeholder path"
+  else
+    bad "example-config: path is a placeholder path (got '$(example_field PATH)')"
+  fi
+
+  # The example must not name a real owner, repository, token, or credential
+  # URL. Derive the base repository identity without writing it into the test.
+  local origin base_slug="" base_owner=""
+  origin="$(git -C "$REPO" remote get-url origin 2>/dev/null || true)"
+  case "$origin" in
+    *github.com[:/]*)
+      base_slug="${origin##*github.com}"
+      base_slug="${base_slug#[:/]}"
+      base_slug="${base_slug%.git}"
+      base_owner="${base_slug%%/*}"
+      ;;
+  esac
+  if [ -n "$base_slug" ] && grep -qiF -- "$base_slug" "$example"; then
+    bad "example-config: example does not name the real base repository"
+  else
+    pass "example-config: example does not name the real base repository"
+  fi
+  if [ -n "$base_owner" ] && grep -qiF -- "$base_owner" "$example"; then
+    bad "example-config: example does not name the real owner"
+  else
+    pass "example-config: example does not name the real owner"
+  fi
+  if grep -Eq 'ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|://[^/@[:space:]]+@' "$example"; then
+    bad "example-config: example carries no token or credential URL"
+  else
+    pass "example-config: example carries no token or credential URL"
+  fi
+  if grep -Eq 'github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' "$example"; then
+    bad "example-config: example carries no concrete GitHub repository URL"
+  else
+    pass "example-config: example carries no concrete GitHub repository URL"
+  fi
+
+  if git -C "$REPO" ls-files --error-unmatch -- \
+    .devcontainer/drafting.example.json >/dev/null 2>&1; then
+    pass "example-config: example file is tracked"
+  else
+    bad "example-config: example file is tracked"
+  fi
+}
+
+case_precedence() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "precedence: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local config_root="$ROOT/config-root"
+  local fallback="$PROJECT/.drafting"
+  mkdir -p "$config_root" "$fallback"
+  chmod 700 "$fallback"
+  write_store_metadata "$REPO_ROOT/env-owner/env-repo" "env-store"
+  write_store_metadata "$REPO_ROOT/cli-owner/cli-repo" "cli-store"
+  write_config "$PROJECT/.devcontainer/drafting.json" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "openspec_root": "openspec",
+  "layout": {
+    "docs": "docs",
+    "specs": "openspec/specs",
+    "changes": "openspec/changes",
+    "issues": "issues",
+    "ledger": "ledger"
+  },
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+
+  # Config beats the existing fallback.
+  call_resolve
+  assert_resolve_status "precedence: config" 0
+  assert_resolve_field "precedence: config" SOURCE config
+  assert_resolve_field "precedence: config" MODE remote
+  assert_resolve_field "precedence: config" ROOT "$(realpath -m -- "$config_root")"
+  assert_resolve_field "precedence: config" STORE cfg-store
+  assert_resolve_field "precedence: config" VISIBILITY private
+  assert_resolve_field "precedence: config" OPENSPEC_ROOT openspec
+  assert_resolve_field "precedence: config" SPECS openspec/specs
+  assert_resolve_field "precedence: config" CHANGES openspec/changes
+
+  # DRAFTING_REPO beats the config and takes its store from clone metadata.
+  export DRAFTING_REPO="env-owner/env-repo"
+  call_resolve
+  assert_resolve_status "precedence: environment" 0
+  assert_resolve_field "precedence: environment" SOURCE env
+  assert_resolve_field "precedence: environment" MODE remote
+  assert_resolve_field "precedence: environment" ROOT "$(realpath -m -- "$REPO_ROOT/env-owner/env-repo")"
+  assert_resolve_field "precedence: environment" STORE env-store
+  assert_resolve_field "precedence: environment" VISIBILITY unknown
+
+  # The CLI beats DRAFTING_REPO.
+  call_resolve --repo cli-owner/cli-repo
+  assert_resolve_status "precedence: cli" 0
+  assert_resolve_field "precedence: cli" SOURCE cli
+  assert_resolve_field "precedence: cli" MODE remote
+  assert_resolve_field "precedence: cli" ROOT "$(realpath -m -- "$REPO_ROOT/cli-owner/cli-repo")"
+  assert_resolve_field "precedence: cli" STORE cli-store
+  assert_resolve_field "precedence: cli" VISIBILITY unknown
+
+  # A CLI repo and a CLI local path cannot be combined.
+  call_resolve --repo cli-owner/cli-repo --local "$ROOT/local"
+  assert_resolve_status "precedence: --repo with --local" 2
+
+  # With no CLI, environment, or config, the existing fallback wins.
+  unset DRAFTING_REPO
+  rm -f "$PROJECT/.devcontainer/drafting.json"
+  call_resolve
+  assert_resolve_status "precedence: fallback" 0
+  assert_resolve_field "precedence: fallback" SOURCE fallback
+  assert_resolve_field "precedence: fallback" MODE fallback
+  assert_resolve_field "precedence: fallback" ROOT "$(realpath -m -- "$fallback")"
+  assert_resolve_field "precedence: fallback" VISIBILITY local-only
+  assert_resolve_field "precedence: fallback" OPENSPEC_ROOT openspec
+  assert_resolve_field "precedence: fallback" SPECS openspec/specs
+  assert_resolve_field "precedence: fallback" CHANGES openspec/changes
+}
+
+case_invalid_config() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "invalid-config: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local fallback="$PROJECT/.drafting"
+  mkdir -p "$fallback"
+  chmod 700 "$fallback"
+
+  # A malformed config is a syntax error, not a reason to use the fallback.
+  printf '{not json\n' >"$cfg"
+  chmod 600 "$cfg"
+  call_resolve
+  assert_resolve_status "invalid-config: malformed JSON" 2
+
+  # An unknown top-level key is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z",
+  "bogus": true
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: unknown key" 2
+
+  # An unknown layout key is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "layout": {"docs": "docs", "wiki": "wiki"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: unknown layout key" 2
+
+  # A null layout is the wrong type; an escaping or absolute layout is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "layout": null,
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: null layout" 2
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "layout": {"specs": "../escape"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: layout value containing .." 2
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "layout": {"docs": "/absolute"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: absolute layout value" 2
+
+  # A duplicate key is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "repo": "other-owner/other-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: duplicate key" 2
+
+  # A non-object root and a wrong version are refused.
+  write_config "$cfg" <<'JSON'
+[]
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: non-object root" 2
+  write_config "$cfg" <<'JSON'
+{
+  "version": 2,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: version other than 1" 2
+
+  # An invalid mode is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "cloud",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: invalid mode" 2
+
+  # DRAFTING_REPO is a remote slug only, never a local path.
+  rm -f "$cfg"
+  export DRAFTING_REPO="$ROOT/some/local/path"
+  call_resolve
+  assert_resolve_status "invalid-config: local path in DRAFTING_REPO" 2
+  export DRAFTING_REPO="owner/repo extra"
+  call_resolve
+  assert_resolve_status "invalid-config: whitespace in DRAFTING_REPO" 2
+  export DRAFTING_REPO="owner/repo;echo"
+  call_resolve
+  assert_resolve_status "invalid-config: metacharacter in DRAFTING_REPO" 2
+  unset DRAFTING_REPO
+
+  # --repo and --local together is a usage error.
+  call_resolve --repo cli-owner/cli-repo --local "$ROOT/local"
+  assert_resolve_status "invalid-config: --repo with --local" 2
+
+  # A missing store ID resolves no root.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: missing store" 2
+
+  # An invalid higher layer fails closed even when a valid config exists.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  export DRAFTING_REPO="$ROOT/some/local/path"
+  call_resolve
+  assert_resolve_status "invalid-config: invalid environment with valid config" 2
+  unset DRAFTING_REPO
+  call_resolve --repo /not/a/slug
+  assert_resolve_status "invalid-config: invalid CLI repo with valid config" 2
+  call_resolve --repo cli-owner/cli-repo --local "$ROOT/local"
+  assert_resolve_status "invalid-config: CLI conflict with valid config" 2
+
+  # A tracked config is refused even at mode 600.
+  local tracked="$PROJECT/.devcontainer/configs/tracked.json"
+  write_config "$tracked" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  git -C "$PROJECT" add -f .devcontainer/configs/tracked.json
+  export DRAFTING_CONFIG="$tracked"
+  call_resolve
+  assert_resolve_status "invalid-config: tracked config" 2
+  unset DRAFTING_CONFIG
+
+  # An unignored config is refused.
+  local unignored="$PROJECT/unignored.json"
+  write_config "$unignored" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  export DRAFTING_CONFIG="$unignored"
+  call_resolve
+  assert_resolve_status "invalid-config: unignored config" 2
+  unset DRAFTING_CONFIG
+
+  # A config outside the project root is refused even when it is mode 600.
+  local outside="$ROOT/outside.json"
+  write_config "$outside" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  export DRAFTING_CONFIG="$outside"
+  call_resolve
+  assert_resolve_status "invalid-config: config outside the project root" 2
+  unset DRAFTING_CONFIG
+
+  # A mode-644 config is refused.
+  write_config "$cfg" <<'JSON'
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "cfg-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  chmod 644 "$cfg"
+  call_resolve
+  assert_resolve_status "invalid-config: mode 644 config" 2
+
+  # A local config must not claim private, public, or unknown.
+  local local_root="$ROOT/local-root"
+  mkdir -p "$local_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$local_root",
+  "store": "local-store",
+  "visibility": "private"
+}
+JSON
+  call_resolve
+  assert_resolve_status "invalid-config: local config claiming private" 2
+
+  # A missing DRAFTING_CONFIG file is refused, never ignored.
+  export DRAFTING_CONFIG="$PROJECT/.devcontainer/configs/absent.json"
+  call_resolve
+  assert_resolve_status "invalid-config: missing DRAFTING_CONFIG file" 2
+  unset DRAFTING_CONFIG
+}
+
+case_store_config() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "store-config: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  mkdir -p "$config_root"
+
+  # openspec_root defaults to openspec, the layout follows it, and a remote
+  # path defaults to <REPO_ROOT>/<owner>/<name>.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "store": "custom-store",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "store-config: default openspec_root" 0
+  assert_resolve_field "store-config: default openspec_root" OPENSPEC_ROOT openspec
+  assert_resolve_field "store-config: default openspec_root" SPECS openspec/specs
+  assert_resolve_field "store-config: default openspec_root" CHANGES openspec/changes
+  assert_resolve_field "store-config: default openspec_root" ROOT "$(realpath -m -- "$REPO_ROOT/cfg-owner/cfg-repo")"
+
+  # store and openspec_root are carried through; layout follows openspec_root.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "custom-store",
+  "openspec_root": "control",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "store-config: openspec_root default layout" 0
+  assert_resolve_field "store-config: openspec_root default layout" SOURCE config
+  assert_resolve_field "store-config: openspec_root default layout" STORE custom-store
+  assert_resolve_field "store-config: openspec_root default layout" OPENSPEC_ROOT control
+  assert_resolve_field "store-config: openspec_root default layout" DOCS docs
+  assert_resolve_field "store-config: openspec_root default layout" SPECS control/specs
+  assert_resolve_field "store-config: openspec_root default layout" CHANGES control/changes
+  assert_resolve_field "store-config: openspec_root default layout" ISSUES issues
+  assert_resolve_field "store-config: openspec_root default layout" LEDGER ledger
+
+  # Explicit layout overrides are carried through.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "custom-store",
+  "openspec_root": "control",
+  "layout": {
+    "docs": "documents",
+    "specs": "control/specs",
+    "changes": "control/changes",
+    "issues": "notes",
+    "ledger": "evidence"
+  },
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "store-config: layout override" 0
+  assert_resolve_field "store-config: layout override" DOCS documents
+  assert_resolve_field "store-config: layout override" SPECS control/specs
+  assert_resolve_field "store-config: layout override" CHANGES control/changes
+  assert_resolve_field "store-config: layout override" ISSUES notes
+  assert_resolve_field "store-config: layout override" LEDGER evidence
+
+  # An explicit --store beats the config store.
+  call_resolve --store cli-store
+  assert_resolve_status "store-config: --store precedence" 0
+  assert_resolve_field "store-config: --store precedence" STORE cli-store
+
+  # A custom ignored mode-600 config selected by DRAFTING_CONFIG is accepted.
+  local custom="$PROJECT/.devcontainer/configs/custom.json"
+  write_config "$custom" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store-2",
+  "openspec_root": "planning",
+  "layout": {"docs": "notes", "specs": "planning/specs", "changes": "planning/changes", "issues": "tickets", "ledger": "log"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  export DRAFTING_CONFIG="$custom"
+  call_resolve
+  assert_resolve_status "store-config: DRAFTING_CONFIG" 0
+  assert_resolve_field "store-config: DRAFTING_CONFIG" SOURCE config
+  assert_resolve_field "store-config: DRAFTING_CONFIG" STORE cfg-store-2
+  assert_resolve_field "store-config: DRAFTING_CONFIG" OPENSPEC_ROOT planning
+  assert_resolve_field "store-config: DRAFTING_CONFIG" DOCS notes
+  assert_resolve_field "store-config: DRAFTING_CONFIG" SPECS planning/specs
+  assert_resolve_field "store-config: DRAFTING_CONFIG" CHANGES planning/changes
+  assert_resolve_field "store-config: DRAFTING_CONFIG" ISSUES tickets
+  assert_resolve_field "store-config: DRAFTING_CONFIG" LEDGER log
+  unset DRAFTING_CONFIG
+
+  # A local config is local-only and carries its store and paths.
+  local local_root="$ROOT/local-store"
+  mkdir -p "$local_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$local_root",
+  "store": "local-store",
+  "openspec_root": "openspec"
+}
+JSON
+  call_resolve
+  assert_resolve_status "store-config: local config" 0
+  assert_resolve_field "store-config: local config" SOURCE config
+  assert_resolve_field "store-config: local config" MODE local
+  assert_resolve_field "store-config: local config" ROOT "$(realpath -m -- "$local_root")"
+  assert_resolve_field "store-config: local config" STORE local-store
+  assert_resolve_field "store-config: local config" VISIBILITY local-only
+  assert_resolve_field "store-config: local config" SPECS openspec/specs
+  assert_resolve_field "store-config: local config" CHANGES openspec/changes
+
+  # A missing local directory is a root-unavailable condition, not syntax.
+  local missing_root="$ROOT/missing-local-store"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$missing_root",
+  "store": "local-store"
+}
+JSON
+  call_resolve
+  assert_resolve_status "store-config: missing local directory" 4
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
-    store-registry store-routing repo-visibility
+    store-registry store-routing repo-visibility example-config precedence \
+    invalid-config store-config
 fi
 
 for requested in "$@"; do
@@ -1153,6 +1909,10 @@ for requested in "$@"; do
     store-registry) case_store_registry ;;
     store-routing) case_store_routing ;;
     repo-visibility) case_repo_visibility ;;
+    example-config) case_example_config ;;
+    precedence) case_precedence ;;
+    invalid-config) case_invalid_config ;;
+    store-config) case_store_config ;;
     *)
       bad "unknown case '$requested'"
       ;;

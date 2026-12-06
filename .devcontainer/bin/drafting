@@ -2,8 +2,8 @@
 # Drafting helper. Resolves a private drafting repository, an explicit local
 # path, or the local .drafting fallback. This change implements the CLI
 # contract, project-root resolution, the fallback path, the OpenSpec 2.1.1
-# capability check, and safe store registry helpers; config and the writer
-# commands land in later changes.
+# capability check, safe store registry helpers, and layered config resolution;
+# the writer commands land in later changes.
 set -euo pipefail
 
 # Resolve the project root from the helper's real location, never the current
@@ -251,6 +251,491 @@ resolve_fallback_path() {
   printf '%s\n' "$fallback"
   printf 'drafting: warning: %s is a local-only fallback; it is unbacked and unsynced\n' \
     "$fallback" >&2
+}
+
+# ---------------------------------------------------------------------------
+# Configuration and precedence
+#
+# Resolution is layered CLI > DRAFTING_REPO > config > fallback. Every layer is
+# parsed before it is used, and an invalid layer exits 2 instead of falling
+# through to a less-private source. Config files live under the project root,
+# stay untracked, are ignored by Git, and are mode 600.
+# ---------------------------------------------------------------------------
+
+REMOTE_COMPONENT_PATTERN='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+
+die_config() {
+  printf 'drafting: %s\n' "$*" >&2
+  exit 2
+}
+
+# A remote repository name is exactly <owner>/<name>; a path, a second slash,
+# whitespace, or a shell metacharacter is a config error, never a local path.
+validate_remote_slug() {
+  local slug="${1-}" owner name
+  case "$slug" in
+    */*/*) return 1 ;;
+    */*) ;;
+    *) return 1 ;;
+  esac
+  owner="${slug%%/*}"
+  name="${slug#*/}"
+  [[ "$owner" =~ $REMOTE_COMPONENT_PATTERN ]] || return 1
+  [[ "$name" =~ $REMOTE_COMPONENT_PATTERN ]] || return 1
+  return 0
+}
+
+# Refuse a config file that is tracked, unignored, the wrong mode, or outside
+# the project root. Mode 600 owns the read/write of the private repository name.
+config_hygiene() {
+  local abs="$1" rel mode
+  case "$abs" in
+    "$project_root"/*) ;;
+    *) die_config "config file must resolve inside the project root" ;;
+  esac
+  rel="${abs#"$project_root"/}"
+  if git -C "$project_root" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+    die_config "config file is tracked; refusing $rel"
+  fi
+  if ! git -C "$project_root" check-ignore -q -- "$rel"; then
+    die_config "config file is not git-ignored: $rel"
+  fi
+  mode="$(stat -c '%a' -- "$abs" 2>/dev/null || true)"
+  if [ "$mode" != "600" ]; then
+    die_config "config file must be mode 600 (found ${mode:-unknown})"
+  fi
+}
+
+# Parse and validate the config schema with python3, then print the effective
+# values one per line. Unknown or duplicate keys, non-object roots, wrong
+# types, and missing required fields fail closed. The parser never prints a
+# partial result: an invalid config exits 2 before a root is resolved.
+config_values() {
+  local path="$1" output
+  if ! output="$(python3 - "$path" 2>&1 <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    raise SystemExit(1)
+
+
+def no_duplicates(pairs):
+    seen = set()
+    result = {}
+    for key, value in pairs:
+        if key in seen:
+            fail("duplicate key '%s'" % key)
+        seen.add(key)
+        result[key] = value
+    return result
+
+
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle, object_pairs_hook=no_duplicates)
+except OSError as exc:
+    fail("cannot read config: %s" % exc)
+except ValueError as exc:
+    fail("invalid JSON: %s" % exc)
+
+if not isinstance(data, dict):
+    fail("config root is not a JSON object")
+
+allowed = {
+    "version", "mode", "repo", "path", "store", "openspec_root",
+    "layout", "visibility", "verified_at",
+}
+unknown = sorted(set(data) - allowed)
+if unknown:
+    fail("unknown key '%s'" % unknown[0])
+
+
+def require(key):
+    if key not in data:
+        fail("missing required key '%s'" % key)
+    return data[key]
+
+
+def check_text(label, value, allow_empty=False):
+    if not isinstance(value, str):
+        fail("%s must be a string" % label)
+    if any(ch in value for ch in "\r\n\0"):
+        fail("%s must not contain control characters" % label)
+    if not allow_empty and value == "":
+        fail("%s must not be empty" % label)
+    return value
+
+
+def check_relative(label, value):
+    check_text(label, value)
+    if value.startswith("/"):
+        fail("%s must be relative" % label)
+    if any(part == ".." for part in value.split("/")):
+        fail("%s must not contain '..'" % label)
+    return value
+
+
+version = require("version")
+if type(version) is not int or version != 1:
+    fail("version must be 1")
+
+mode = require("mode")
+if mode not in ("remote", "local"):
+    fail("mode must be 'remote' or 'local'")
+
+layout_present = "layout" in data
+layout = data.get("layout")
+if layout_present and not isinstance(layout, dict):
+    fail("layout must be a JSON object")
+if layout_present:
+    layout_allowed = {"docs", "specs", "changes", "issues", "ledger"}
+    unknown = sorted(set(layout) - layout_allowed)
+    if unknown:
+        fail("unknown layout key '%s'" % unknown[0])
+
+repo = ""
+path_value = ""
+store = ""
+openspec_root = "openspec"
+visibility = ""
+verified_at = ""
+
+if "openspec_root" in data:
+    openspec_root = check_relative("openspec_root", data["openspec_root"])
+
+if "store" in data:
+    store = check_text("store", data["store"])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", store):
+        fail("store must match ^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+if mode == "remote":
+    repo = check_text("repo", require("repo"))
+    if repo.count("/") != 1:
+        fail("repo must be <owner>/<name>")
+    owner, name = repo.split("/")
+    component = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+    if not component.fullmatch(owner) or not component.fullmatch(name):
+        fail("repo must be <owner>/<name>")
+    if not store:
+        fail("missing required key 'store'")
+    if "path" in data:
+        path_value = check_text("path", data["path"])
+    visibility = check_text("visibility", require("visibility"))
+    if visibility not in ("private", "public", "unknown"):
+        fail("visibility must be 'private', 'public', or 'unknown'")
+    verified_at = check_text("verified_at", require("verified_at"))
+else:
+    if "repo" in data:
+        fail("local mode must not set 'repo'")
+    path_value = check_text("path", require("path"))
+    if not path_value.startswith("/"):
+        fail("local path must be absolute")
+    if not store:
+        fail("missing required key 'store'")
+    if "visibility" in data:
+        visibility = check_text("visibility", data["visibility"])
+        if visibility != "local-only":
+            fail("local visibility must be 'local-only'")
+    else:
+        visibility = "local-only"
+    if "verified_at" in data:
+        verified_at = check_text("verified_at", data["verified_at"])
+
+values = {
+    "docs": "docs",
+    "specs": "%s/specs" % openspec_root,
+    "changes": "%s/changes" % openspec_root,
+    "issues": "issues",
+    "ledger": "ledger",
+}
+if layout_present:
+    for key in values:
+        if key in layout:
+            values[key] = check_relative("layout.%s" % key, layout[key])
+
+keys = (
+    "version", "mode", "repo", "path", "store", "openspec_root",
+    "docs", "specs", "changes", "issues", "ledger", "visibility",
+    "verified_at",
+)
+resolved = (
+    version, mode, repo, path_value, store, openspec_root,
+    values["docs"], values["specs"], values["changes"],
+    values["issues"], values["ledger"], visibility, verified_at,
+)
+for key, value in zip(keys, resolved):
+    print("%s=%s" % (key, value))
+PY
+  )"; then
+    printf 'drafting: invalid config %s: %s\n' "$path" "$output" >&2
+    exit 2
+  fi
+  printf '%s\n' "$output"
+}
+
+# Resolve the effective drafting source and expose it through D_SOURCE,
+# D_MODE, D_ROOT, D_STORE, D_OPENSPEC_ROOT, D_VISIBILITY, and the D_LAYOUT_*
+# variables. A sourceable function, so command handlers and tests share one
+# precedence path. It never writes, clones, or registers.
+resolve_drafting() {
+  local cli_repo="" cli_local="" cli_store=""
+  local have_cli_repo=0 have_cli_local=0 have_cli_store=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repo)
+        [ "$#" -ge 2 ] || die_config "--repo requires <owner>/<name>"
+        cli_repo="$2"
+        have_cli_repo=1
+        shift 2
+        ;;
+      --repo=*)
+        cli_repo="${1#*=}"
+        have_cli_repo=1
+        shift
+        ;;
+      --local)
+        [ "$#" -ge 2 ] || die_config "--local requires <path>"
+        cli_local="$2"
+        have_cli_local=1
+        shift 2
+        ;;
+      --local=*)
+        cli_local="${1#*=}"
+        have_cli_local=1
+        shift
+        ;;
+      --store)
+        [ "$#" -ge 2 ] || die_config "--store requires <id>"
+        cli_store="$2"
+        have_cli_store=1
+        shift 2
+        ;;
+      --store=*)
+        cli_store="${1#*=}"
+        have_cli_store=1
+        shift
+        ;;
+      *)
+        die_config "unknown option '$1'"
+        ;;
+    esac
+  done
+
+  if [ "$have_cli_repo" -eq 1 ] && [ "$have_cli_local" -eq 1 ]; then
+    die_config "--repo and --local are mutually exclusive"
+  fi
+  if [ "$have_cli_repo" -eq 1 ]; then
+    validate_remote_slug "$cli_repo" ||
+      die_config "invalid repository '$cli_repo'; expected <owner>/<name>"
+  fi
+  if [ "$have_cli_store" -eq 1 ]; then
+    if ! validate_store_id "$cli_store"; then
+      die_config "invalid store ID '$cli_store'"
+    fi
+  fi
+  local env_repo="${DRAFTING_REPO:-}"
+  if [ -n "$env_repo" ]; then
+    validate_remote_slug "$env_repo" ||
+      die_config "DRAFTING_REPO must be <owner>/<name>, not a path or shell text"
+  fi
+
+  local config_present=0 config_path=""
+  if [ -n "${DRAFTING_CONFIG:-}" ]; then
+    case "$DRAFTING_CONFIG" in
+      /*) config_path="$DRAFTING_CONFIG" ;;
+      *) config_path="$project_root/$DRAFTING_CONFIG" ;;
+    esac
+    if [ ! -f "$config_path" ]; then
+      die_config "DRAFTING_CONFIG file not found: $DRAFTING_CONFIG"
+    fi
+    config_path="$(realpath -m -- "$config_path")"
+    config_present=1
+  else
+    config_path="$(realpath -m -- "$project_root/.devcontainer/drafting.json")"
+    if [ -f "$config_path" ]; then
+      config_present=1
+    fi
+  fi
+
+  local cfg_version="" cfg_mode="" cfg_repo="" cfg_path="" cfg_store=""
+  local cfg_openspec_root="openspec"
+  local cfg_docs="docs" cfg_specs="openspec/specs"
+  local cfg_changes="openspec/changes" cfg_issues="issues" cfg_ledger="ledger"
+  local cfg_visibility="" cfg_verified_at=""
+  if [ "$config_present" -eq 1 ]; then
+    config_hygiene "$config_path"
+    local parsed
+    if ! parsed="$(config_values "$config_path")"; then
+      exit 2
+    fi
+    local -a cfg=()
+    local line
+    while IFS= read -r line; do
+      cfg+=("${line#*=}")
+    done <<<"$parsed"
+    if [ "${#cfg[@]}" -ne 13 ]; then
+      die_config "invalid config $config_path: unexpected field count"
+    fi
+    cfg_version="${cfg[0]}"
+    cfg_mode="${cfg[1]}"
+    cfg_repo="${cfg[2]}"
+    cfg_path="${cfg[3]}"
+    cfg_store="${cfg[4]}"
+    cfg_openspec_root="${cfg[5]}"
+    cfg_docs="${cfg[6]}"
+    cfg_specs="${cfg[7]}"
+    cfg_changes="${cfg[8]}"
+    cfg_issues="${cfg[9]}"
+    cfg_ledger="${cfg[10]}"
+    cfg_visibility="${cfg[11]}"
+    cfg_verified_at="${cfg[12]}"
+  fi
+
+  local mode="" source="" root="" selected_repo=""
+  local store="" openspec_root="openspec" visibility=""
+  local docs="docs" specs="openspec/specs" changes="openspec/changes"
+  local issues="issues" ledger="ledger"
+
+  if [ "$have_cli_local" -eq 1 ]; then
+    mode="local"
+    source="cli"
+    root="$cli_local"
+    case "$root" in
+      /*) ;;
+      *) die_config "--local requires an absolute path" ;;
+    esac
+    if [ "$have_cli_store" -eq 1 ]; then
+      store="$cli_store"
+    elif [ "$config_present" -eq 1 ]; then
+      store="$cfg_store"
+    fi
+    if [ -z "$store" ]; then
+      die_config "missing store ID for local path"
+    fi
+    if [ "$config_present" -eq 1 ]; then
+      openspec_root="$cfg_openspec_root"
+      docs="$cfg_docs"
+      specs="$cfg_specs"
+      changes="$cfg_changes"
+      issues="$cfg_issues"
+      ledger="$cfg_ledger"
+    fi
+    visibility="local-only"
+  elif [ "$have_cli_repo" -eq 1 ] || [ -n "$env_repo" ]; then
+    mode="remote"
+    if [ "$have_cli_repo" -eq 1 ]; then
+      source="cli"
+      selected_repo="$cli_repo"
+    else
+      source="env"
+      selected_repo="$env_repo"
+    fi
+    if [ "$have_cli_store" -eq 1 ]; then
+      store="$cli_store"
+    elif [ "$config_present" -eq 1 ] &&
+      [ "$cfg_mode" = "remote" ] && [ "$cfg_repo" = "$selected_repo" ]; then
+      store="$cfg_store"
+    fi
+    if [ "$config_present" -eq 1 ] &&
+      [ "$cfg_mode" = "remote" ] && [ "$cfg_repo" = "$selected_repo" ] &&
+      [ -n "$cfg_path" ]; then
+      root="$cfg_path"
+    else
+      root="${REPO_ROOT:-/workspace/repos}/$selected_repo"
+    fi
+    case "$root" in
+      /*) root="$(realpath -m -- "$root")" ;;
+      *) root="$(realpath -m -- "$project_root/$root")" ;;
+    esac
+    if [ "$config_present" -eq 1 ]; then
+      openspec_root="$cfg_openspec_root"
+      docs="$cfg_docs"
+      specs="$cfg_specs"
+      changes="$cfg_changes"
+      issues="$cfg_issues"
+      ledger="$cfg_ledger"
+    fi
+    if [ "$config_present" -eq 1 ] &&
+      [ "$cfg_mode" = "remote" ] && [ "$cfg_repo" = "$selected_repo" ]; then
+      visibility="$cfg_visibility"
+    else
+      visibility="unknown"
+    fi
+    if [ -z "$store" ] && [ -f "$root/.openspec-store/store.yaml" ]; then
+      if ! store="$(store_metadata_id "$root" 2>/dev/null)"; then
+        store=""
+      fi
+    fi
+    if [ -z "$store" ] && [ -d "$root" ]; then
+      die_config "missing store ID for $selected_repo"
+    fi
+  elif [ "$config_present" -eq 1 ]; then
+    mode="$cfg_mode"
+    source="config"
+    store="$cfg_store"
+    if [ "$have_cli_store" -eq 1 ]; then
+      store="$cli_store"
+    fi
+    openspec_root="$cfg_openspec_root"
+    docs="$cfg_docs"
+    specs="$cfg_specs"
+    changes="$cfg_changes"
+    issues="$cfg_issues"
+    ledger="$cfg_ledger"
+    visibility="$cfg_visibility"
+    if [ "$cfg_mode" = "local" ]; then
+      root="$cfg_path"
+      if [ "$(realpath -m -- "$root")" = "$(realpath -m -- "$project_root/.drafting")" ]; then
+        mode="fallback"
+        source="fallback"
+      fi
+    elif [ -n "$cfg_path" ]; then
+      case "$cfg_path" in
+        /*) root="$(realpath -m -- "$cfg_path")" ;;
+        *) root="$(realpath -m -- "$project_root/$cfg_path")" ;;
+      esac
+    else
+      root="$(realpath -m -- "${REPO_ROOT:-/workspace/repos}/$cfg_repo")"
+    fi
+  else
+    mode="fallback"
+    source="fallback"
+    root="$project_root/.drafting"
+    visibility="local-only"
+    if [ "$have_cli_store" -eq 1 ]; then
+      store="$cli_store"
+    fi
+  fi
+
+  if [ "$mode" = "fallback" ] || [ "$mode" = "local" ]; then
+    if [ ! -d "$root" ]; then
+      printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
+      exit 4
+    fi
+    if [ -z "$store" ] && [ -f "$root/.openspec-store/store.yaml" ]; then
+      if ! store="$(store_metadata_id "$root" 2>/dev/null)"; then
+        store=""
+      fi
+    fi
+  fi
+
+  D_SOURCE="$source"
+  D_MODE="$mode"
+  D_ROOT="$root"
+  D_STORE="$store"
+  D_OPENSPEC_ROOT="$openspec_root"
+  D_VISIBILITY="$visibility"
+  D_LAYOUT_DOCS="$docs"
+  D_LAYOUT_SPECS="$specs"
+  D_LAYOUT_CHANGES="$changes"
+  D_LAYOUT_ISSUES="$issues"
+  D_LAYOUT_LEDGER="$ledger"
 }
 
 main() {
