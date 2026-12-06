@@ -221,7 +221,7 @@ cmd_visibility() {
     fi
   fi
 
-  select_auth
+  select_auth --soft
   response_file="$(mktemp "${TMPDIR:-/tmp}/repo-visibility.XXXXXX")"
   set +e
   error="$(gh_run api "repos/$slug" 2>&1 >"$response_file")"
@@ -318,11 +318,26 @@ app_configured() {
 # never need credentials. An App that is configured but fails its check is a
 # hard error: never silently fall back to a PAT.
 select_auth() {
+  local soft=0 app_error
+  if [ "${1:-}" = "--soft" ]; then
+    soft=1
+  fi
   if [ "$AUTH_MODE" != "plain" ]; then
     return 0
   fi
   if app_configured; then
-    if ! GITHUB_APP_ENV_FILE="$GITHUB_ENV_FILE" "$GH_APP_TOKEN" check >/dev/null; then
+    if [ "$soft" -eq 1 ]; then
+      if ! app_error="$(GITHUB_APP_ENV_FILE="$GITHUB_ENV_FILE" \
+          "$GH_APP_TOKEN" check 2>&1 >/dev/null)"; then
+        printf 'unknown\n'
+        printf 'repo: GitHub App authentication check failed; refusing to fall back to a PAT\n' >&2
+        if [ -n "$app_error" ]; then
+          printf 'repo: GitHub App authentication check detail: %s\n' \
+            "$(printf '%s' "$app_error" | redact_text)" >&2
+        fi
+        exit 3
+      fi
+    elif ! GITHUB_APP_ENV_FILE="$GITHUB_ENV_FILE" "$GH_APP_TOKEN" check >/dev/null; then
       die "GitHub App authentication check failed; refusing to fall back to a PAT"
     fi
     AUTH_MODE="app"

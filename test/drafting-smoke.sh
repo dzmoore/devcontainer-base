@@ -2,7 +2,8 @@
 # Focused smoke test for the drafting helper skeleton, the local .drafting
 # fallback, and the fallback ignore rules. Every case runs against a disposable
 # project under /tmp/opencode with an isolated HOME and XDG roots, so it never
-# touches the real worktree's .drafting directory.
+# touches the real worktree's .drafting directory. With no arguments every case
+# runs; name cases to select them.
 set -euo pipefail
 
 export OPENSPEC_TELEMETRY=0
@@ -1069,12 +1070,78 @@ EOF
       bad "repo-visibility: usage still lists repo $command"
     fi
   done
+
+  # A configured GitHub App whose check fails is an auth error: visibility
+  # prints unknown and exits 3, redacts the helper's stderr, and sends no token.
+  : >"$ROOT/app.env"
+  cat >"$PROJECT/.devcontainer/bin/gh-app-token" <<EOF
+#!/usr/bin/env bash
+printf 'Authorization: Bearer %s\n' '$synthetic_token' >&2
+printf 'app check failed for %s\n' '$synthetic_token' >&2
+exit 1
+EOF
+  chmod +x "$PROJECT/.devcontainer/bin/gh-app-token"
+
+  : >"$log"
+  run_capture "$ROOT/appfail.out" "$ROOT/appfail.err" \
+    "${base[@]}" GITHUB_APP_ID=dummy-app-id \
+    GITHUB_APP_ENV_FILE="$ROOT/app.env" \
+    "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 3 ]; then
+    pass "repo-visibility: App-check failure exits 3"
+  else
+    bad "repo-visibility: App-check failure exits 3 (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "unknown" ]; then
+    pass "repo-visibility: App-check failure prints exactly unknown"
+  else
+    bad "repo-visibility: App-check failure prints exactly unknown (got '$RUN_STDOUT')"
+  fi
+  if grep -qF '[REDACTED]' "$ROOT/appfail.err"; then
+    pass "repo-visibility: App-check failure stderr is redacted"
+  else
+    bad "repo-visibility: App-check failure stderr is redacted"
+  fi
+  if [ ! -s "$log" ]; then
+    pass "repo-visibility: App-check failure invokes no gh"
+  else
+    bad "repo-visibility: App-check failure invokes no gh"
+  fi
+  check_clean "App-check failure" "$ROOT/appfail.out" "$ROOT/appfail.err"
+
+  # Existing app-configured commands keep the exit-1 behavior.
+  : >"$log"
+  run_capture "$ROOT/apppr.out" "$ROOT/apppr.err" \
+    "${base[@]}" GITHUB_APP_ID=dummy-app-id \
+    GITHUB_APP_ENV_FILE="$ROOT/app.env" \
+    "$helper" pr 1
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "repo-visibility: existing app-configured pr still exits 1"
+  else
+    bad "repo-visibility: existing app-configured pr still exits 1 (got $RUN_STATUS)"
+  fi
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "repo-visibility: existing app-configured pr writes nothing to stdout"
+  else
+    bad "repo-visibility: existing app-configured pr writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+  if grep -qF 'repo: GitHub App authentication check failed; refusing to fall back to a PAT' \
+    "$ROOT/apppr.err"; then
+    pass "repo-visibility: existing app-configured pr keeps its diagnostic"
+  else
+    bad "repo-visibility: existing app-configured pr keeps its diagnostic"
+  fi
+  if [ ! -s "$log" ]; then
+    pass "repo-visibility: existing app-configured pr invokes no gh"
+  else
+    bad "repo-visibility: existing app-configured pr invokes no gh"
+  fi
 }
 
+# With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
-  printf 'Usage: %s helper fallback-path fallback-ignore store-capability store-registry store-routing repo-visibility\n' \
-    "$(basename -- "$0")" >&2
-  exit 2
+  set -- helper fallback-path fallback-ignore store-capability \
+    store-registry store-routing repo-visibility
 fi
 
 for requested in "$@"; do
