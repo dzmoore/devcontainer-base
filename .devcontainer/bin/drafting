@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Drafting helper. Resolves a private drafting repository, an explicit local
+# path, or the local .drafting fallback. This skeleton implements the CLI
+# contract, project-root resolution, the fallback path, and the usage/root
+# exit codes; store and config work lands in later changes.
+set -euo pipefail
+
+# Resolve the project root from the helper's real location, never the current
+# working directory, so a subdirectory invocation still anchors the fallback at
+# <project>/.drafting. A symlink such as $HOME/.local/bin/drafting resolves to
+# the checkout that owns the helper.
+helper_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+helper_dir="$(dirname -- "$helper_path")"
+project_root="$(cd -- "$helper_dir/../.." && pwd -P)"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  drafting init [--repo <owner>/<name> | --local <path>] [--init-store]
+  drafting use-local [--local <path>]
+  drafting status [--json]
+  drafting path [--store | --docs | --specs | --changes | --issues | --ledger]
+  drafting ensure
+  drafting check [--strict]
+
+Resolves a private drafting repository, an explicit local path, or the local
+.drafting fallback, and reports the OpenSpec store that holds drafts.
+
+Exit codes: 0 success, 1 operational failure, 2 usage or config error,
+3 privacy refusal, 4 root unavailable.
+EOF
+}
+
+die_usage() {
+  printf 'drafting: %s\n' "$*" >&2
+  usage >&2
+  exit 2
+}
+
+# Print the local-only fallback root when it exists. Read-only: this path never
+# creates the directory, writes config, or registers a store.
+resolve_fallback_path() {
+  local fallback="$project_root/.drafting"
+  if [ ! -d "$fallback" ]; then
+    printf 'drafting: no drafting source configured and %s is unavailable\n' \
+      "$fallback" >&2
+    printf 'drafting: run "drafting use-local" to create the local fallback\n' >&2
+    exit 4
+  fi
+  printf '%s\n' "$fallback"
+  printf 'drafting: warning: %s is a local-only fallback; it is unbacked and unsynced\n' \
+    "$fallback" >&2
+}
+
+command="${1:-}"
+case "$command" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  '')
+    die_usage "missing command"
+    ;;
+  path)
+    shift
+    if [ "$#" -ne 0 ]; then
+      die_usage "drafting path takes no options in this change"
+    fi
+    resolve_fallback_path
+    ;;
+  init|use-local|status|ensure|check)
+    printf 'drafting: %s is not implemented in this change\n' "$command" >&2
+    exit 1
+    ;;
+  *)
+    die_usage "unknown command '$command'"
+    ;;
+esac

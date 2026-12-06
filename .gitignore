@@ -10,3 +10,8 @@ docs/superpowers/
 
 # Multi-repo workspace clones (created by host-init)
 /repos/
+
+# Local drafting fallback and configuration (never committed)
+/.drafting/
+/.devcontainer/drafting.json
+/.devcontainer/.drafting.lock

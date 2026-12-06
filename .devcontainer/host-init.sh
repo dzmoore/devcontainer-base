@@ -13,6 +13,12 @@ umask 077
 mkdir -p "$HOST_CONFIG_DIR/secrets" "$HOST_CONFIG_DIR/agents" "$HOST_CONFIG_DIR/skills"
 chmod 700 "$HOST_CONFIG_DIR" "$HOST_CONFIG_DIR/secrets"
 
+# The local drafting fallback is an empty, private store root. A later
+# `drafting use-local` or `drafting ensure` materializes the store; host-init
+# only guarantees the directory exists with mode 700.
+mkdir -p "$project_root/.drafting"
+chmod 700 "$project_root/.drafting"
+
 umask 022
 mkdir -p "$project_root/repos"
 
@@ -23,12 +29,22 @@ if git -C "$project_root" rev-parse --git-dir >/dev/null 2>&1; then
     *) exclude_path="$project_root/$exclude_path" ;;
   esac
   mkdir -p "$(dirname "$exclude_path")"
-  if ! grep -qxF 'repos/' "$exclude_path" 2>/dev/null; then
-    if [ -s "$exclude_path" ] && [ "$(tail -c 1 "$exclude_path" | wc -l)" -eq 0 ]; then
-      printf '\n' >>"$exclude_path"
+  ensure_exclude() {
+    local pattern="$1"
+    if ! grep -qxF -- "$pattern" "$exclude_path" 2>/dev/null; then
+      if [ -s "$exclude_path" ] && [ "$(tail -c 1 "$exclude_path" | wc -l)" -eq 0 ]; then
+        printf '\n' >>"$exclude_path"
+      fi
+      printf '%s\n' "$pattern" >>"$exclude_path"
     fi
-    printf '%s\n' 'repos/' >>"$exclude_path"
-  fi
+  }
+  for pattern in \
+    'repos/' \
+    '.drafting/' \
+    '.devcontainer/drafting.json' \
+    '.devcontainer/.drafting.lock'; do
+    ensure_exclude "$pattern"
+  done
 fi
 
 printf 'Host config: %s\n' "$HOST_CONFIG_DIR"
