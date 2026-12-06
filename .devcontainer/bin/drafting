@@ -122,6 +122,39 @@ print(value)
 PY
 }
 
+# Print the metadata version from <root>/.openspec-store/store.yaml. A missing
+# file or an unreadable version is exit 1; the caller decides whether a future
+# version is supported.
+store_metadata_version() {
+  local root="${1-}"
+  python3 - "$root" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+path = os.path.join(root, ".openspec-store", "store.yaml")
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+except OSError:
+    sys.exit(1)
+
+value = None
+for line in text.splitlines():
+    match = re.match(r"^\s*version:\s*(.*?)\s*$", line)
+    if match:
+        value = match.group(1).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        break
+
+if value is None or not re.fullmatch(r"[0-9]+", value):
+    sys.exit(1)
+print(value)
+PY
+}
+
 store_list_json() {
   command -v openspec >/dev/null 2>&1 || return 1
   openspec store list --json
@@ -199,6 +232,35 @@ sys.exit(1)
 ' "$id" "$expected"
 }
 
+# Print the first root the ID is registered to that differs from the expected
+# path and still exists. A duplicate at a live path is a real conflict; a stale
+# entry whose path is gone is repairable and prints nothing.
+store_other_existing_root() {
+  local id="${1-}" expected="${2-}"
+  validate_store_id "$id" || return 2
+  [ -n "$expected" ] || return 2
+  store_list_json | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+expected = os.path.realpath(sys.argv[2])
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("root") or ""
+    if root and os.path.isdir(root) and os.path.realpath(root) != expected:
+        print(root)
+        sys.exit(0)
+sys.exit(1)
+' "$id" "$expected"
+}
+
 # True when the ID is registered but its root path no longer exists.
 store_is_stale() {
   local id="${1-}"
@@ -229,6 +291,14 @@ register_store_path() {
   validate_store_id "$id" || return 2
   [ -n "$path" ] || return 2
   openspec store register "$path" --id "$id" --yes --json
+}
+
+# Register a root whose committed metadata already names the ID. The metadata
+# ID is authoritative, so the CLI call omits --id.
+register_store_metadata_path() {
+  local path="${1-}"
+  [ -n "$path" ] || return 2
+  openspec store register "$path" --yes --json
 }
 
 # Print the routing flag for an already-validated store ID. It stays one
@@ -676,6 +746,7 @@ resolve_drafting() {
   elif [ "$config_present" -eq 1 ]; then
     mode="$cfg_mode"
     source="config"
+    selected_repo="$cfg_repo"
     store="$cfg_store"
     if [ "$have_cli_store" -eq 1 ]; then
       store="$cli_store"
@@ -730,6 +801,7 @@ resolve_drafting() {
 
   D_SOURCE="$source"
   D_MODE="$mode"
+  D_REPO="$selected_repo"
   D_ROOT="$root"
   D_STORE="$store"
   D_OPENSPEC_ROOT="$openspec_root"
@@ -897,6 +969,40 @@ sys.stdout.write(json.dumps({
 PY
 }
 
+remote_config_json() {
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json
+import sys
+
+sys.stdout.write(json.dumps({
+    "version": 1,
+    "mode": "remote",
+    "repo": sys.argv[1],
+    "path": sys.argv[2],
+    "store": sys.argv[3],
+    "openspec_root": "openspec",
+    "layout": {
+        "docs": "docs",
+        "specs": "openspec/specs",
+        "changes": "openspec/changes",
+        "issues": "issues",
+        "ledger": "ledger",
+    },
+    "visibility": "private",
+    "verified_at": sys.argv[4],
+}, indent=2) + "\n")
+PY
+}
+
+# Extract only the host from a URL so a privacy refusal never echoes userinfo.
+origin_host() {
+  local origin="$1" host
+  host="${origin#*://}"
+  host="${host%%/*}"
+  host="${host##*@}"
+  printf '%s\n' "$host"
+}
+
 # Write the config through a same-directory temp file, chmod 600, and an atomic
 # rename. The temp file is removed if any step fails.
 write_private_config() {
@@ -959,17 +1065,174 @@ _init_local_body() {
   printf '%s\n' "$root"
 }
 
-do_init_local() {
-  local local_arg="" cli_store="" init_store=0 root cfg
+# Verify a cloned root and its origin. A symlink or non-directory is refused, a
+# missing origin is an operational failure, and any userinfo in the origin is a
+# privacy refusal that prints only the host.
+verify_remote_clone() {
+  local root="$1" origin host
+  if [ -z "$root" ] || [ ! -d "$root" ] || [ -L "$root" ]; then
+    die_config "clone root is not a non-symlink directory: $root"
+  fi
+  if ! origin="$(git -C "$root" remote get-url origin 2>/dev/null)"; then
+    die_operational "clone $root has no origin remote"
+  fi
+  case "$origin" in
+    *://*@*)
+      host="$(origin_host "$origin")"
+      printf 'drafting: clone origin for %s carries credentials; refusing\n' \
+        "$host" >&2
+      exit 3
+      ;;
+  esac
+}
+
+# Resolve and validate the clone's committed metadata without exiting, because
+# callers run this in a command substitution. Returns 0 with the ID on stdout, 1
+# when the file is absent, 2 for an unsafe ID, and 3 for malformed metadata or a
+# version other than 1. The caller maps the status to the exit code.
+read_clone_metadata() {
+  local root="$1" version id status
+  if [ ! -f "$root/.openspec-store/store.yaml" ]; then
+    return 1
+  fi
+  if ! version="$(store_metadata_version "$root" 2>/dev/null)"; then
+    return 3
+  fi
+  if [ "$version" != "1" ]; then
+    return 3
+  fi
+  if id="$(store_metadata_id "$root" 2>/dev/null)"; then
+    printf '%s\n' "$id"
+    return 0
+  else
+    status=$?
+  fi
+  if [ "$status" -eq 2 ]; then
+    return 2
+  fi
+  return 3
+}
+
+_init_remote_body() {
+  local slug="$1" cli_store="$2" init_store="$3" cfg="$4"
+  local visibility root origin id meta_id="" body verified_at
+
+  # Only an explicit exit 0 with stdout exactly "private" proceeds. A public,
+  # unknown, or failed visibility probe is a privacy refusal before any clone.
+  if ! visibility="$("$helper_dir/repo" visibility "$slug")"; then
+    printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+    exit 3
+  fi
+  if [ "$visibility" != "private" ]; then
+    printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+    exit 3
+  fi
+
+  if ! root="$("$helper_dir/repo" clone "$slug")"; then
+    die_operational "failed to clone $slug"
+  fi
+  [ -n "$root" ] || die_operational "clone helper printed no destination for $slug"
+  [ ! -L "$root" ] || die_config "clone root must not be a symlink: $root"
+  root="$(realpath -m -- "$root")"
+  verify_remote_clone "$root"
+
+  # Committed metadata is authoritative. Read it before any registration so a
+  # conflicting --store or a future version leaves no config behind.
+  local meta_status=0
+  meta_id="$(read_clone_metadata "$root")" || meta_status=$?
+  case "$meta_status" in
+    0)
+      if [ -n "$cli_store" ] && [ "$cli_store" != "$meta_id" ]; then
+        die_operational "clone metadata names store '$meta_id', not '$cli_store'"
+      fi
+      ;;
+    1)
+      meta_id=""
+      ;;
+    2)
+      die_config "store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+      ;;
+    *)
+      die_operational "store metadata at $root/.openspec-store/store.yaml is malformed or uses an unsupported version"
+      ;;
+  esac
+
+  if ! openspec_root_present "$root"; then
+    if [ "$init_store" -ne 1 ]; then
+      die_operational "clone $root has no OpenSpec root; rerun with --init-store"
+    fi
+    if ! openspec init --tools none --no-animation "$root" >&2; then
+      die_operational "openspec init failed for $root"
+    fi
+    if ! openspec_root_present "$root"; then
+      die_operational "openspec init did not create an OpenSpec root at $root"
+    fi
+  fi
+
+  if [ -n "$meta_id" ]; then
+    id="$meta_id"
+  elif [ -n "$cli_store" ]; then
+    id="$cli_store"
+  elif [ "$init_store" -eq 1 ]; then
+    id="${slug#*/}"
+    validate_store_id "$id" ||
+      die_config "cannot derive a store ID from '$slug'; pass --store"
+  else
+    die_config "missing store ID for $slug"
+  fi
+  validate_store_id "$id" || die_config "invalid store ID '$id'"
+
+  local other
+  if other="$(store_other_existing_root "$id" "$root")"; then
+    die_operational "store ID '$id' is already registered at $other; refusing to use $root"
+  fi
+
+  if ! store_is_registered "$id"; then
+    if [ -n "$meta_id" ]; then
+      if ! (umask 077; register_store_metadata_path "$root") >&2; then
+        die_operational "failed to register store '$id' at $root"
+      fi
+    else
+      if ! (umask 077; register_store_path "$id" "$root") >&2; then
+        die_operational "failed to register store '$id' at $root"
+      fi
+    fi
+  fi
+  if ! store_is_healthy "$id"; then
+    die_operational "store '$id' at $root is not healthy"
+  fi
+
+  verified_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  body="$(remote_config_json "$slug" "$root" "$id" "$verified_at")"
+  write_private_config "$cfg" "$body"
+  printf '%s\n' "$root"
+}
+
+do_init() {
+  local local_arg="" repo_arg="" cli_store="" init_store=0 root cfg
+  local have_local=0 have_repo=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --local)
         [ "$#" -ge 2 ] || die_usage "--local requires <path>"
         local_arg="$2"
+        have_local=1
         shift 2
         ;;
       --local=*)
         local_arg="${1#*=}"
+        have_local=1
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die_usage "--repo requires <owner>/<name>"
+        repo_arg="$2"
+        have_repo=1
+        shift 2
+        ;;
+      --repo=*)
+        repo_arg="${1#*=}"
+        have_repo=1
         shift
         ;;
       --store)
@@ -985,9 +1248,6 @@ do_init_local() {
         init_store=1
         shift
         ;;
-      --repo|--repo=*)
-        die_operational "drafting init --repo is not implemented in this change"
-        ;;
       -*)
         die_usage "unknown option for drafting init: $1"
         ;;
@@ -996,10 +1256,21 @@ do_init_local() {
         ;;
     esac
   done
-  [ -n "$local_arg" ] || die_usage "drafting init requires --local <path>"
+  if [ "$have_local" -eq 1 ] && [ "$have_repo" -eq 1 ]; then
+    die_usage "--repo and --local are mutually exclusive"
+  fi
   if [ -n "$cli_store" ]; then
     validate_store_id "$cli_store" || die_config "invalid store ID '$cli_store'"
   fi
+  if [ "$have_repo" -eq 1 ]; then
+    validate_remote_slug "$repo_arg" ||
+      die_config "invalid repository '$repo_arg'; expected <owner>/<name>"
+    cfg="$(config_write_path)"
+    check_config_target "$cfg"
+    with_writer_lock _init_remote_body "$repo_arg" "$cli_store" "$init_store" "$cfg"
+    return 0
+  fi
+  [ "$have_local" -eq 1 ] || die_usage "drafting init requires --local <path> or --repo <owner>/<name>"
   root="$(validate_local_directory "$local_arg")"
   cfg="$(config_write_path)"
   check_config_target "$cfg"
@@ -1069,6 +1340,264 @@ do_use_local() {
   cfg="$(config_write_path)"
   check_config_target "$cfg"
   with_writer_lock _use_local_body "$cfg"
+}
+
+# ---------------------------------------------------------------------------
+# Materializing writers: ensure
+#
+# ensure resolves the same source as path/status, then makes the root usable:
+# it clones a missing remote after a fresh visibility check, registers or
+# repairs the store, and creates the layout directories. Existing data is never
+# deleted, and a second run changes nothing. Config writes are limited to
+# refreshing verified_at after a fresh visibility check.
+# ---------------------------------------------------------------------------
+
+# Create every configured layout directory under the root, honoring overrides.
+# The resolved path must stay under the root so a relative escape is refused.
+ensure_layout_dirs() {
+  local root="$1" name rel abs
+  root="$(realpath -m -- "$root")"
+  for name in docs specs changes issues ledger; do
+    rel="$(layout_rel "$name")" || die_config "unknown layout name '$name'"
+    case "$rel" in
+      /*) die_config "layout.$name must be relative" ;;
+    esac
+    case "/$rel/" in
+      */../*) die_config "layout.$name must not contain '..'" ;;
+    esac
+    abs="$(realpath -m -- "$root/$rel")"
+    case "$abs" in
+      "$root"|"$root"/*) ;;
+      *) die_config "layout.$name escapes the drafting root" ;;
+    esac
+    (umask 077; mkdir -p -- "$abs") ||
+      die_operational "cannot create layout directory $abs"
+  done
+}
+
+# Refresh verified_at in the existing config after a fresh visibility check.
+# A missing config is not created: ensure does not author a new config.
+refresh_config_verified_at() {
+  local cfg body stamp
+  cfg="$(config_write_path)"
+  [ -f "$cfg" ] || return 0
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  body="$(python3 - "$cfg" "$stamp" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+data["verified_at"] = sys.argv[2]
+sys.stdout.write(json.dumps(data, indent=2) + "\n")
+PY
+)" || die_operational "cannot refresh verified_at in $cfg"
+  write_private_config "$cfg" "$body"
+}
+
+# Register or repair the store at a resolved root, then require a healthy
+# doctor. A duplicate at another live path is refused and both paths are named;
+# a stale registration whose path is gone is unregistered and replaced.
+ensure_store_at() {
+  local id="$1" root="$2" other
+  validate_store_id "$id" || die_config "invalid store ID '$id'"
+  root="$(realpath -m -- "$root")"
+  if other="$(store_other_existing_root "$id" "$root")"; then
+    die_operational "store ID '$id' is already registered at $other; refusing to use $root"
+  fi
+  if store_is_stale "$id"; then
+    if ! (umask 077; openspec store unregister "$id" --json) >&2; then
+      die_operational "failed to unregister stale store '$id'"
+    fi
+  fi
+  if ! store_is_registered "$id"; then
+    if [ -f "$root/.openspec-store/store.yaml" ]; then
+      if ! (umask 077; register_store_metadata_path "$root") >&2; then
+        die_operational "failed to register store '$id' at $root"
+      fi
+    else
+      if ! (umask 077; register_store_path "$id" "$root") >&2; then
+        die_operational "failed to register store '$id' at $root"
+      fi
+    fi
+  fi
+  if ! store_is_healthy "$id"; then
+    die_operational "store '$id' at $root is not healthy"
+  fi
+}
+
+# Resolve the effective store ID for a materialized root. Committed metadata is
+# authoritative; a config ID that disagrees with it is refused unless an
+# environment-selected repository has already overridden the config ID.
+ensure_store_id() {
+  local root="$1" id="$2" source="$3" meta_id="" version
+  if [ -f "$root/.openspec-store/store.yaml" ]; then
+    if ! version="$(store_metadata_version "$root")"; then
+      die_operational "store metadata at $root/.openspec-store/store.yaml is unreadable"
+    fi
+    if [ "$version" != "1" ]; then
+      die_operational "store metadata version $version at $root is not supported"
+    fi
+    if meta_id="$(store_metadata_id "$root" 2>/dev/null)"; then
+      :
+    else
+      local status=$?
+      if [ "$status" -eq 2 ]; then
+        die_config "store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+      fi
+      die_operational "store metadata at $root/.openspec-store/store.yaml is unreadable"
+    fi
+    if [ -n "$id" ] && [ "$id" != "$meta_id" ] && [ "$source" != "env" ]; then
+      die_config "config store '$id' does not match metadata store '$meta_id' at $root"
+    fi
+    id="$meta_id"
+  fi
+  if [ -z "$id" ]; then
+    die_config "missing store ID for $root"
+  fi
+  validate_store_id "$id" || die_config "invalid store ID '$id'"
+  printf '%s\n' "$id"
+}
+
+_ensure_remote_body() {
+  local root="$D_ROOT" id visibility clone_root other
+  if [ ! -d "$root" ]; then
+    if ! visibility="$("$helper_dir/repo" visibility "$D_REPO")"; then
+      printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+      exit 3
+    fi
+    if [ "$visibility" != "private" ]; then
+      printf 'drafting: repository visibility is not private; refusing to clone\n' >&2
+      exit 3
+    fi
+    if ! clone_root="$("$helper_dir/repo" clone "$D_REPO")"; then
+      die_operational "failed to clone $D_REPO"
+    fi
+    [ -n "$clone_root" ] ||
+      die_operational "clone helper printed no destination for $D_REPO"
+    [ ! -L "$clone_root" ] ||
+      die_config "clone root must not be a symlink: $clone_root"
+    root="$(realpath -m -- "$clone_root")"
+    verify_remote_clone "$root"
+    refresh_config_verified_at
+  else
+    verify_remote_clone "$root"
+  fi
+
+  id="$(ensure_store_id "$root" "$D_STORE" "$D_SOURCE")"
+  ensure_store_at "$id" "$root"
+  ensure_layout_dirs "$root"
+  printf '%s\n' "$root"
+}
+
+_ensure_local_body() {
+  local root="$D_ROOT" id
+  if [ ! -d "$root" ] || [ -L "$root" ]; then
+    printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
+    exit 4
+  fi
+  id="$(ensure_store_id "$root" "$D_STORE" "$D_SOURCE")"
+  ensure_store_at "$id" "$root"
+  ensure_layout_dirs "$root"
+  printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
+    "$root" >&2
+  printf '%s\n' "$root"
+}
+
+_ensure_fallback_body() {
+  local fallback="$project_root/.drafting" id existing
+  if ! fallback_is_ignored; then
+    die_operational "fallback $fallback is not git-ignored; refusing to create or write it"
+  fi
+  if [ -L "$fallback" ]; then
+    die_config "fallback $fallback must not be a symlink"
+  fi
+  if [ -e "$fallback" ] && [ ! -d "$fallback" ]; then
+    die_operational "fallback $fallback is not a directory; leaving it intact"
+  fi
+  id="$(local_fallback_id "$project_root")"
+  validate_store_id "$id" || die_config "invalid fallback store ID '$id'"
+
+  if [ ! -d "$fallback" ]; then
+    (umask 077; mkdir -m 700 -- "$fallback") ||
+      die_operational "cannot create $fallback"
+  elif [ -n "$(find "$fallback" -mindepth 1 -print -quit)" ]; then
+    if ! openspec_root_present "$fallback"; then
+      die_operational "fallback $fallback contains data that is not an OpenSpec store; leaving it intact"
+    fi
+    if [ -f "$fallback/.openspec-store/store.yaml" ]; then
+      if ! existing="$(store_metadata_id "$fallback")"; then
+        die_operational "fallback $fallback has invalid store metadata"
+      fi
+      if [ "$existing" != "$id" ]; then
+        die_operational "fallback $fallback belongs to store '$existing', not '$id'"
+      fi
+    fi
+  fi
+
+  if ! openspec_root_present "$fallback"; then
+    if ! (umask 077; openspec store setup "$id" --path "$fallback" \
+      --no-init-git --json) >&2; then
+      die_operational "failed to set up fallback store '$id' at $fallback"
+    fi
+  fi
+  ensure_store_at "$id" "$fallback"
+  ensure_layout_dirs "$fallback"
+  chmod 700 -- "$fallback" ||
+    die_operational "cannot set mode 700 on $fallback"
+  warn_local_fallback "$fallback"
+  printf '%s\n' "$fallback"
+}
+
+do_ensure() {
+  local saved_soft="${DRAFTING_RESOLVE_SOFT-}"
+  local resolve_status=0
+  if [ "$#" -ne 0 ]; then
+    die_usage "drafting ensure takes no options"
+  fi
+  DRAFTING_RESOLVE_SOFT=1
+  resolve_drafting || resolve_status=$?
+  if [ -n "$saved_soft" ]; then
+    DRAFTING_RESOLVE_SOFT="$saved_soft"
+  else
+    unset DRAFTING_RESOLVE_SOFT
+  fi
+  if [ "$resolve_status" -ne 0 ]; then
+    printf 'drafting: %s\n' "${D_CONFIG_ERROR:-cannot resolve a drafting source}" >&2
+    exit 2
+  fi
+  case "$D_MODE" in
+    remote)
+      # A config that already records public or unknown visibility fails closed.
+      # An environment-selected repository has no stamp yet; the body verifies
+      # visibility before cloning it.
+      if [ "$D_SOURCE" != "env" ] && [ "$D_VISIBILITY" != "private" ]; then
+        printf 'drafting: %s visibility is not private; refusing\n' \
+          "${D_VISIBILITY:-unknown}" >&2
+        exit 3
+      fi
+      with_writer_lock _ensure_remote_body
+      ;;
+    local)
+      if [ "${D_ROOT_MISSING:-0}" -eq 1 ]; then
+        printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" >&2
+        exit 4
+      fi
+      with_writer_lock _ensure_local_body
+      ;;
+    fallback)
+      # Refuse an unignored fallback before taking the lock or creating/writing
+      # anything. The body repeats the probe as a race guard.
+      if ! fallback_is_ignored; then
+        die_operational "fallback $project_root/.drafting is not git-ignored; refusing to create or write it"
+      fi
+      with_writer_lock _ensure_fallback_body
+      ;;
+    *)
+      die_config "unsupported drafting mode '$D_MODE'"
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -1618,7 +2147,7 @@ main() {
       ;;
     init)
       shift
-      do_init_local "$@"
+      do_init "$@"
       ;;
     use-local)
       shift
@@ -1633,8 +2162,8 @@ main() {
       do_check "$@"
       ;;
     ensure)
-      printf 'drafting: %s is not implemented in this change\n' "$command" >&2
-      exit 1
+      shift
+      do_ensure "$@"
       ;;
   esac
 }

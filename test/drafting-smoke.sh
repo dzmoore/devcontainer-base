@@ -113,6 +113,145 @@ make_git_project() {
   git init -q "$dir"
 }
 
+# ---------------------------------------------------------------------------
+# Remote fixtures for init --repo and ensure
+#
+# A disposable project carries a copy of the real drafting helper and a sibling
+# stub `repo` helper. The stub answers visibility from STUB_VISIBILITY and clones
+# a local bare fixture from STUB_REMOTES; REPO_ROOT points the helper at the same
+# temp tree. No test reaches the network.
+# ---------------------------------------------------------------------------
+
+make_remote_project() {
+  PROJECT="$ROOT/project"
+  mkdir -p "$PROJECT/.devcontainer/bin"
+  if [ ! -f "$REPO/.devcontainer/bin/drafting" ]; then
+    return 1
+  fi
+  install -m 700 "$REPO/.devcontainer/bin/drafting" \
+    "$PROJECT/.devcontainer/bin/drafting"
+  cat >"$PROJECT/.devcontainer/bin/repo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${STUB_REPO_LOG:-}" ]; then
+  printf '%s %s\n' "${1:-}" "${2:-}" >>"$STUB_REPO_LOG"
+fi
+case "${1:-}" in
+  visibility)
+    [ "$#" -eq 2 ] || { printf 'stub repo: visibility needs a slug\n' >&2; exit 2; }
+    visibility="${STUB_VISIBILITY:-private}"
+    printf '%s\n' "$visibility"
+    [ "$visibility" = "private" ] && exit 0
+    exit 3
+    ;;
+  clone)
+    [ "$#" -eq 2 ] || { printf 'stub repo: clone needs a slug\n' >&2; exit 2; }
+    slug="$2"
+    source="${STUB_REMOTES:?}/${slug//\//__}.git"
+    destination="${REPO_ROOT:?}/$slug"
+    if [ ! -d "$source" ]; then
+      printf 'stub repo: clone failed for %s\n' "$slug" >&2
+      exit 1
+    fi
+    if [ -e "$destination" ]; then
+      printf 'stub repo: destination already exists: %s\n' "$destination" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname -- "$destination")"
+    git clone -q -- "$source" "$destination"
+    if [ "${STUB_CREDENTIAL_ORIGIN:-0}" = "1" ]; then
+      git -C "$destination" remote set-url origin \
+        "https://user:synthetic-token@example.invalid/${slug}.git"
+    fi
+    if [ "${STUB_MISSING_ORIGIN:-0}" = "1" ]; then
+      git -C "$destination" remote remove origin
+    fi
+    printf '%s\n' "$destination"
+    ;;
+  *)
+    printf 'stub repo: unsupported command %s\n' "${1:-}" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod 700 "$PROJECT/.devcontainer/bin/repo"
+  cat >"$PROJECT/.gitignore" <<'EOF'
+/.drafting/
+/.devcontainer/drafting.json
+/.devcontainer/.drafting.lock
+/.devcontainer/configs/
+EOF
+  git init -q "$PROJECT"
+  export REPO_ROOT="$ROOT/repos"
+  export STUB_REMOTES="$ROOT/remotes"
+  export STUB_REPO_LOG="$ROOT/repo.log"
+  mkdir -p "$REPO_ROOT" "$STUB_REMOTES"
+  : >"$STUB_REPO_LOG"
+}
+
+# Publish a prepared work tree as a bare fixture keyed by <owner>/<name>.
+publish_remote_fixture() {
+  local slug="$1" work="$2" bare
+  bare="$STUB_REMOTES/${slug//\//__}.git"
+  rm -rf -- "$bare"
+  git -C "$work" init -q
+  git -C "$work" config user.email fixture@example.invalid
+  git -C "$work" config user.name fixture
+  git -C "$work" add -A
+  git -C "$work" commit -qm fixture >/dev/null
+  git clone -q --bare -- "$work" "$bare"
+}
+
+fixture_work_dir() {
+  printf '%s\n' "$ROOT/fixtures/${1//\//__}"
+}
+
+# An existing healthy OpenSpec store with committed metadata, left unregistered
+# so init and ensure must register it.
+make_remote_store_fixture() {
+  local slug="$1" id="$2" work
+  work="$(fixture_work_dir "$slug")"
+  mkdir -p "$work"
+  openspec store setup "$id" --path "$work" --no-init-git --json >/dev/null
+  openspec store unregister "$id" --json >/dev/null 2>&1 || true
+  printf 'fixture\n' >"$work/README.md"
+  publish_remote_fixture "$slug" "$work"
+}
+
+# A Git fixture with an OpenSpec root and hand-written metadata. Used for an ID
+# that another registry entry already holds and for version/ID validation.
+make_remote_metadata_fixture() {
+  local slug="$1" id="$2" version="${3:-1}" work
+  work="$(fixture_work_dir "$slug")"
+  mkdir -p "$work"
+  openspec init --tools none --no-animation "$work" >/dev/null
+  mkdir -p "$work/.openspec-store"
+  printf 'version: %s\nid: %s\n' "$version" "$id" \
+    >"$work/.openspec-store/store.yaml"
+  printf 'fixture\n' >"$work/README.md"
+  publish_remote_fixture "$slug" "$work"
+}
+
+# A rootless Git fixture: a plain repository with no openspec/ directory.
+make_remote_plain_fixture() {
+  local slug="$1" with_root="${2:-0}" work
+  work="$(fixture_work_dir "$slug")"
+  mkdir -p "$work"
+  if [ "$with_root" = "openspec" ]; then
+    openspec init --tools none --no-animation "$work" >/dev/null
+  fi
+  printf 'fixture\n' >"$work/README.md"
+  publish_remote_fixture "$slug" "$work"
+}
+
+clone_remote_fixture() {
+  local slug="$1" destination
+  destination="$REPO_ROOT/$slug"
+  mkdir -p "$(dirname -- "$destination")"
+  git clone -q -- "$STUB_REMOTES/${slug//\//__}.git" "$destination"
+  printf '%s\n' "$destination"
+}
+
 # Read one top-level key from a JSON config file. A missing key prints the
 # sentinel <missing> so an assertion can distinguish it from an empty string.
 config_value() {
@@ -3891,12 +4030,709 @@ JSON
   fi
 }
 
+case_init_remote() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "init-remote: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  # --repo and --local are mutually exclusive, and the slug must be a safe
+  # <owner>/<name>.
+  run_capture "$ROOT/both.out" "$ROOT/both.err" \
+    "$helper" init --repo acme/example --local "$ROOT/local"
+  assert_exit "init-remote: --repo with --local" 2
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: mutual exclusion writes no config"
+  else
+    bad "init-remote: mutual exclusion writes no config"
+  fi
+  run_capture "$ROOT/slug.out" "$ROOT/slug.err" \
+    "$helper" init --repo acme
+  assert_exit "init-remote: invalid slug without a name" 2
+  run_capture "$ROOT/slug2.out" "$ROOT/slug2.err" \
+    "$helper" init --repo acme/example/extra
+  assert_exit "init-remote: invalid slug with a second slash" 2
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: invalid slug writes no config"
+  else
+    bad "init-remote: invalid slug writes no config"
+  fi
+
+  # Public and unknown visibility refuse before any clone.
+  make_remote_store_fixture acme/public-repo public-id
+  : >"$STUB_REPO_LOG"
+  run_capture "$ROOT/public.out" "$ROOT/public.err" \
+    env STUB_VISIBILITY=public "$helper" init --repo acme/public-repo
+  assert_exit "init-remote: public visibility" 3
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "init-remote: public visibility writes nothing to stdout"
+  else
+    bad "init-remote: public visibility writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+  if [ ! -e "$REPO_ROOT/acme/public-repo" ] && [ ! -e "$cfg" ]; then
+    pass "init-remote: public visibility clones nothing and writes no config"
+  else
+    bad "init-remote: public visibility clones nothing and writes no config"
+  fi
+  if grep -qx 'visibility acme/public-repo' "$STUB_REPO_LOG" &&
+    ! grep -q '^clone ' "$STUB_REPO_LOG"; then
+    pass "init-remote: public visibility checks visibility before clone"
+  else
+    bad "init-remote: public visibility checks visibility before clone"
+  fi
+
+  make_remote_store_fixture acme/unknown-repo unknown-id
+  : >"$STUB_REPO_LOG"
+  run_capture "$ROOT/unknown.out" "$ROOT/unknown.err" \
+    env STUB_VISIBILITY=unknown "$helper" init --repo acme/unknown-repo
+  assert_exit "init-remote: unknown visibility" 3
+  if [ ! -e "$REPO_ROOT/acme/unknown-repo" ] && [ ! -e "$cfg" ]; then
+    pass "init-remote: unknown visibility clones nothing and writes no config"
+  else
+    bad "init-remote: unknown visibility clones nothing and writes no config"
+  fi
+
+  # A clone failure exits 1 and writes no config.
+  run_capture "$ROOT/clone-fail.out" "$ROOT/clone-fail.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/no-such-repo
+  assert_exit "init-remote: clone failure" 1
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: clone failure writes no config"
+  else
+    bad "init-remote: clone failure writes no config"
+  fi
+
+  # A credential-bearing origin refuses with only the host on stderr.
+  make_remote_store_fixture acme/cred-repo cred-id
+  run_capture "$ROOT/cred.out" "$ROOT/cred.err" \
+    env STUB_VISIBILITY=private STUB_CREDENTIAL_ORIGIN=1 \
+    "$helper" init --repo acme/cred-repo
+  assert_exit "init-remote: credential-bearing origin" 3
+  if printf '%s\n' "$RUN_STDERR" | grep -qF 'example.invalid' &&
+    ! printf '%s\n' "$RUN_STDERR" | grep -qE 'synthetic-token|user:'; then
+    pass "init-remote: credential refusal prints only the host"
+  else
+    bad "init-remote: credential refusal prints only the host (got '$RUN_STDERR')"
+  fi
+  if [ -z "$RUN_STDOUT" ] && [ ! -e "$cfg" ]; then
+    pass "init-remote: credential refusal writes no stdout and no config"
+  else
+    bad "init-remote: credential refusal writes no stdout and no config"
+  fi
+
+  # A clone with no origin exits 1 and writes no config.
+  make_remote_store_fixture acme/no-origin-repo no-origin-id
+  run_capture "$ROOT/no-origin.out" "$ROOT/no-origin.err" \
+    env STUB_VISIBILITY=private STUB_MISSING_ORIGIN=1 \
+    "$helper" init --repo acme/no-origin-repo
+  assert_exit "init-remote: missing origin" 1
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: missing origin writes no config"
+  else
+    bad "init-remote: missing origin writes no config"
+  fi
+
+  # A private existing store: clone, register an unregistered store, write the
+  # mode-600 config, and print only the root.
+  make_remote_store_fixture acme/private-repo meta-id
+  : >"$STUB_REPO_LOG"
+  run_capture "$ROOT/private.out" "$ROOT/private.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/private-repo
+  assert_exit "init-remote: private existing store" 0
+  local private_root
+  private_root="$(realpath -m -- "$REPO_ROOT/acme/private-repo")"
+  if [ "$RUN_STDOUT" = "$private_root" ]; then
+    pass "init-remote: success prints only the root on stdout"
+  else
+    bad "init-remote: success prints only the root on stdout (got '$RUN_STDOUT')"
+  fi
+  if grep -qx 'visibility acme/private-repo' "$STUB_REPO_LOG" &&
+    grep -qx 'clone acme/private-repo' "$STUB_REPO_LOG"; then
+    pass "init-remote: success checks visibility before cloning"
+  else
+    bad "init-remote: success checks visibility before cloning"
+  fi
+  if [ -f "$cfg" ]; then
+    pass "init-remote: success writes a config"
+  else
+    bad "init-remote: success writes a config"
+  fi
+  assert_mode "init-remote: config is mode 600" "$cfg" 600
+  assert_config_value "init-remote: config version" "$cfg" version 1
+  assert_config_value "init-remote: config mode" "$cfg" mode remote
+  assert_config_value "init-remote: config repo" "$cfg" repo acme/private-repo
+  assert_config_value "init-remote: config path" "$cfg" path "$private_root"
+  assert_config_value "init-remote: metadata ID wins" "$cfg" store meta-id
+  assert_config_value "init-remote: config openspec_root" "$cfg" openspec_root openspec
+  assert_config_value "init-remote: config visibility" "$cfg" visibility private
+  assert_json_field "init-remote: layout docs default" "$cfg" layout.docs docs
+  assert_json_field "init-remote: layout specs default" "$cfg" layout.specs openspec/specs
+  assert_json_field "init-remote: layout changes default" "$cfg" layout.changes openspec/changes
+  if printf '%s\n' "$(config_value "$cfg" verified_at)" |
+    grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+    pass "init-remote: verified_at is UTC ISO-8601"
+  else
+    bad "init-remote: verified_at is UTC ISO-8601"
+  fi
+  if doctor_healthy meta-id; then
+    pass "init-remote: registered store doctor is healthy"
+  else
+    bad "init-remote: registered store doctor is healthy"
+  fi
+
+  # --store works on a metadata-free healthy OpenSpec root.
+  make_remote_plain_fixture acme/plain-repo openspec
+  rm -f -- "$cfg"
+  run_capture "$ROOT/plain.out" "$ROOT/plain.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/plain-repo --store cli-id
+  assert_exit "init-remote: --store on a metadata-free root" 0
+  assert_config_value "init-remote: explicit store ID is written" "$cfg" store cli-id
+  if grep -qx 'id: cli-id' \
+    "$REPO_ROOT/acme/plain-repo/.openspec-store/store.yaml" 2>/dev/null; then
+    pass "init-remote: --store ID is written to metadata"
+  else
+    bad "init-remote: --store ID is written to metadata"
+  fi
+  if doctor_healthy cli-id; then
+    pass "init-remote: --store doctor is healthy"
+  else
+    bad "init-remote: --store doctor is healthy"
+  fi
+
+  # An invalid metadata ID is a usage error and writes no config.
+  make_remote_metadata_fixture acme/bad-id-repo 'bad id'
+  rm -f -- "$cfg"
+  run_capture "$ROOT/bad-id.out" "$ROOT/bad-id.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/bad-id-repo
+  assert_exit "init-remote: invalid metadata ID" 2
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'invalid ID'; then
+    pass "init-remote: invalid metadata ID names the reason"
+  else
+    bad "init-remote: invalid metadata ID names the reason (got '$RUN_STDERR')"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: invalid metadata ID writes no config"
+  else
+    bad "init-remote: invalid metadata ID writes no config"
+  fi
+
+  # Committed metadata is authoritative; a conflicting --store is refused.
+  rm -rf -- "$REPO_ROOT/acme/private-repo"
+  rm -f -- "$cfg"
+  run_capture "$ROOT/mismatch.out" "$ROOT/mismatch.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/private-repo \
+    --store other-id
+  assert_exit "init-remote: mismatched --store" 1
+  if [ ! -e "$cfg" ]; then
+    pass "init-remote: mismatched --store writes no config"
+  else
+    bad "init-remote: mismatched --store writes no config"
+  fi
+}
+
+case_init_store() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "init-store: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  # A rootless clone without --init-store fails, writes no config, and creates
+  # no openspec/ directory.
+  make_remote_plain_fixture acme/rootless-repo
+  run_capture "$ROOT/rootless.out" "$ROOT/rootless.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/rootless-repo
+  assert_exit "init-store: rootless without --init-store" 1
+  if [ ! -e "$cfg" ] && [ ! -e "$REPO_ROOT/acme/rootless-repo/openspec" ]; then
+    pass "init-store: rootless without --init-store creates no root or config"
+  else
+    bad "init-store: rootless without --init-store creates no root or config"
+  fi
+
+  # --init-store creates and registers the root with metadata version 1. The
+  # refused clone left a destination behind; a retry starts from a clean tree.
+  rm -rf -- "$REPO_ROOT/acme/rootless-repo"
+  run_capture "$ROOT/store.out" "$ROOT/store.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/rootless-repo --init-store
+  assert_exit "init-store: --init-store" 0
+  local rootless_root
+  rootless_root="$(realpath -m -- "$REPO_ROOT/acme/rootless-repo")"
+  if [ "$RUN_STDOUT" = "$rootless_root" ]; then
+    pass "init-store: --init-store prints only the root"
+  else
+    bad "init-store: --init-store prints only the root (got '$RUN_STDOUT')"
+  fi
+  if [ -f "$rootless_root/openspec/config.yaml" ]; then
+    pass "init-store: --init-store creates the OpenSpec root"
+  else
+    bad "init-store: --init-store creates the OpenSpec root"
+  fi
+  if grep -qx 'version: 1' \
+    "$rootless_root/.openspec-store/store.yaml" 2>/dev/null &&
+    grep -qx 'id: rootless-repo' \
+    "$rootless_root/.openspec-store/store.yaml" 2>/dev/null; then
+    pass "init-store: metadata is version 1 with the repository name"
+  else
+    bad "init-store: metadata is version 1 with the repository name"
+  fi
+  if [ -f "$cfg" ]; then
+    pass "init-store: --init-store writes a config"
+  else
+    bad "init-store: --init-store writes a config"
+  fi
+  assert_mode "init-store: config is mode 600" "$cfg" 600
+  assert_config_value "init-store: config mode" "$cfg" mode remote
+  assert_config_value "init-store: config store" "$cfg" store rootless-repo
+  if doctor_healthy rootless-repo; then
+    pass "init-store: doctor is healthy"
+  else
+    bad "init-store: doctor is healthy"
+  fi
+
+  # A metadata version other than 1 is refused.
+  make_remote_metadata_fixture acme/version-repo version-id 2
+  rm -f -- "$cfg"
+  run_capture "$ROOT/version.out" "$ROOT/version.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/version-repo --init-store
+  assert_exit "init-store: version-2 metadata" 1
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'unsupported version'; then
+    pass "init-store: version-2 metadata names the reason"
+  else
+    bad "init-store: version-2 metadata names the reason (got '$RUN_STDERR')"
+  fi
+  if [ ! -e "$cfg" ]; then
+    pass "init-store: version-2 metadata writes no config"
+  else
+    bad "init-store: version-2 metadata writes no config"
+  fi
+
+  # A registration conflict leaves no config, even after a successful init.
+  make_remote_store_fixture acme/dup-holder dup-id
+  openspec store register "$(fixture_work_dir acme/dup-holder)" \
+    --id dup-id --yes --json >/dev/null 2>&1
+  make_remote_plain_fixture acme/dup-rootless
+  rm -f -- "$cfg"
+  run_capture "$ROOT/dup.out" "$ROOT/dup.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/dup-rootless \
+    --init-store --store dup-id
+  assert_exit "init-store: registration conflict" 1
+  if [ ! -e "$cfg" ]; then
+    pass "init-store: registration conflict writes no config"
+  else
+    bad "init-store: registration conflict writes no config"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qF "$(fixture_work_dir acme/dup-holder)"; then
+    pass "init-store: registration conflict names the existing path"
+  else
+    bad "init-store: registration conflict names the existing path"
+  fi
+}
+
+case_ensure_layout() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "ensure-layout: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local clone_root config_before tree_before tree_after
+
+  # The default layout: every directory is created, an existing file survives,
+  # and a second run changes nothing.
+  make_remote_store_fixture acme/layout-repo layout-id
+  clone_root="$(clone_remote_fixture acme/layout-repo)"
+  mkdir -p "$clone_root/docs"
+  printf 'keep me\n' >"$clone_root/docs/keep.txt"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/layout-repo",
+  "path": "$clone_root",
+  "store": "layout-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/layout.out" "$ROOT/layout.err" "$helper" ensure
+  assert_exit "ensure-layout: default layout succeeds" 0
+  if [ "$RUN_STDOUT" = "$clone_root" ]; then
+    pass "ensure-layout: prints only the root on stdout"
+  else
+    bad "ensure-layout: prints only the root on stdout (got '$RUN_STDOUT')"
+  fi
+  local dir
+  for dir in docs openspec/specs openspec/changes issues ledger; do
+    if [ -d "$clone_root/$dir" ]; then
+      pass "ensure-layout: creates $dir"
+    else
+      bad "ensure-layout: creates $dir"
+    fi
+  done
+  if [ "$(cat "$clone_root/docs/keep.txt" 2>/dev/null)" = "keep me" ]; then
+    pass "ensure-layout: existing file survives"
+  else
+    bad "ensure-layout: existing file survives"
+  fi
+  if doctor_healthy layout-id; then
+    pass "ensure-layout: unregistered store is registered"
+  else
+    bad "ensure-layout: unregistered store is registered"
+  fi
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "ensure-layout: an existing clone leaves the config untouched"
+  else
+    bad "ensure-layout: an existing clone leaves the config untouched"
+  fi
+  tree_before="$(find "$clone_root" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  run_capture "$ROOT/layout2.out" "$ROOT/layout2.err" "$helper" ensure
+  assert_exit "ensure-layout: second run is idempotent" 0
+  tree_after="$(find "$clone_root" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  if [ "$tree_before" = "$tree_after" ]; then
+    pass "ensure-layout: second run creates nothing new"
+  else
+    bad "ensure-layout: second run creates nothing new"
+  fi
+
+  # A layout override is honored.
+  make_remote_store_fixture acme/custom-repo custom-id
+  local custom_root
+  custom_root="$(clone_remote_fixture acme/custom-repo)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/custom-repo",
+  "path": "$custom_root",
+  "store": "custom-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z",
+  "layout": {
+    "docs": "documents",
+    "specs": "specs-store",
+    "changes": "changes-store",
+    "issues": "tickets",
+    "ledger": "evidence"
+  }
+}
+JSON
+  run_capture "$ROOT/custom.out" "$ROOT/custom.err" "$helper" ensure
+  assert_exit "ensure-layout: custom layout succeeds" 0
+  for dir in documents specs-store changes-store tickets evidence; do
+    if [ -d "$custom_root/$dir" ]; then
+      pass "ensure-layout: honors custom $dir"
+    else
+      bad "ensure-layout: honors custom $dir"
+    fi
+  done
+  if [ ! -e "$custom_root/docs" ] && [ ! -e "$custom_root/issues" ] &&
+    [ ! -e "$custom_root/ledger" ]; then
+    pass "ensure-layout: custom layout does not create defaults"
+  else
+    bad "ensure-layout: custom layout does not create defaults"
+  fi
+
+  # A local root that exists is registered and receives the layout.
+  local local_root="$ROOT/local-root"
+  openspec store setup local-id --path "$local_root" --no-init-git --json >/dev/null
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$local_root",
+  "store": "local-id",
+  "visibility": "local-only"
+}
+JSON
+  run_capture "$ROOT/local.out" "$ROOT/local.err" "$helper" ensure
+  assert_exit "ensure-layout: local root succeeds" 0
+  if [ "$RUN_STDOUT" = "$local_root" ]; then
+    pass "ensure-layout: local root prints only the root"
+  else
+    bad "ensure-layout: local root prints only the root (got '$RUN_STDOUT')"
+  fi
+  if [ -d "$local_root/docs" ] && [ -d "$local_root/issues" ] &&
+    [ -d "$local_root/ledger" ]; then
+    pass "ensure-layout: local root receives the layout"
+  else
+    bad "ensure-layout: local root receives the layout"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'local-only'; then
+    pass "ensure-layout: local root warns local-only"
+  else
+    bad "ensure-layout: local root warns local-only"
+  fi
+
+  # A missing remote clone is cloned after a fresh visibility check. Public
+  # visibility refuses and creates nothing; private clones and refreshes the
+  # verification stamp.
+  make_remote_store_fixture acme/missing-clone missing-id
+  local missing_root="$REPO_ROOT/acme/missing-clone"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/missing-clone",
+  "path": "$missing_root",
+  "store": "missing-id",
+  "visibility": "private",
+  "verified_at": "2020-01-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/missing-public.out" "$ROOT/missing-public.err" \
+    env STUB_VISIBILITY=public "$helper" ensure
+  assert_exit "ensure-layout: missing remote public visibility" 3
+  if [ ! -e "$missing_root" ] &&
+    [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "ensure-layout: public visibility clones nothing and keeps the config"
+  else
+    bad "ensure-layout: public visibility clones nothing and keeps the config"
+  fi
+  run_capture "$ROOT/missing.out" "$ROOT/missing.err" \
+    env STUB_VISIBILITY=private "$helper" ensure
+  assert_exit "ensure-layout: missing private remote clone" 0
+  if [ "$RUN_STDOUT" = "$missing_root" ] && [ -d "$missing_root" ]; then
+    pass "ensure-layout: missing remote clone is created and printed"
+  else
+    bad "ensure-layout: missing remote clone is created and printed"
+  fi
+  if doctor_healthy missing-id; then
+    pass "ensure-layout: cloned remote store doctor is healthy"
+  else
+    bad "ensure-layout: cloned remote store doctor is healthy"
+  fi
+  if [ "$(config_value "$cfg" verified_at)" != "2020-01-01T00:00:00Z" ] &&
+    printf '%s\n' "$(config_value "$cfg" verified_at)" |
+    grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+    pass "ensure-layout: a fresh visibility check refreshes verified_at"
+  else
+    bad "ensure-layout: a fresh visibility check refreshes verified_at"
+  fi
+
+  # The fallback is created mode 700, is idempotent, and is repaired to 700.
+  local fb_project="$ROOT/fallback-project"
+  if ! make_git_project "$fb_project" 1; then
+    bad "ensure-layout: fallback project fixture is created"
+    return 0
+  fi
+  local fb_helper="$fb_project/.devcontainer/bin/drafting"
+  local fb="$fb_project/.drafting"
+  local fb_id
+  fb_id="$(expected_fallback_id "$fb_project")"
+  run_capture "$ROOT/fb.out" "$ROOT/fb.err" "$fb_helper" ensure
+  assert_exit "ensure-layout: fallback succeeds" 0
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$fb")" ]; then
+    pass "ensure-layout: fallback prints only the root"
+  else
+    bad "ensure-layout: fallback prints only the root (got '$RUN_STDOUT')"
+  fi
+  assert_mode "ensure-layout: fallback is mode 700" "$fb" 700
+  for dir in docs openspec/specs openspec/changes issues ledger; do
+    if [ -d "$fb/$dir" ]; then
+      pass "ensure-layout: fallback creates $dir"
+    else
+      bad "ensure-layout: fallback creates $dir"
+    fi
+  done
+  local word
+  for word in local-only unbacked unsynced; do
+    if printf '%s\n' "$RUN_STDERR" | grep -qi -- "$word"; then
+      pass "ensure-layout: fallback warning mentions $word"
+    else
+      bad "ensure-layout: fallback warning mentions $word"
+    fi
+  done
+  if doctor_healthy "$fb_id"; then
+    pass "ensure-layout: fallback doctor is healthy"
+  else
+    bad "ensure-layout: fallback doctor is healthy"
+  fi
+  tree_before="$(find "$fb" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  run_capture "$ROOT/fb2.out" "$ROOT/fb2.err" "$fb_helper" ensure
+  assert_exit "ensure-layout: second fallback run" 0
+  tree_after="$(find "$fb" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  if [ "$tree_before" = "$tree_after" ]; then
+    pass "ensure-layout: second fallback run creates nothing new"
+  else
+    bad "ensure-layout: second fallback run creates nothing new"
+  fi
+  chmod 755 "$fb"
+  run_capture "$ROOT/fb3.out" "$ROOT/fb3.err" "$fb_helper" ensure
+  assert_exit "ensure-layout: fallback repair run" 0
+  assert_mode "ensure-layout: fallback is repaired to mode 700" "$fb" 700
+
+  # An unignored fallback refuses before creating anything.
+  local bad_project="$ROOT/unignored-project"
+  if ! make_git_project "$bad_project" 0; then
+    bad "ensure-layout: unignored project fixture is created"
+    return 0
+  fi
+  run_capture "$ROOT/bad.out" "$ROOT/bad.err" \
+    "$bad_project/.devcontainer/bin/drafting" ensure
+  assert_exit "ensure-layout: unignored fallback" 1
+  if [ ! -e "$bad_project/.drafting" ] &&
+    [ ! -e "$bad_project/.devcontainer/drafting.json" ] &&
+    [ ! -e "$bad_project/.devcontainer/.drafting.lock" ]; then
+    pass "ensure-layout: unignored fallback creates nothing"
+  else
+    bad "ensure-layout: unignored fallback creates nothing"
+  fi
+}
+
+case_ensure_store() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "ensure-store: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local clone_root config_before
+
+  # An unregistered healthy store is registered.
+  make_remote_store_fixture acme/ensure-repo ensure-id
+  clone_root="$(clone_remote_fixture acme/ensure-repo)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-repo",
+  "path": "$clone_root",
+  "store": "ensure-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/ensure.out" "$ROOT/ensure.err" "$helper" ensure
+  assert_exit "ensure-store: unregistered store" 0
+  if doctor_healthy ensure-id; then
+    pass "ensure-store: unregistered store is registered and healthy"
+  else
+    bad "ensure-store: unregistered store is registered and healthy"
+  fi
+
+  # A stale registry entry whose path is gone is unregistered and registered at
+  # the resolved path.
+  local stale_old="$ROOT/stale-old"
+  openspec store setup stale-id --path "$stale_old" --no-init-git --json >/dev/null
+  rm -rf -- "$stale_old"
+  make_remote_metadata_fixture acme/stale-repo stale-id
+  local stale_root
+  stale_root="$(clone_remote_fixture acme/stale-repo)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/stale-repo",
+  "path": "$stale_root",
+  "store": "stale-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/stale.out" "$ROOT/stale.err" "$helper" ensure
+  assert_exit "ensure-store: stale registry repair" 0
+  if doctor_healthy stale-id; then
+    pass "ensure-store: stale registry entry is repaired"
+  else
+    bad "ensure-store: stale registry entry is repaired"
+  fi
+  if openspec store list --json 2>/dev/null | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+expected = os.path.realpath(sys.argv[2])
+data = json.load(sys.stdin)
+for store in data.get("stores", []):
+    if store.get("id") == identifier:
+        if os.path.realpath(store.get("root") or "") == expected:
+            sys.exit(0)
+        sys.exit(1)
+sys.exit(1)
+' stale-id "$stale_root"; then
+    pass "ensure-store: repaired registration points at the resolved path"
+  else
+    bad "ensure-store: repaired registration points at the resolved path"
+  fi
+
+  # A duplicate ID at another existing path refuses, names both paths, and
+  # leaves the config untouched.
+  local holder="$ROOT/dup-holder"
+  openspec store setup dup-id --path "$holder" --no-init-git --json >/dev/null
+  make_remote_metadata_fixture acme/dup-clone dup-id
+  local dup_root
+  dup_root="$(clone_remote_fixture acme/dup-clone)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/dup-clone",
+  "path": "$dup_root",
+  "store": "dup-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/dup.out" "$ROOT/dup.err" "$helper" ensure
+  assert_exit "ensure-store: duplicate ID" 1
+  if printf '%s\n' "$RUN_STDERR" | grep -qF "$holder" &&
+    printf '%s\n' "$RUN_STDERR" | grep -qF "$dup_root"; then
+    pass "ensure-store: duplicate error names both paths"
+  else
+    bad "ensure-store: duplicate error names both paths (got '$RUN_STDERR')"
+  fi
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "ensure-store: duplicate ID leaves the config untouched"
+  else
+    bad "ensure-store: duplicate ID leaves the config untouched"
+  fi
+
+  # An unhealthy registered store exits 1 and leaves the config untouched.
+  make_remote_metadata_fixture acme/unhealthy-repo unhealthy-id
+  local unhealthy_root
+  unhealthy_root="$(clone_remote_fixture acme/unhealthy-repo)"
+  openspec store register "$unhealthy_root" --id unhealthy-id --yes --json \
+    >/dev/null 2>&1
+  rm -f -- "$unhealthy_root/openspec/config.yaml"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/unhealthy-repo",
+  "path": "$unhealthy_root",
+  "store": "unhealthy-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/unhealthy.out" "$ROOT/unhealthy.err" "$helper" ensure
+  assert_exit "ensure-store: unhealthy store" 1
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "ensure-store: unhealthy store leaves the config untouched"
+  else
+    bad "ensure-store: unhealthy store leaves the config untouched"
+  fi
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
     invalid-config store-config local-mode local-register local-fallback \
-    path-readonly store-path status store-status check store-check
+    path-readonly store-path status store-status check store-check \
+    init-remote init-store ensure-layout ensure-store
 fi
 
 for requested in "$@"; do
@@ -3921,6 +4757,10 @@ for requested in "$@"; do
     store-status) case_store_status ;;
     check) case_check ;;
     store-check) case_store_check ;;
+    init-remote) case_init_remote ;;
+    init-store) case_init_store ;;
+    ensure-layout) case_ensure_layout ;;
+    ensure-store) case_ensure_store ;;
     *)
       bad "unknown case '$requested'"
       ;;
