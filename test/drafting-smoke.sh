@@ -317,8 +317,489 @@ case_fallback_ignore() {
   done
 }
 
+case_store_capability() {
+  new_isolated_root
+  make_project_fixture
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  if [ ! -f "$helper" ]; then
+    bad "store-capability: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  # The real 2.1.1 CLI passes the check; path then reports the absent root.
+  run_capture "$ROOT/real.out" "$ROOT/real.err" "$helper" path
+  if [ "$RUN_STATUS" -eq 4 ]; then
+    pass "store-capability: real openspec passes the capability check"
+  else
+    bad "store-capability: real openspec passes the capability check (got $RUN_STATUS)"
+  fi
+
+  # A CLI that is not on PATH fails closed with a 2.1.1 message.
+  local minbin="$ROOT/minbin"
+  mkdir -p "$minbin"
+  ln -s "$(command -v bash)" "$minbin/bash"
+  ln -s "$(command -v readlink)" "$minbin/readlink"
+  ln -s "$(command -v dirname)" "$minbin/dirname"
+  run_capture "$ROOT/missing.out" "$ROOT/missing.err" \
+    env PATH="$minbin" "$helper" path
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "store-capability: missing openspec exits 1"
+  else
+    bad "store-capability: missing openspec exits 1 (got $RUN_STATUS)"
+  fi
+  if grep -q '2\.1\.1' "$ROOT/missing.err"; then
+    pass "store-capability: missing openspec names 2.1.1"
+  else
+    bad "store-capability: missing openspec names 2.1.1"
+  fi
+
+  # A 2.1.0 CLI fails closed with a 2.1.1 message.
+  local oldbin="$ROOT/oldbin"
+  mkdir -p "$oldbin"
+  cat >"$oldbin/openspec" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf '2.1.0\n'
+  exit 0
+fi
+exit 1
+EOF
+  chmod +x "$oldbin/openspec"
+  run_capture "$ROOT/old.out" "$ROOT/old.err" \
+    env PATH="$oldbin:$PATH" "$helper" path
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "store-capability: openspec 2.1.0 exits 1"
+  else
+    bad "store-capability: openspec 2.1.0 exits 1 (got $RUN_STATUS)"
+  fi
+  if grep -q '2\.1\.1' "$ROOT/old.err"; then
+    pass "store-capability: openspec 2.1.0 names 2.1.1"
+  else
+    bad "store-capability: openspec 2.1.0 names 2.1.1"
+  fi
+
+  # A 2.1.1 CLI without the store commands fails closed the same way.
+  local nostorebin="$ROOT/nostorebin"
+  mkdir -p "$nostorebin"
+  cat >"$nostorebin/openspec" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+  printf '2.1.1\n'
+  exit 0
+fi
+exit 1
+EOF
+  chmod +x "$nostorebin/openspec"
+  run_capture "$ROOT/nostore.out" "$ROOT/nostore.err" \
+    env PATH="$nostorebin:$PATH" "$helper" path
+  if [ "$RUN_STATUS" -eq 1 ]; then
+    pass "store-capability: 2.1.1 without store commands exits 1"
+  else
+    bad "store-capability: 2.1.1 without store commands exits 1 (got $RUN_STATUS)"
+  fi
+  if grep -q '2\.1\.1' "$ROOT/nostore.err"; then
+    pass "store-capability: 2.1.1 without store commands names 2.1.1"
+  else
+    bad "store-capability: 2.1.1 without store commands names 2.1.1"
+  fi
+}
+
+case_store_registry() {
+  new_isolated_root
+  make_project_fixture
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  if [ ! -f "$helper" ]; then
+    bad "store-registry: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "store-registry: openspec is installed"
+    return 0
+  fi
+
+  # Wrap openspec so every invocation is recorded with argument boundaries.
+  local shim="$ROOT/shim"
+  mkdir -p "$shim"
+  cat >"$shim/openspec" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do printf '<%s>' "\$arg"; done >>"$ROOT/openspec.log"
+printf '\n' >>"$ROOT/openspec.log"
+exec "$real_openspec" "\$@"
+EOF
+  chmod +x "$shim/openspec"
+  export PATH="$shim:$PATH"
+  export OPENSPEC_LOG="$ROOT/openspec.log"
+
+  # Call a sourced helper function in a subprocess; the helper must not run main.
+  helper_call() {
+    run_capture "$ROOT/call.out" "$ROOT/call.err" \
+      bash -c 'source "$1"; shift; "$@"' _ "$helper" "$@"
+  }
+
+  local id="reg-id"
+  local store_path="$ROOT/store path"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup "$id" --path "$store_path" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: fixture store is created at a path with spaces"
+  else
+    bad "store-registry: fixture store is created at a path with spaces (got $RUN_STATUS)"
+  fi
+
+  # Valid IDs pass; every unsafe shape exits 2 before any CLI call.
+  helper_call validate_store_id "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: valid store ID is accepted"
+  else
+    bad "store-registry: valid store ID is accepted (got $RUN_STATUS)"
+  fi
+  : >"$OPENSPEC_LOG"
+  local unsafe
+  while IFS= read -r unsafe; do
+    helper_call validate_store_id "$unsafe"
+    if [ "$RUN_STATUS" -eq 2 ]; then
+      pass "store-registry: unsafe ID '$unsafe' is rejected with 2"
+    else
+      bad "store-registry: unsafe ID '$unsafe' is rejected with 2 (got $RUN_STATUS)"
+    fi
+  done <<'UNSAFE'
+has space
+semi;colon
+-leading-dash
+slash/id
+..
+UNSAFE
+  helper_call validate_store_id ""
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "store-registry: empty store ID is rejected with 2"
+  else
+    bad "store-registry: empty store ID is rejected with 2 (got $RUN_STATUS)"
+  fi
+  if [ ! -s "$OPENSPEC_LOG" ]; then
+    pass "store-registry: unsafe IDs never invoke openspec"
+  else
+    bad "store-registry: unsafe IDs never invoke openspec"
+  fi
+
+  # Registration refuses unsafe IDs without touching the CLI.
+  local unsafe_again
+  while IFS= read -r unsafe_again; do
+    helper_call register_store_path "$unsafe_again" "$store_path"
+    if [ "$RUN_STATUS" -eq 2 ]; then
+      pass "store-registry: registering unsafe ID '$unsafe_again' exits 2"
+    else
+      bad "store-registry: registering unsafe ID '$unsafe_again' exits 2 (got $RUN_STATUS)"
+    fi
+  done <<'UNSAFE'
+has space
+semi;colon
+-leading-dash
+UNSAFE
+  if [ ! -s "$OPENSPEC_LOG" ]; then
+    pass "store-registry: unsafe registration never invokes openspec"
+  else
+    bad "store-registry: unsafe registration never invokes openspec"
+  fi
+
+  # Metadata extraction reads the store file without sourcing it.
+  helper_call store_metadata_id "$store_path"
+  if [ "$RUN_STATUS" -eq 0 ] && [ "$RUN_STDOUT" = "$id" ]; then
+    pass "store-registry: metadata extraction prints the store ID"
+  else
+    bad "store-registry: metadata extraction prints the store ID (got '$RUN_STDOUT', status $RUN_STATUS)"
+  fi
+  local bad_meta="$ROOT/bad-meta"
+  mkdir -p "$bad_meta/.openspec-store"
+  printf 'version: 1\nid: bad id\n' >"$bad_meta/.openspec-store/store.yaml"
+  helper_call store_metadata_id "$bad_meta"
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "store-registry: invalid metadata ID exits 2"
+  else
+    bad "store-registry: invalid metadata ID exits 2 (got $RUN_STATUS)"
+  fi
+
+  helper_call store_is_registered "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: registered store is detected"
+  else
+    bad "store-registry: registered store is detected (got $RUN_STATUS)"
+  fi
+  helper_call store_is_healthy "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: healthy store is detected"
+  else
+    bad "store-registry: healthy store is detected (got $RUN_STATUS)"
+  fi
+
+  # An unregistered but healthy root: healthy, not registered.
+  run_capture "$ROOT/unregister.out" "$ROOT/unregister.err" \
+    "$real_openspec" store unregister "$id" --json
+  helper_call store_is_registered "$id"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "store-registry: unregistered store is reported unregistered"
+  else
+    bad "store-registry: unregistered store is reported unregistered (got $RUN_STATUS)"
+  fi
+  helper_call store_is_healthy "$id"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "store-registry: unregistered store is not reported healthy"
+  else
+    bad "store-registry: unregistered store is not reported healthy (got $RUN_STATUS)"
+  fi
+
+  # The registration helper quotes the path with spaces as a single argument.
+  : >"$OPENSPEC_LOG"
+  helper_call register_store_path "$id" "$store_path"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: registration helper registers the store"
+  else
+    bad "store-registry: registration helper registers the store (got $RUN_STATUS)"
+  fi
+  if grep -qxF "<store><register><$store_path><--id><$id><--yes><--json>" \
+    "$OPENSPEC_LOG"; then
+    pass "store-registry: path with spaces reaches openspec as one argument"
+  else
+    bad "store-registry: path with spaces reaches openspec as one argument"
+  fi
+  helper_call store_is_registered "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: registration helper makes the store registered"
+  else
+    bad "store-registry: registration helper makes the store registered (got $RUN_STATUS)"
+  fi
+
+  # Duplicate detection compares the registered root with the expected root.
+  local other="$ROOT/other store"
+  mkdir -p "$other"
+  helper_call store_duplicate_id "$id" "$other"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: duplicate ID at another path is detected"
+  else
+    bad "store-registry: duplicate ID at another path is detected (got $RUN_STATUS)"
+  fi
+  helper_call store_duplicate_id "$id" "$store_path"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "store-registry: same path is not a duplicate"
+  else
+    bad "store-registry: same path is not a duplicate (got $RUN_STATUS)"
+  fi
+
+  # A deleted root leaves a stale registration that doctor reports unhealthy.
+  rm -rf "$store_path"
+  helper_call store_is_stale "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: stale registry entry is detected"
+  else
+    bad "store-registry: stale registry entry is detected (got $RUN_STATUS)"
+  fi
+  helper_call store_is_registered "$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: stale registration still lists the ID"
+  else
+    bad "store-registry: stale registration still lists the ID (got $RUN_STATUS)"
+  fi
+  run_capture "$ROOT/doctor-stale.out" "$ROOT/doctor-stale.err" \
+    "$real_openspec" store doctor "$id" --json
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-registry: stale doctor exits 0 (health must come from JSON)"
+  else
+    bad "store-registry: stale doctor exits 0 (got $RUN_STATUS)"
+  fi
+  helper_call store_is_healthy "$id"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "store-registry: stale store is not reported healthy"
+  else
+    bad "store-registry: stale store is not reported healthy (got $RUN_STATUS)"
+  fi
+}
+
+case_store_routing() {
+  new_isolated_root
+  make_project_fixture
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  if [ ! -f "$helper" ]; then
+    bad "store-routing: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "store-routing: openspec is installed"
+    return 0
+  fi
+
+  local base_config="$REPO/openspec/config.yaml"
+  local base_change="$REPO/openspec/changes/add-drafting-repository"
+  if [ ! -f "$base_config" ]; then
+    bad "store-routing: base openspec/config.yaml exists"
+    return 0
+  fi
+
+  # The base stays store-optional: no store line and no change routed into it.
+  if grep -q '^store:' "$base_config"; then
+    bad "store-routing: base openspec/config.yaml has no store line"
+  else
+    pass "store-routing: base openspec/config.yaml has no store line"
+  fi
+  if [ -d "$base_change" ]; then
+    pass "store-routing: base openspec/ remains the control-plane root"
+  else
+    bad "store-routing: base openspec/ remains the control-plane root"
+  fi
+  local base_before
+  base_before="$(sha256sum "$base_config" | awk '{print $1}')"
+
+  # Record every routed invocation with argument boundaries.
+  local shim="$ROOT/shim"
+  mkdir -p "$shim"
+  cat >"$shim/openspec" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do printf '<%s>' "\$arg"; done >>"$ROOT/openspec.log"
+printf '\n' >>"$ROOT/openspec.log"
+exec "$real_openspec" "\$@"
+EOF
+  chmod +x "$shim/openspec"
+  export PATH="$shim:$PATH"
+
+  local id="route-id"
+  local store_path="$ROOT/store"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup "$id" --path "$store_path" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-routing: temporary local store is created"
+  else
+    bad "store-routing: temporary local store is created (got $RUN_STATUS)"
+    return 0
+  fi
+
+  local change="route-change"
+  : >"$ROOT/openspec.log"
+  run_capture "$ROOT/new.out" "$ROOT/new.err" \
+    openspec new change "$change" --store="$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-routing: new change accepts --store"
+  else
+    bad "store-routing: new change accepts --store (got $RUN_STATUS)"
+  fi
+  if [ -d "$store_path/openspec/changes/$change" ]; then
+    pass "store-routing: change lands under the temporary store"
+  else
+    bad "store-routing: change lands under the temporary store"
+  fi
+  if [ ! -e "$REPO/openspec/changes/$change" ]; then
+    pass "store-routing: change is not created in the base root"
+  else
+    bad "store-routing: change is not created in the base root"
+  fi
+
+  # A minimal valid change so validate proves routing, not an empty change.
+  local change_dir="$store_path/openspec/changes/$change"
+  mkdir -p "$change_dir/specs/route-capability"
+  cat >"$change_dir/proposal.md" <<'EOF'
+# Proposal
+
+Add a routed capability to the temporary store.
+EOF
+  cat >"$change_dir/tasks.md" <<'EOF'
+# Tasks
+
+- [ ] 1.1 Exercise the routed store.
+EOF
+  cat >"$change_dir/specs/route-capability/spec.md" <<'EOF'
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Routed store receives the change
+
+The drafting store SHALL own the change.
+
+#### Scenario: Change is routed
+
+- **WHEN** a change names the store
+- **THEN** the store receives it.
+EOF
+
+  run_capture "$ROOT/status.out" "$ROOT/status.err" \
+    openspec status --change "$change" --store="$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-routing: status runs against the store"
+  else
+    bad "store-routing: status runs against the store (got $RUN_STATUS)"
+  fi
+  run_capture "$ROOT/validate.out" "$ROOT/validate.err" \
+    openspec validate "$change" --store="$id"
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-routing: validate passes for the routed change"
+  else
+    bad "store-routing: validate passes for the routed change (got $RUN_STATUS)"
+  fi
+  run_capture "$ROOT/archive.out" "$ROOT/archive.err" \
+    openspec archive "$change" --store="$id" -y
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "store-routing: archive runs against the store"
+  else
+    bad "store-routing: archive runs against the store (got $RUN_STATUS)"
+  fi
+  if find "$store_path/openspec/changes/archive" -mindepth 1 -maxdepth 1 \
+    -type d -name "*-$change" -print -quit | grep -q .; then
+    pass "store-routing: archive moves the change under the store"
+  else
+    bad "store-routing: archive moves the change under the store"
+  fi
+
+  # Every routed invocation carries the store as one --store=<id> argument.
+  local routed total
+  routed="$(grep -c . "$ROOT/openspec.log" || true)"
+  total=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    total=$((total + 1))
+    if ! printf '%s\n' "$line" | grep -qF "<--store=$id>"; then
+      bad "store-routing: routed invocation carries --store as one argument: $line"
+    fi
+  done <"$ROOT/openspec.log"
+  if [ "$total" -ge 4 ] && [ "$routed" -ge 4 ]; then
+    pass "store-routing: all routed commands carry --store as one argument"
+  else
+    bad "store-routing: all routed commands carry --store as one argument (got $total)"
+  fi
+
+  if [ "$base_before" = "$(sha256sum "$base_config" | awk '{print $1}')" ]; then
+    pass "store-routing: routing leaves the base config read-only"
+  else
+    bad "store-routing: routing leaves the base config read-only"
+  fi
+
+  # The helper exposes the quoted flag and never evaluates shell text.
+  helper_call() {
+    run_capture "$ROOT/call.out" "$ROOT/call.err" \
+      bash -c 'source "$1"; shift; "$@"' _ "$helper" "$@"
+  }
+  helper_call store_routing_flag "$id"
+  if [ "$RUN_STATUS" -eq 0 ] && [ "$RUN_STDOUT" = "--store=$id" ]; then
+    pass "store-routing: helper emits the store flag as one argument"
+  else
+    bad "store-routing: helper emits the store flag as one argument (got '$RUN_STDOUT', status $RUN_STATUS)"
+  fi
+  if grep -qF -- '--store="$id"' "$helper"; then
+    pass "store-routing: helper constructs --store=\"\$id\" quoted"
+  else
+    bad "store-routing: helper constructs --store=\"\$id\" quoted"
+  fi
+  if grep -Eq '(^|[^[:alnum:]_])eval([^[:alnum:]_]|$)' "$helper"; then
+    bad "store-routing: helper contains no eval"
+  else
+    pass "store-routing: helper contains no eval"
+  fi
+}
+
 if [ "$#" -eq 0 ]; then
-  printf 'Usage: %s helper fallback-path fallback-ignore\n' \
+  printf 'Usage: %s helper fallback-path fallback-ignore store-capability store-registry store-routing\n' \
     "$(basename -- "$0")" >&2
   exit 2
 fi
@@ -328,6 +809,9 @@ for requested in "$@"; do
     helper) case_helper ;;
     fallback-path) case_fallback_path ;;
     fallback-ignore) case_fallback_ignore ;;
+    store-capability) case_store_capability ;;
+    store-registry) case_store_registry ;;
+    store-routing) case_store_routing ;;
     *)
       bad "unknown case '$requested'"
       ;;

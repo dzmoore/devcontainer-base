@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Drafting helper. Resolves a private drafting repository, an explicit local
-# path, or the local .drafting fallback. This skeleton implements the CLI
-# contract, project-root resolution, the fallback path, and the usage/root
-# exit codes; store and config work lands in later changes.
+# path, or the local .drafting fallback. This change implements the CLI
+# contract, project-root resolution, the fallback path, the OpenSpec 2.1.1
+# capability check, and safe store registry helpers; config and the writer
+# commands land in later changes.
 set -euo pipefail
 
 # Resolve the project root from the helper's real location, never the current
@@ -37,6 +38,206 @@ die_usage() {
   exit 2
 }
 
+# Return 0 when $1 is at least version $2 under version-sort ordering.
+version_at_least() {
+  local have="${1%%[[:space:]]*}" want="$2" lowest
+  [ -n "$have" ] || return 1
+  lowest="$(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n 1)"
+  [ "$lowest" = "$want" ]
+}
+
+# Fail closed when the OpenSpec CLI is missing, older than 2.1.1, or lacks the
+# store commands this helper routes through. The registry stays OpenSpec's; this
+# check only proves the two commands exist.
+require_openspec() {
+  local version
+  if ! command -v openspec >/dev/null 2>&1; then
+    printf 'drafting: openspec 2.1.1 or newer is required; openspec was not found\n' >&2
+    exit 1
+  fi
+  if ! version="$(openspec --version 2>/dev/null)"; then
+    printf 'drafting: openspec 2.1.1 or newer is required; "openspec --version" failed\n' >&2
+    exit 1
+  fi
+  if ! version_at_least "$version" 2.1.1; then
+    printf 'drafting: openspec 2.1.1 or newer is required; found %s\n' \
+      "${version:-unknown}" >&2
+    exit 1
+  fi
+  if ! openspec store list --json >/dev/null 2>&1; then
+    printf 'drafting: openspec 2.1.1 or newer is required; "openspec store list --json" is unavailable\n' >&2
+    exit 1
+  fi
+  if ! openspec store doctor --json >/dev/null 2>&1; then
+    printf 'drafting: openspec 2.1.1 or newer is required; "openspec store doctor --json" is unavailable\n' >&2
+    exit 1
+  fi
+}
+
+# A store ID reaches the OpenSpec CLI and the registry, so it must never start a
+# flag or split into several words. Metadata and CLI JSON are parsed with
+# python3; the machine registry is only ever reached through the CLI.
+STORE_ID_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+
+validate_store_id() {
+  local id="${1-}"
+  if [[ "$id" =~ $STORE_ID_PATTERN ]]; then
+    return 0
+  fi
+  return 2
+}
+
+# Print the store ID from <root>/.openspec-store/store.yaml. A missing file is
+# exit 1; an ID that fails the safe pattern is exit 2.
+store_metadata_id() {
+  local root="${1-}"
+  python3 - "$root" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+path = os.path.join(root, ".openspec-store", "store.yaml")
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read()
+except OSError:
+    sys.exit(1)
+
+value = None
+for line in text.splitlines():
+    match = re.match(r"^\s*id:\s*(.*?)\s*$", line)
+    if match:
+        value = match.group(1).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        break
+
+if not value:
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
+    sys.exit(2)
+print(value)
+PY
+}
+
+store_list_json() {
+  command -v openspec >/dev/null 2>&1 || return 1
+  openspec store list --json
+}
+
+store_is_registered() {
+  local id="${1-}"
+  validate_store_id "$id" || return 2
+  store_list_json | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if any(store.get("id") == identifier for store in data.get("stores", [])):
+    sys.exit(0)
+sys.exit(1)
+' "$id"
+}
+
+# Health comes from the doctor JSON, never from its exit code alone: an unknown
+# ID exits 1, and a deleted root still exits 0 with healthy false.
+store_is_healthy() {
+  local id="${1-}"
+  validate_store_id "$id" || return 2
+  openspec store doctor "$id" --json | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("openspec_root") or {}
+    metadata = store.get("metadata") or {}
+    errors = [
+        item for item in (store.get("status") or [])
+        if item.get("severity") == "error"
+    ]
+    if root.get("healthy") is True and metadata.get("valid") is True and not errors:
+        sys.exit(0)
+sys.exit(1)
+' "$id"
+}
+
+# True when the ID is registered to a root other than the expected one.
+store_duplicate_id() {
+  local id="${1-}" expected="${2-}"
+  validate_store_id "$id" || return 2
+  [ -n "$expected" ] || return 2
+  store_list_json | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+expected = os.path.realpath(sys.argv[2])
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = os.path.realpath(store.get("root") or "")
+    sys.exit(0 if root != expected else 1)
+sys.exit(1)
+' "$id" "$expected"
+}
+
+# True when the ID is registered but its root path no longer exists.
+store_is_stale() {
+  local id="${1-}"
+  validate_store_id "$id" || return 2
+  store_list_json | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    root = store.get("root") or ""
+    sys.exit(0 if root and not os.path.isdir(root) else 1)
+sys.exit(1)
+' "$id"
+}
+
+# Register an existing healthy root through the CLI. The path and ID are quoted
+# arguments so a local path with spaces stays one argument.
+register_store_path() {
+  local id="${1-}" path="${2-}"
+  validate_store_id "$id" || return 2
+  [ -n "$path" ] || return 2
+  openspec store register "$path" --id "$id" --yes --json
+}
+
+# Print the routing flag for an already-validated store ID. It stays one
+# argument, so callers can pass it straight to a routed OpenSpec command.
+store_routing_flag() {
+  local id="${1-}"
+  validate_store_id "$id" || return 2
+  printf '%s\n' --store="$id"
+}
+
 # Print the local-only fallback root when it exists. Read-only: this path never
 # creates the directory, writes config, or registers a store.
 resolve_fallback_path() {
@@ -52,27 +253,39 @@ resolve_fallback_path() {
     "$fallback" >&2
 }
 
-command="${1:-}"
-case "$command" in
-  -h|--help|help)
-    usage
-    exit 0
-    ;;
-  '')
-    die_usage "missing command"
-    ;;
-  path)
-    shift
-    if [ "$#" -ne 0 ]; then
-      die_usage "drafting path takes no options in this change"
-    fi
-    resolve_fallback_path
-    ;;
-  init|use-local|status|ensure|check)
-    printf 'drafting: %s is not implemented in this change\n' "$command" >&2
-    exit 1
-    ;;
-  *)
-    die_usage "unknown command '$command'"
-    ;;
-esac
+main() {
+  local command="${1:-}"
+  case "$command" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    '')
+      die_usage "missing command"
+      ;;
+    path|init|use-local|status|ensure|check)
+      require_openspec
+      ;;
+    *)
+      die_usage "unknown command '$command'"
+      ;;
+  esac
+
+  case "$command" in
+    path)
+      shift
+      if [ "$#" -ne 0 ]; then
+        die_usage "drafting path takes no options in this change"
+      fi
+      resolve_fallback_path
+      ;;
+    init|use-local|status|ensure|check)
+      printf 'drafting: %s is not implemented in this change\n' "$command" >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
