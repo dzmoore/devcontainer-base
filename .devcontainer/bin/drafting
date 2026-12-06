@@ -239,21 +239,6 @@ store_routing_flag() {
   printf '%s\n' --store="$id"
 }
 
-# Print the local-only fallback root when it exists. Read-only: this path never
-# creates the directory, writes config, or registers a store.
-resolve_fallback_path() {
-  local fallback="$project_root/.drafting"
-  if [ ! -d "$fallback" ]; then
-    printf 'drafting: no drafting source configured and %s is unavailable\n' \
-      "$fallback" >&2
-    printf 'drafting: run "drafting use-local" to create the local fallback\n' >&2
-    exit 4
-  fi
-  printf '%s\n' "$fallback"
-  printf 'drafting: warning: %s is a local-only fallback; it is unbacked and unsynced\n' \
-    "$fallback" >&2
-}
-
 # ---------------------------------------------------------------------------
 # Configuration and precedence
 #
@@ -1211,6 +1196,9 @@ do_path() {
   fi
   if [ "$D_MODE" = "fallback" ]; then
     warn_local_fallback "$D_ROOT"
+  elif [ "$D_MODE" = "local" ]; then
+    printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
+      "$D_ROOT" >&2
   fi
 
   local value
@@ -1249,13 +1237,23 @@ do_status() {
   local -a warnings=()
   local name path
 
+  # The label describes the resolved visibility, not just the mode. A remote
+  # config is only labelled private when its verified visibility is private;
+  # public and unknown keep their own label, and local modes stay local-only.
   case "$D_MODE" in
     local|fallback)
       label="local-only"
       warnings+=("$D_ROOT is local-only; it is unbacked and unsynced and its privacy is not verified")
       ;;
+    remote)
+      case "$D_VISIBILITY" in
+        private) label="private" ;;
+        public) label="public" ;;
+        *) label="unknown" ;;
+      esac
+      ;;
     *)
-      label="private"
+      label="$D_VISIBILITY"
       ;;
   esac
 

@@ -282,7 +282,7 @@ if missing:
 domains = {
     "source": {"cli", "env", "config", "fallback"},
     "mode": {"remote", "local", "fallback"},
-    "label": {"private", "local-only"},
+    "label": {"private", "public", "unknown", "local-only"},
     "visibility": {"private", "public", "unknown", "local-only"},
     "registration": {"registered", "unregistered", "stale", "unknown"},
     "doctor": {"healthy", "unhealthy", "unknown"},
@@ -2986,6 +2986,28 @@ JSON
     bad "store-path: --changes follows a custom openspec_root (got '$RUN_STDOUT')"
   fi
 
+  # A non-fallback local config warns that privacy is not verified, with the
+  # local-only text rather than the fallback's unbacked/unsynced text.
+  run_capture "$ROOT/local-docs.out" "$ROOT/local-docs.err" \
+    "$helper" path --docs
+  assert_exit "store-path: local --docs" 0
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/docs")" ]; then
+    pass "store-path: local --docs prints the docs path under the root"
+  else
+    bad "store-path: local --docs prints the docs path under the root (got '$RUN_STDOUT')"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'local-only' &&
+    printf '%s\n' "$RUN_STDERR" | grep -qi 'privacy is not verified'; then
+    pass "store-path: local --docs warns local-only and privacy is not verified"
+  else
+    bad "store-path: local --docs warns local-only and privacy is not verified"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'unbacked\|unsynced'; then
+    bad "store-path: local --docs keeps the fallback unbacked/unsynced text off a local config"
+  else
+    pass "store-path: local --docs keeps the fallback unbacked/unsynced text off a local config"
+  fi
+
   # Without an override, specs and changes default under openspec/.
   write_config "$cfg" <<JSON
 {
@@ -3347,11 +3369,20 @@ JSON
   "verified_at": "2026-12-01T00:00:00Z"
 }
 JSON
+  run_capture "$ROOT/public-human.out" "$ROOT/public-human.err" "$helper" status
+  assert_exit "store-status: public visibility (human)" 3
+  if printf '%s\n' "$RUN_STDOUT" | grep -qF 'label: public' &&
+    printf '%s\n' "$RUN_STDOUT" | grep -qF 'visibility: public'; then
+    pass "store-status: public human block labels the visibility public"
+  else
+    bad "store-status: public human block labels the visibility public"
+  fi
   run_capture "$ROOT/public.out" "$ROOT/public.err" "$helper" status --json
   assert_exit "store-status: public visibility" 3
   assert_status_schema "store-status: public" "$ROOT/public.out"
   assert_json_field "store-status: public" "$ROOT/public.out" \
     visibility public
+  assert_json_field "store-status: public" "$ROOT/public.out" label public
   assert_json_field "store-status: public" "$ROOT/public.out" \
     registration registered
   assert_json_field "store-status: public" "$ROOT/public.out" doctor healthy
@@ -3377,6 +3408,8 @@ JSON
   assert_status_schema "store-status: unknown visibility" "$ROOT/unknown.out"
   assert_json_field "store-status: unknown visibility" "$ROOT/unknown.out" \
     visibility unknown
+  assert_json_field "store-status: unknown visibility" "$ROOT/unknown.out" \
+    label unknown
 
   # status created nothing in the project or the fallback.
   if [ ! -e "$PROJECT/.drafting" ]; then
