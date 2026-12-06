@@ -108,7 +108,7 @@ make_git_project() {
     if [ "$ignore_drafting" -eq 1 ]; then
       printf '/.drafting/\n'
     fi
-    printf '/.devcontainer/drafting.json\n/.devcontainer/.drafting.lock\n'
+    printf '/.devcontainer/drafting.json\n/.devcontainer/.drafting.lock\n/.devcontainer/configs/\n'
   } >"$dir/.gitignore"
   git init -q "$dir"
 }
@@ -2551,6 +2551,139 @@ EOF
     pass "local-fallback: repaired fallback doctor is healthy"
   else
     bad "local-fallback: repaired fallback doctor is healthy"
+  fi
+
+  # F1: a directory at the config target is a config error. It must not be
+  # replaced, nested into, or leave a temp residue.
+  local project6="$ROOT/project6"
+  if ! make_git_project "$project6" 1; then
+    bad "local-fallback: directory config fixture is created"
+    return 0
+  fi
+  mkdir -p "$project6/.devcontainer/drafting.json"
+  run_capture "$ROOT/dir-target.out" "$ROOT/dir-target.err" \
+    "$project6/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-fallback: directory config target exits 2"
+  else
+    bad "local-fallback: directory config target exits 2 (got $RUN_STATUS)"
+  fi
+  if [ -d "$project6/.devcontainer/drafting.json" ]; then
+    pass "local-fallback: directory config target is left in place"
+  else
+    bad "local-fallback: directory config target is left in place"
+  fi
+  if [ -z "$(find "$project6/.devcontainer/drafting.json" \
+    -mindepth 1 -print -quit)" ]; then
+    pass "local-fallback: directory config target holds no nested temp file"
+  else
+    bad "local-fallback: directory config target holds no nested temp file"
+  fi
+  if [ -z "$(find "$project6/.devcontainer" -maxdepth 1 \
+    -name '.drafting.json.*' -print -quit)" ]; then
+    pass "local-fallback: directory config target leaves no temp residue"
+  else
+    bad "local-fallback: directory config target leaves no temp residue"
+  fi
+  if [ ! -e "$project6/.drafting" ]; then
+    pass "local-fallback: directory config target creates no fallback"
+  else
+    bad "local-fallback: directory config target creates no fallback"
+  fi
+
+  # F1: a symlink at the config target is refused rather than replaced.
+  local project7="$ROOT/project7"
+  if ! make_git_project "$project7" 1; then
+    bad "local-fallback: symlink config fixture is created"
+    return 0
+  fi
+  local symlink_target="$project7/.devcontainer/configs/outside-config.json"
+  mkdir -p "$(dirname -- "$symlink_target")"
+  printf 'sentinel-config\n' >"$symlink_target"
+  chmod 600 "$symlink_target"
+  ln -s "$symlink_target" "$project7/.devcontainer/drafting.json"
+  run_capture "$ROOT/symlink-target.out" "$ROOT/symlink-target.err" \
+    "$project7/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-fallback: symlink config target exits 2"
+  else
+    bad "local-fallback: symlink config target exits 2 (got $RUN_STATUS)"
+  fi
+  if [ -L "$project7/.devcontainer/drafting.json" ]; then
+    pass "local-fallback: symlink config target is left in place"
+  else
+    bad "local-fallback: symlink config target is left in place"
+  fi
+  if [ "$(cat "$symlink_target" 2>/dev/null)" = "sentinel-config" ]; then
+    pass "local-fallback: symlink config target is not overwritten"
+  else
+    bad "local-fallback: symlink config target is not overwritten"
+  fi
+  if [ ! -e "$project7/.drafting" ]; then
+    pass "local-fallback: symlink config target creates no fallback"
+  else
+    bad "local-fallback: symlink config target creates no fallback"
+  fi
+
+  # F2/F3: under a caller umask 022 the fallback interior stays private and the
+  # lock file is mode 600.
+  local project8="$ROOT/project8"
+  if ! make_git_project "$project8" 1; then
+    bad "local-fallback: umask fixture is created"
+    return 0
+  fi
+  run_capture "$ROOT/umask.out" "$ROOT/umask.err" \
+    bash -c 'umask 022; exec "$@"' _ \
+    "$project8/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "local-fallback: use-local succeeds under umask 022"
+  else
+    bad "local-fallback: use-local succeeds under umask 022 (got $RUN_STATUS)"
+  fi
+  assert_mode "local-fallback: umask 022 fallback is mode 700" \
+    "$project8/.drafting" 700
+  if [ -z "$(find "$project8/.drafting" -mindepth 1 -perm /077 \
+    -print -quit)" ]; then
+    pass "local-fallback: umask 022 fallback interior has no group/other bits"
+  else
+    bad "local-fallback: umask 022 fallback interior has no group/other bits"
+  fi
+  assert_mode "local-fallback: umask 022 config is mode 600" \
+    "$project8/.devcontainer/drafting.json" 600
+  assert_mode "local-fallback: umask 022 lock is mode 600" \
+    "$project8/.devcontainer/.drafting.lock" 600
+
+  # F3: a symlink lock path is refused before it is opened and truncated.
+  local project9="$ROOT/project9"
+  if ! make_git_project "$project9" 1; then
+    bad "local-fallback: symlink lock fixture is created"
+    return 0
+  fi
+  local lock_target="$ROOT/outside-lock"
+  printf 'sentinel-lock\n' >"$lock_target"
+  chmod 600 "$lock_target"
+  ln -s "$lock_target" "$project9/.devcontainer/.drafting.lock"
+  run_capture "$ROOT/symlink-lock.out" "$ROOT/symlink-lock.err" \
+    "$project9/.devcontainer/bin/drafting" use-local
+  if [ "$RUN_STATUS" -eq 2 ]; then
+    pass "local-fallback: symlink lock path exits 2"
+  else
+    bad "local-fallback: symlink lock path exits 2 (got $RUN_STATUS)"
+  fi
+  if [ -L "$project9/.devcontainer/.drafting.lock" ]; then
+    pass "local-fallback: symlink lock path is left in place"
+  else
+    bad "local-fallback: symlink lock path is left in place"
+  fi
+  if [ "$(cat "$lock_target" 2>/dev/null)" = "sentinel-lock" ]; then
+    pass "local-fallback: symlink lock target is not truncated"
+  else
+    bad "local-fallback: symlink lock target is not truncated"
+  fi
+  if [ ! -e "$project9/.drafting" ]; then
+    pass "local-fallback: symlink lock path creates no fallback"
+  else
+    bad "local-fallback: symlink lock path creates no fallback"
   fi
 }
 

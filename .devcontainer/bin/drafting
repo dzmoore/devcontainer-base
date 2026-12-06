@@ -814,10 +814,11 @@ resolve_local_store_id() {
 
 # Register and then verify health from the doctor JSON. A duplicate ID at
 # another path fails registration; the CLI's status message (which names the
-# existing path) is relayed to stderr so the caller sees both checkouts.
+# existing path) is relayed to stderr so the caller sees both checkouts. The
+# umask keeps a metadata file the registration creates mode 600.
 register_and_check_local_store() {
   local id="$1" root="$2" output
-  if ! output="$(register_store_path "$id" "$root" 2>&1)"; then
+  if ! output="$(umask 077; register_store_path "$id" "$root" 2>&1)"; then
     printf 'drafting: failed to register store %s at %s\n' "$id" "$root" >&2
     printf '%s\n' "$output" >&2
     exit 1
@@ -828,9 +829,11 @@ register_and_check_local_store() {
 }
 
 # The config target for a writer: DRAFTING_CONFIG when set (relative to the
-# project root) or .devcontainer/drafting.json by default.
+# project root) or .devcontainer/drafting.json by default. Only the parent is
+# resolved, so a symlink at the final component stays visible to the type check
+# instead of being silently followed to another file.
 config_write_path() {
-  local raw
+  local raw dir base
   if [ -n "${DRAFTING_CONFIG:-}" ]; then
     raw="$DRAFTING_CONFIG"
   else
@@ -840,11 +843,15 @@ config_write_path() {
     /*) ;;
     *) raw="$project_root/$raw" ;;
   esac
-  realpath -m -- "$raw"
+  dir="$(dirname -- "$raw")"
+  base="$(basename -- "$raw")"
+  printf '%s/%s\n' "$(realpath -m -- "$dir")" "$base"
 }
 
-# Refuse a config that would land outside the project root, is tracked, is not
-# ignored by Git, or (when it already exists) is not mode 600.
+# Refuse a config that would land outside the project root, is a symlink or
+# other non-regular target, is tracked, is not ignored by Git, or (when it
+# already exists as a regular file) is not mode 600. A non-regular target is a
+# config/usage error: writing through it would nest or replace data.
 check_config_target() {
   local path="$1" rel mode
   case "$path" in
@@ -852,6 +859,12 @@ check_config_target() {
     *) die_config "config file must resolve inside the project root" ;;
   esac
   rel="${path#"$project_root"/}"
+  if [ -L "$path" ]; then
+    die_config "config target must not be a symlink: $rel"
+  fi
+  if [ -e "$path" ] && [ ! -f "$path" ]; then
+    die_config "config target is not a regular file: $rel"
+  fi
   if git -C "$project_root" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
     die_config "config file is tracked; refusing $rel"
   fi
@@ -892,18 +905,28 @@ write_private_config() {
     die_operational "cannot create a temporary config file in $dir"
   if ! { chmod 600 -- "$tmp" &&
     printf '%s\n' "$body" >"$tmp" &&
-    mv -f -- "$tmp" "$path"; }; then
+    mv -f -T -- "$tmp" "$path"; }; then
     rm -f -- "$tmp"
     die_operational "cannot write config $path"
   fi
 }
 
-# Serialize writers on .devcontainer/.drafting.lock. The body runs in a
-# subshell holding the flock; its exit status becomes ours.
+# Serialize writers on .devcontainer/.drafting.lock. Refuse a symlink or other
+# non-regular lock path before opening it, create the file privately, and force
+# mode 600 so the lock does not inherit a permissive caller umask. The body runs
+# in a subshell holding the flock; its exit status becomes ours.
 with_writer_lock() {
   local lockdir="$project_root/.devcontainer"
   local lock="$lockdir/.drafting.lock"
   mkdir -p -- "$lockdir" || die_operational "cannot create $lockdir"
+  if [ -L "$lock" ]; then
+    die_config "lock file $lock must not be a symlink"
+  fi
+  if [ -e "$lock" ] && [ ! -f "$lock" ]; then
+    die_config "lock path $lock is not a regular file"
+  fi
+  (umask 077; : >"$lock") || die_operational "cannot create $lock"
+  chmod 600 -- "$lock" || die_operational "cannot set mode 600 on $lock"
   (flock -x 9; "$@") 9>"$lock" || exit $?
 }
 
@@ -1011,8 +1034,8 @@ _use_local_body() {
       chmod 700 -- "$fallback" ||
         die_operational "cannot set mode 700 on $fallback"
     fi
-    if ! openspec store setup "$id" --path "$fallback" \
-      --no-init-git --json >/dev/null; then
+    if ! (umask 077; openspec store setup "$id" --path "$fallback" \
+      --no-init-git --json) >/dev/null; then
       die_operational "failed to set up fallback store '$id' at $fallback"
     fi
     register_and_check_local_store "$id" "$fallback"
