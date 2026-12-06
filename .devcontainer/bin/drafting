@@ -2039,7 +2039,7 @@ do_path() {
   # exit status; a missing stamp is expected for local-only sources.
   case "$(stamp_state "$D_VERIFIED_AT")" in
     stale)
-      printf 'drafting: warning: verified_at is older than seven days\n' |
+      printf 'drafting: warning: verified_at is stale (older than seven days)\n' |
         redact_text >&2
       ;;
     unreadable)
@@ -2143,7 +2143,7 @@ do_status() {
   # A stale or unparsable stamp warns from status and never writes.
   case "$(stamp_state "$D_VERIFIED_AT")" in
     stale)
-      warnings+=("verified_at is older than seven days; run drafting init or ensure")
+      warnings+=("verified_at is stale (older than seven days); run drafting init or ensure")
       ;;
     unreadable)
       warnings+=("verified_at could not be parsed")
