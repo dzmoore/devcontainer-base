@@ -23,7 +23,7 @@ Usage:
   drafting status [--json]
   drafting path [--store | --docs | --specs | --changes | --issues | --ledger]
   drafting ensure
-  drafting check [--strict]
+  drafting check [--strict] [--verify]
 
 Resolves a private drafting repository, an explicit local path, or the local
 .drafting fallback, and reports the OpenSpec store that holds drafts.
@@ -470,6 +470,12 @@ PY
 # variables. A sourceable function, so command handlers and tests share one
 # precedence path. It never writes, clones, or registers.
 resolve_drafting() {
+  # Soft resolution is for `check`: it reports a missing root or store as a
+  # FAIL line instead of exiting before the report. All other callers keep the
+  # fail-fast behavior.
+  local soft="${DRAFTING_RESOLVE_SOFT:-0}"
+  D_ROOT_MISSING=0
+  D_CONFIG_ERROR=""
   local cli_repo="" cli_local="" cli_store=""
   local have_cli_repo=0 have_cli_local=0 have_cli_store=0
   while [ "$#" -gt 0 ]; do
@@ -558,6 +564,10 @@ resolve_drafting() {
     config_hygiene "$config_path"
     local parsed
     if ! parsed="$(config_values "$config_path")"; then
+      if [ "$soft" -eq 1 ]; then
+        D_CONFIG_ERROR="invalid config $config_path"
+        return 2
+      fi
       exit 2
     fi
     local -a cfg=()
@@ -584,7 +594,7 @@ resolve_drafting() {
   fi
 
   local mode="" source="" root="" selected_repo=""
-  local store="" openspec_root="openspec" visibility=""
+  local store="" openspec_root="openspec" visibility="" verified_at=""
   local docs="docs" specs="openspec/specs" changes="openspec/changes"
   local issues="issues" ledger="ledger"
 
@@ -601,7 +611,7 @@ resolve_drafting() {
     elif [ "$config_present" -eq 1 ]; then
       store="$cfg_store"
     fi
-    if [ -z "$store" ]; then
+    if [ -z "$store" ] && [ "$soft" -eq 0 ]; then
       die_config "missing store ID for local path"
     fi
     if [ "$config_present" -eq 1 ]; then
@@ -611,6 +621,7 @@ resolve_drafting() {
       changes="$cfg_changes"
       issues="$cfg_issues"
       ledger="$cfg_ledger"
+      verified_at="$cfg_verified_at"
     fi
     visibility="local-only"
   elif [ "$have_cli_repo" -eq 1 ] || [ -n "$env_repo" ]; then
@@ -650,6 +661,7 @@ resolve_drafting() {
     if [ "$config_present" -eq 1 ] &&
       [ "$cfg_mode" = "remote" ] && [ "$cfg_repo" = "$selected_repo" ]; then
       visibility="$cfg_visibility"
+      verified_at="$cfg_verified_at"
     else
       visibility="unknown"
     fi
@@ -658,7 +670,7 @@ resolve_drafting() {
         store=""
       fi
     fi
-    if [ -z "$store" ] && [ -d "$root" ]; then
+    if [ -z "$store" ] && [ -d "$root" ] && [ "$soft" -eq 0 ]; then
       die_config "missing store ID for $selected_repo"
     fi
   elif [ "$config_present" -eq 1 ]; then
@@ -675,6 +687,7 @@ resolve_drafting() {
     issues="$cfg_issues"
     ledger="$cfg_ledger"
     visibility="$cfg_visibility"
+    verified_at="$cfg_verified_at"
     if [ "$cfg_mode" = "local" ]; then
       root="$cfg_path"
       if [ "$(realpath -m -- "$root")" = "$(realpath -m -- "$project_root/.drafting")" ]; then
@@ -701,8 +714,12 @@ resolve_drafting() {
 
   if [ "$mode" = "fallback" ] || [ "$mode" = "local" ]; then
     if [ ! -d "$root" ]; then
-      printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
-      exit 4
+      if [ "$soft" -eq 1 ]; then
+        D_ROOT_MISSING=1
+      else
+        printf 'drafting: drafting root %s is unavailable\n' "$root" >&2
+        exit 4
+      fi
     fi
     if [ -z "$store" ] && [ -f "$root/.openspec-store/store.yaml" ]; then
       if ! store="$(store_metadata_id "$root" 2>/dev/null)"; then
@@ -717,6 +734,7 @@ resolve_drafting() {
   D_STORE="$store"
   D_OPENSPEC_ROOT="$openspec_root"
   D_VISIBILITY="$visibility"
+  D_VERIFIED_AT="$verified_at"
   D_LAYOUT_DOCS="$docs"
   D_LAYOUT_SPECS="$specs"
   D_LAYOUT_CHANGES="$changes"
@@ -1371,6 +1389,203 @@ PY
   exit "$exit_code"
 }
 
+# ---------------------------------------------------------------------------
+# Read-only health report: check
+#
+# Every line starts with OK, WARN, or FAIL. The report is assembled from the
+# same resolver as path and status plus the registry/doctor helpers, so it never
+# sets up, registers, clones, repairs, or writes. Exit precedence is privacy 3,
+# root unavailable 4, store-ID/config 2, operational 1, then --strict warnings.
+# ---------------------------------------------------------------------------
+
+CHECK_WARNINGS=0
+CHECK_FAILURES=0
+
+check_ok() {
+  if [ -n "${2-}" ]; then
+    printf 'OK %s: %s\n' "$1" "$2"
+  else
+    printf 'OK %s\n' "$1"
+  fi
+}
+
+check_warn() {
+  CHECK_WARNINGS=$((CHECK_WARNINGS + 1))
+  printf 'WARN %s: %s\n' "$1" "$2"
+}
+
+check_fail() {
+  CHECK_FAILURES=$((CHECK_FAILURES + 1))
+  printf 'FAIL %s: %s\n' "$1" "$2"
+}
+
+do_check() {
+  local strict=0 verify=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --strict)
+        strict=1
+        shift
+        ;;
+      --verify)
+        verify=1
+        shift
+        ;;
+      -*)
+        die_usage "unknown option for drafting check: $1"
+        ;;
+      *)
+        die_usage "drafting check takes no positional arguments: $1"
+        ;;
+    esac
+  done
+  : "$verify"
+
+  local saved_soft="${DRAFTING_RESOLVE_SOFT-}"
+  local resolve_status=0
+  DRAFTING_RESOLVE_SOFT=1
+  resolve_drafting || resolve_status=$?
+  if [ -n "$saved_soft" ]; then
+    DRAFTING_RESOLVE_SOFT="$saved_soft"
+  else
+    unset DRAFTING_RESOLVE_SOFT
+  fi
+
+  if [ "$resolve_status" -ne 0 ]; then
+    printf 'FAIL store: %s\n' "${D_CONFIG_ERROR:-cannot resolve a safe store ID}"
+    exit 2
+  fi
+
+  CHECK_WARNINGS=0
+  CHECK_FAILURES=0
+  local exit_code=0 privacy=0 root_missing=0 store_valid=1
+  local registration doctor stamp_state name path
+
+  # The report names checks and states, not paths or IDs: a remote default root
+  # and a derived store ID can both contain the private repository slug.
+  if [ "${D_ROOT_MISSING:-0}" -eq 0 ] && [ -d "${D_ROOT:-}" ]; then
+    check_ok root
+  else
+    check_fail root "drafting root is unavailable"
+    root_missing=1
+  fi
+
+  if [ -z "${D_STORE:-}" ]; then
+    check_fail store "no store ID is resolved"
+    store_valid=0
+  elif ! validate_store_id "$D_STORE"; then
+    check_fail store "resolved store ID is not safe"
+    store_valid=0
+  else
+    check_ok store
+  fi
+
+  if [ "$store_valid" -eq 1 ]; then
+    registration="$(store_registration_state "$D_STORE")"
+    case "$registration" in
+      registered)
+        check_ok store-registration
+        ;;
+      stale)
+        check_fail store-registration \
+          "store is registered to a missing path"
+        ;;
+      unregistered)
+        check_fail store-registration \
+          "store is not registered on this machine"
+        ;;
+      *)
+        check_fail store-registration "store registration state is unknown"
+        ;;
+    esac
+    doctor="$(store_doctor_state "$D_STORE")"
+    if [ "$doctor" = "healthy" ]; then
+      check_ok store-doctor
+    else
+      check_fail store-doctor "openspec store doctor reports $doctor"
+    fi
+  else
+    check_fail store-registration "no store ID to check"
+    check_fail store-doctor "no store ID to diagnose"
+  fi
+
+  if fallback_is_ignored; then
+    check_ok fallback-ignore
+  else
+    check_fail fallback-ignore ".drafting is not ignored by Git"
+  fi
+
+  for name in docs specs changes issues ledger; do
+    path="$(layout_abs "$name")"
+    if [ -e "$path" ]; then
+      check_ok "layout-$name"
+    else
+      check_warn "layout-$name" "$name does not exist"
+    fi
+  done
+
+  if [ "${D_MODE:-}" = "fallback" ]; then
+    check_warn fallback-local "local-only, unbacked, unsynced"
+  else
+    check_ok fallback-local "not active"
+  fi
+
+  if [ "${D_MODE:-}" = "remote" ] &&
+    [ "${D_VISIBILITY:-unknown}" != "private" ]; then
+    check_fail privacy \
+      "visibility ${D_VISIBILITY:-unknown} is not private"
+    privacy=1
+  else
+    check_ok privacy "${D_VISIBILITY:-local-only}"
+  fi
+
+  if [ -n "${D_VERIFIED_AT:-}" ]; then
+    stamp_state="$(python3 - "$D_VERIFIED_AT" <<'PY'
+import datetime
+import sys
+
+try:
+    stamp = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+except ValueError:
+    sys.exit(1)
+if stamp.tzinfo is None:
+    stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+age = datetime.datetime.now(datetime.timezone.utc) - stamp
+print("stale" if age > datetime.timedelta(days=7) else "fresh")
+PY
+)" || stamp_state="unreadable"
+  else
+    stamp_state="none"
+  fi
+  case "$stamp_state" in
+    stale)
+      check_warn verified-stale "verified_at is older than seven days"
+      ;;
+    unreadable)
+      check_warn verified-stale "verified_at could not be parsed"
+      ;;
+    none)
+      check_ok verified-stale "no verification stamp"
+      ;;
+    *)
+      check_ok verified-stale
+      ;;
+  esac
+
+  if [ "$privacy" -eq 1 ]; then
+    exit_code=3
+  elif [ "$root_missing" -eq 1 ]; then
+    exit_code=4
+  elif [ "$store_valid" -eq 0 ]; then
+    exit_code=2
+  elif [ "$CHECK_FAILURES" -gt 0 ]; then
+    exit_code=1
+  elif [ "$strict" -eq 1 ] && [ "$CHECK_WARNINGS" -gt 0 ]; then
+    exit_code=1
+  fi
+  exit "$exit_code"
+}
+
 main() {
   local command="${1:-}"
   case "$command" in
@@ -1406,7 +1621,11 @@ main() {
       shift
       do_status "$@"
       ;;
-    ensure|check)
+    check)
+      shift
+      do_check "$@"
+      ;;
+    ensure)
       printf 'drafting: %s is not implemented in this change\n' "$command" >&2
       exit 1
       ;;

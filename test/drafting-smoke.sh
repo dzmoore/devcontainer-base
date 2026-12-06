@@ -3424,12 +3424,432 @@ JSON
   fi
 }
 
+# Check reports health without writing. It resolves through the same precedence
+# path as path and status, tags every line, and exits 4 for a missing root, 3 for
+# a privacy refusal, 2 for a missing store ID, and 1 for an operational failure.
+case_check() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "check: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "check: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local store_root="$ROOT/check-store"
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup check-id --path "$store_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "check: store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  mkdir -p "$store_root/docs" "$store_root/issues" "$store_root/ledger"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$store_root",
+  "store": "check-id"
+}
+JSON
+  local registry="$XDG_DATA_HOME/openspec/stores/registry.yaml"
+  local registry_before=""
+  if [ -f "$registry" ]; then
+    registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  fi
+  local cfg_before
+  cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  touch "$ROOT/marker"
+
+  check_has() {
+    if printf '%s\n' "$RUN_STDOUT" | grep -qF -- "$1"; then
+      pass "check: $2"
+    else
+      bad "check: $2"
+    fi
+  }
+
+  # A registered, healthy store with every layout root is all OK and exit 0.
+  run_capture "$ROOT/healthy.out" "$ROOT/healthy.err" "$helper" check
+  assert_exit "check: healthy registered store" 0
+  if [ -n "$RUN_STDOUT" ]; then
+    if printf '%s\n' "$RUN_STDOUT" | grep -qvE '^(OK|WARN|FAIL) '; then
+      bad "check: every line is tagged OK, WARN, or FAIL"
+    else
+      pass "check: every line is tagged OK, WARN, or FAIL"
+    fi
+  else
+    bad "check: every line is tagged OK, WARN, or FAIL (no output)"
+  fi
+  if printf '%s\n' "$RUN_STDOUT" | grep -qE '^(WARN|FAIL) '; then
+    bad "check: healthy store has no warnings or failures"
+  else
+    pass "check: healthy store has no warnings or failures"
+  fi
+  local needle
+  for needle in \
+    "OK root" \
+    "OK store" \
+    "OK store-registration" \
+    "OK store-doctor" \
+    "OK fallback-ignore" \
+    "OK layout-docs" \
+    "OK layout-specs" \
+    "OK layout-changes" \
+    "OK layout-issues" \
+    "OK layout-ledger" \
+    "OK fallback-local" \
+    "OK privacy" \
+    "OK verified-stale"; do
+    check_has "$needle" "$needle"
+  done
+  if [ -z "$RUN_STDERR" ]; then
+    pass "check: healthy check writes nothing to stderr"
+  else
+    bad "check: healthy check writes nothing to stderr (got '$RUN_STDERR')"
+  fi
+  if [ -z "$(find "$PROJECT" -path "$PROJECT/.git" -prune -o \
+    -newer "$ROOT/marker" -print -quit)" ]; then
+    pass "check: healthy check creates or mutates nothing in the project"
+  else
+    bad "check: healthy check creates or mutates nothing in the project"
+  fi
+  if [ "$cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "check: check leaves the config unchanged"
+  else
+    bad "check: check leaves the config unchanged"
+  fi
+  if [ -n "$registry_before" ] && [ -f "$registry" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "check: check leaves the store registry unchanged"
+  else
+    bad "check: check leaves the store registry unchanged"
+  fi
+  if [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "check: check takes no writer lock"
+  else
+    bad "check: check takes no writer lock"
+  fi
+  if [ ! -e "$PROJECT/.drafting" ]; then
+    pass "check: check does not create the fallback"
+  else
+    bad "check: check does not create the fallback"
+  fi
+
+  # --verify is accepted now, behaves like check, and writes nothing.
+  run_capture "$ROOT/verify.out" "$ROOT/verify.err" "$helper" check --verify
+  assert_exit "check: --verify is accepted" 0
+  if [ "$(cat "$ROOT/verify.out")" = "$(cat "$ROOT/healthy.out")" ]; then
+    pass "check: --verify behaves like check"
+  else
+    bad "check: --verify behaves like check"
+  fi
+  if [ -z "$(find "$PROJECT" -path "$PROJECT/.git" -prune -o \
+    -newer "$ROOT/marker" -print -quit)" ]; then
+    pass "check: --verify creates or mutates nothing"
+  else
+    bad "check: --verify creates or mutates nothing"
+  fi
+
+  # check takes only --strict and --verify; an unknown flag is a usage error.
+  run_capture "$ROOT/unknown.out" "$ROOT/unknown.err" "$helper" check --bogus
+  assert_exit "check: unknown flag" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "check: unknown flag writes no report"
+  else
+    bad "check: unknown flag writes no report"
+  fi
+
+  # Missing optional layout roots warn and exit 0; --strict turns the warning
+  # into exit 1.
+  rm -rf "$store_root/docs" "$store_root/issues" "$store_root/ledger"
+  run_capture "$ROOT/layout.out" "$ROOT/layout.err" "$helper" check
+  assert_exit "check: missing optional layout roots" 0
+  for needle in "WARN layout-docs" "WARN layout-issues" "WARN layout-ledger"; do
+    check_has "$needle" "$needle"
+  done
+  check_has "OK layout-specs" "missing layout keeps specs OK"
+  run_capture "$ROOT/layout-strict.out" "$ROOT/layout-strict.err" \
+    "$helper" check --strict
+  assert_exit "check: --strict with warnings" 1
+  check_has "WARN layout-docs" "--strict still reports the warning"
+
+  # A remote default root embeds the repository slug. check must not echo that
+  # private name on stdout or stderr.
+  local sentinel_root="$ROOT/repos/acme/sentinel-repo"
+  mkdir -p "$(dirname -- "$sentinel_root")"
+  run_capture "$ROOT/sentinel-setup.out" "$ROOT/sentinel-setup.err" \
+    "$real_openspec" store setup sentinel-id --path "$sentinel_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "check: sentinel store fixture is created"
+  else
+    export REPO_ROOT="$ROOT/repos"
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/sentinel-repo",
+  "store": "sentinel-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+    run_capture "$ROOT/sentinel.out" "$ROOT/sentinel.err" "$helper" check
+    assert_exit "check: remote default root" 0
+    check_has "OK root" "remote default root"
+    if printf '%s\n%s\n' "$RUN_STDOUT" "$RUN_STDERR" |
+      grep -qF -- "sentinel-repo"; then
+      bad "check: does not echo the private repository slug"
+    else
+      pass "check: does not echo the private repository slug"
+    fi
+  fi
+
+  # A missing root fails with exit 4 and is not created.
+  rm -f "$cfg"
+  rm -rf "$PROJECT/.drafting"
+  run_capture "$ROOT/root.out" "$ROOT/root.err" "$helper" check
+  assert_exit "check: missing root" 4
+  check_has "FAIL root" "missing root"
+  if [ ! -e "$PROJECT/.drafting" ]; then
+    pass "check: missing root is not created"
+  else
+    bad "check: missing root is not created"
+  fi
+  run_capture "$ROOT/root-strict.out" "$ROOT/root-strict.err" \
+    "$helper" check --strict
+  assert_exit "check: missing root with --strict" 4
+
+  # An unignored fallback fails with exit 1 before any write, and the active
+  # fallback warning keeps the local-only/unbacked/unsynced labels.
+  local bare="$ROOT/unignored"
+  if make_git_project "$bare" 0; then
+    local bare_helper="$bare/.devcontainer/bin/drafting"
+    run_capture "$ROOT/bare-setup.out" "$ROOT/bare-setup.err" \
+      "$real_openspec" store setup unignore-id --path "$bare/.drafting" \
+      --no-init-git --json
+    if [ "$RUN_STATUS" -ne 0 ]; then
+      bad "check: unignored fallback store fixture is created"
+    else
+      run_capture "$ROOT/unignored.out" "$ROOT/unignored.err" \
+        "$bare_helper" check
+      assert_exit "check: unignored fallback" 1
+      check_has "FAIL fallback-ignore" "unignored fallback"
+      check_has "WARN fallback-local" "active fallback warns"
+      local word
+      for word in local-only unbacked unsynced; do
+        if printf '%s\n' "$RUN_STDOUT" | grep -qi -- "$word"; then
+          pass "check: fallback warning mentions $word"
+        else
+          bad "check: fallback warning mentions $word"
+        fi
+      done
+      if [ ! -e "$bare/.devcontainer/drafting.json" ] &&
+        [ ! -e "$bare/.devcontainer/.drafting.lock" ]; then
+        pass "check: unignored fallback check writes no config or lock"
+      else
+        bad "check: unignored fallback check writes no config or lock"
+      fi
+    fi
+  else
+    bad "check: unignored fallback project fixture is created"
+  fi
+}
+
+# Store failures are operational failures (exit 1) except a missing/invalid store
+# ID (exit 2) and a public/unknown visibility privacy refusal (exit 3). Check
+# reads the registry and doctor JSON and never repairs anything.
+case_store_check() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "store-check: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "store-check: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  check_has() {
+    if printf '%s\n' "$RUN_STDOUT" | grep -qF -- "$1"; then
+      pass "store-check: $2"
+    else
+      bad "store-check: $2"
+    fi
+  }
+  setup_store() {
+    local id="$1" root="$2"
+    run_capture "$ROOT/setup-$id.out" "$ROOT/setup-$id.err" \
+      "$real_openspec" store setup "$id" --path "$root" --no-init-git --json
+    if [ "$RUN_STATUS" -ne 0 ]; then
+      bad "store-check: store fixture $id is created (got $RUN_STATUS)"
+      return 1
+    fi
+    mkdir -p "$root/docs" "$root/issues" "$root/ledger"
+    return 0
+  }
+
+  # An unregistered store is a registration failure, not a missing root.
+  if setup_store unreg-id "$ROOT/unreg-root"; then
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$ROOT/unreg-root",
+  "store": "unreg-id"
+}
+JSON
+    run_capture "$ROOT/unreg.out" "$ROOT/unreg.err" \
+      "$real_openspec" store unregister unreg-id --json
+    run_capture "$ROOT/unreg-check.out" "$ROOT/unreg-check.err" "$helper" check
+    assert_exit "store-check: unregistered store" 1
+    check_has "OK root" "unregistered store keeps an available root"
+    check_has "FAIL store-registration" "unregistered store"
+  fi
+
+  # A store whose OpenSpec root lost its config is unhealthy.
+  if setup_store unhealthy-id "$ROOT/unhealthy-root"; then
+    rm -f "$ROOT/unhealthy-root/openspec/config.yaml"
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$ROOT/unhealthy-root",
+  "store": "unhealthy-id"
+}
+JSON
+    run_capture "$ROOT/unhealthy-check.out" "$ROOT/unhealthy-check.err" \
+      "$helper" check
+    assert_exit "store-check: unhealthy store" 1
+    check_has "OK store-registration" "unhealthy store is still registered"
+    check_has "FAIL store-doctor" "unhealthy store"
+  fi
+
+  # Metadata with a version other than 1 is unhealthy too.
+  if setup_store version-id "$ROOT/version-root"; then
+    printf 'version: 2\nid: version-id\n' \
+      >"$ROOT/version-root/.openspec-store/store.yaml"
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$ROOT/version-root",
+  "store": "version-id"
+}
+JSON
+    run_capture "$ROOT/version-check.out" "$ROOT/version-check.err" \
+      "$helper" check
+    assert_exit "store-check: metadata version mismatch" 1
+    check_has "FAIL store-doctor" "metadata version mismatch"
+  fi
+
+  # A registration whose root was deleted is stale; a separate existing root is
+  # the resolved root, so the root check stays OK and the store check fails.
+  if setup_store stale-id "$ROOT/stale-root"; then
+    rm -rf "$ROOT/stale-root"
+    mkdir -p "$ROOT/stale-other"
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/stale-repo",
+  "path": "$ROOT/stale-other",
+  "store": "stale-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+    run_capture "$ROOT/stale-check.out" "$ROOT/stale-check.err" \
+      "$helper" check
+    assert_exit "store-check: stale store" 1
+    check_has "OK root" "stale store keeps the resolved root available"
+    check_has "FAIL store-registration" "stale store"
+    check_has "FAIL store-doctor" "stale store"
+  fi
+
+  # Public and unknown visibility is a privacy refusal with exit 3; --strict
+  # does not override it.
+  if setup_store privacy-id "$ROOT/privacy-root"; then
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/privacy-repo",
+  "path": "$ROOT/privacy-root",
+  "store": "privacy-id",
+  "visibility": "public",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+    run_capture "$ROOT/public-check.out" "$ROOT/public-check.err" \
+      "$helper" check
+    assert_exit "store-check: public visibility" 3
+    check_has "FAIL privacy" "public visibility"
+    run_capture "$ROOT/public-strict.out" "$ROOT/public-strict.err" \
+      "$helper" check --strict
+    assert_exit "store-check: public visibility with --strict" 3
+
+    write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/privacy-repo",
+  "path": "$ROOT/privacy-root",
+  "store": "privacy-id",
+  "visibility": "unknown",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+    run_capture "$ROOT/unknown-check.out" "$ROOT/unknown-check.err" \
+      "$helper" check
+    assert_exit "store-check: unknown visibility" 3
+    check_has "FAIL privacy" "unknown visibility"
+  fi
+
+  # A fallback with no store ID is exit 2, and an unsafe metadata ID is the same
+  # usage error without ever passing the ID to the CLI.
+  rm -f "$cfg"
+  mkdir -p "$PROJECT/.drafting"
+  run_capture "$ROOT/no-id.out" "$ROOT/no-id.err" "$helper" check
+  assert_exit "store-check: missing store ID" 2
+  check_has "FAIL store" "missing store ID"
+  mkdir -p "$PROJECT/.drafting/.openspec-store"
+  printf 'version: 1\nid: bad id\n' \
+    >"$PROJECT/.drafting/.openspec-store/store.yaml"
+  run_capture "$ROOT/bad-id.out" "$ROOT/bad-id.err" "$helper" check
+  assert_exit "store-check: invalid store ID" 2
+  check_has "FAIL store" "invalid store ID"
+  if [ ! -e "$PROJECT/.devcontainer/drafting.json" ] &&
+    [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "store-check: check writes no config or lock"
+  else
+    bad "store-check: check writes no config or lock"
+  fi
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
     invalid-config store-config local-mode local-register local-fallback \
-    path-readonly store-path status store-status
+    path-readonly store-path status store-status check store-check
 fi
 
 for requested in "$@"; do
@@ -3452,6 +3872,8 @@ for requested in "$@"; do
     store-path) case_store_path ;;
     status) case_status ;;
     store-status) case_store_status ;;
+    check) case_check ;;
+    store-check) case_store_check ;;
     *)
       bad "unknown case '$requested'"
       ;;
