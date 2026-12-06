@@ -58,6 +58,9 @@ text = re.sub(
 text = re.sub(r"(?i)Authorization\s*:[^\n]*", "[REDACTED]", text)
 text = re.sub(r"(?i)Bearer\s+\S+", "[REDACTED]", text)
 text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1", text)
+text = re.sub(r"[^/@\s:]+:[^/@\s]+@", "", text)
+text = re.sub(r"AKIA[0-9A-Z]{16}", "[REDACTED CLOUD KEY]", text)
+text = re.sub(r"glpat-[A-Za-z0-9_-]{20,}", "[REDACTED TOKEN]", text)
 text = re.sub(r"gh[pousr]_[A-Za-z0-9]{20,}", "[REDACTED TOKEN]", text)
 text = re.sub(r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED TOKEN]", text)
 sys.stdout.write(text)
@@ -1861,6 +1864,58 @@ layout_abs() {
   printf '%s\n' "$abs"
 }
 
+# Classify the verification stamp as fresh, stale, unreadable, or none. A
+# malformed or missing stamp is a warning, never a crash, so this helper always
+# returns 0 and never exits.
+stamp_state() {
+  local stamp="${1-}" state
+  if [ -z "$stamp" ]; then
+    printf 'none\n'
+    return 0
+  fi
+  if state="$(python3 - "$stamp" <<'PY'
+import datetime
+import sys
+
+try:
+    value = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+except ValueError:
+    sys.exit(1)
+if value.tzinfo is None:
+    value = value.replace(tzinfo=datetime.timezone.utc)
+age = datetime.datetime.now(datetime.timezone.utc) - value
+print("stale" if age > datetime.timedelta(days=7) else "fresh")
+PY
+  )"; then
+    printf '%s\n' "$state"
+  else
+    printf 'unreadable\n'
+  fi
+}
+
+# Classify a drafting clone's Git HEAD without failing: attached, detached, or
+# broken for a missing HEAD or a repository Git cannot read. Git output is
+# discarded so the caller never echoes a path or credential.
+git_head_state() {
+  local root="${1-}"
+  if [ -z "$root" ] || [ ! -d "$root" ] ||
+    ! command -v git >/dev/null 2>&1; then
+    printf 'broken\n'
+    return 0
+  fi
+  if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    printf 'broken\n'
+    return 0
+  fi
+  if git -C "$root" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    printf 'attached\n'
+  elif git -C "$root" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    printf 'detached\n'
+  else
+    printf 'broken\n'
+  fi
+}
+
 # Report registered, unregistered, or stale from `openspec store list --json`.
 # A missing ID, an unsafe ID, an unavailable CLI, or unparsable JSON is unknown.
 store_registration_state() {
@@ -1980,6 +2035,19 @@ do_path() {
       "$D_ROOT" | redact_text >&2
   fi
 
+  # A stale or unparsable stamp warns without changing the printed value or the
+  # exit status; a missing stamp is expected for local-only sources.
+  case "$(stamp_state "$D_VERIFIED_AT")" in
+    stale)
+      printf 'drafting: warning: verified_at is older than seven days\n' |
+        redact_text >&2
+      ;;
+    unreadable)
+      printf 'drafting: warning: verified_at could not be parsed\n' |
+        redact_text >&2
+      ;;
+  esac
+
   local value
   if [ "$want" = "root" ]; then
     value="$D_ROOT"
@@ -2012,9 +2080,9 @@ do_status() {
 
   resolve_drafting
 
-  local label present active registration doctor exit_code=0
+  local label present active registration doctor exit_code=0 detached=false
   local -a warnings=()
-  local name path
+  local name path stamp
 
   # The label describes the resolved visibility, not just the mode. A remote
   # config is only labelled private when its verified visibility is private;
@@ -2059,7 +2127,28 @@ do_status() {
     elif origin_has_credentials "$origin"; then
       warnings+=("drafting root origin for $(origin_host "$origin") carries credentials; refusing to use it")
     fi
+    # A detached HEAD is a warning: drafts still resolve, but commits made in
+    # the clone would not land on a branch. A broken repository warns too.
+    case "$(git_head_state "$D_ROOT")" in
+      detached)
+        detached=true
+        warnings+=("drafting root $D_ROOT has a detached HEAD")
+        ;;
+      broken)
+        warnings+=("drafting root $D_ROOT has a missing or unreadable Git HEAD")
+        ;;
+    esac
   fi
+
+  # A stale or unparsable stamp warns from status and never writes.
+  case "$(stamp_state "$D_VERIFIED_AT")" in
+    stale)
+      warnings+=("verified_at is older than seven days; run drafting init or ensure")
+      ;;
+    unreadable)
+      warnings+=("verified_at could not be parsed")
+      ;;
+  esac
 
   if [ -n "$D_STORE" ]; then
     if [ "$registration" = "stale" ]; then
@@ -2099,16 +2188,16 @@ do_status() {
   if [ "$as_json" -eq 1 ]; then
     python3 - "$D_SOURCE" "$D_MODE" "$D_ROOT" "$label" "$D_VISIBILITY" \
       "$D_STORE" "$registration" "$doctor" "$present" "$active" \
-      "$docs" "$specs" "$changes" "$issues" "$ledger" \
+      "$docs" "$specs" "$changes" "$issues" "$ledger" "$detached" \
       ${warnings[@]+"${warnings[@]}"} <<'PY'
 import json
 import sys
 
 args = sys.argv[1:]
-fixed = args[:15]
-warnings = args[15:]
+fixed = args[:16]
+warnings = args[16:]
 source, mode, root, label, visibility, store, registration, doctor, present, \
-    active, docs, specs, changes, issues, ledger = fixed
+    active, docs, specs, changes, issues, ledger, detached = fixed
 
 data = {
     "source": source,
@@ -2131,6 +2220,7 @@ data = {
     "store": store if store else None,
     "registration": registration,
     "doctor": doctor,
+    "detached": detached == "true",
 }
 sys.stdout.write(json.dumps(data) + "\n")
 PY
@@ -2211,7 +2301,6 @@ do_check() {
         ;;
     esac
   done
-  : "$verify"
 
   local saved_soft="${DRAFTING_RESOLVE_SOFT-}"
   local resolve_status=0
@@ -2231,7 +2320,7 @@ do_check() {
   CHECK_WARNINGS=0
   CHECK_FAILURES=0
   local exit_code=0 privacy=0 root_missing=0 store_valid=1
-  local registration doctor stamp_state name path
+  local registration doctor stamp name path
 
   # The report names checks and states, not paths or IDs: a remote default root
   # and a derived store ID can both contain the private repository slug.
@@ -2318,25 +2407,44 @@ do_check() {
     check_ok privacy "${D_VISIBILITY:-local-only}"
   fi
 
-  if [ -n "${D_VERIFIED_AT:-}" ]; then
-    stamp_state="$(python3 - "$D_VERIFIED_AT" <<'PY'
-import datetime
-import sys
-
-try:
-    stamp = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
-except ValueError:
-    sys.exit(1)
-if stamp.tzinfo is None:
-    stamp = stamp.replace(tzinfo=datetime.timezone.utc)
-age = datetime.datetime.now(datetime.timezone.utc) - stamp
-print("stale" if age > datetime.timedelta(days=7) else "fresh")
-PY
-)" || stamp_state="unreadable"
-  else
-    stamp_state="none"
+  # --verify never trusts the config stamp for a remote source: it asks the
+  # sibling repo helper for a fresh visibility answer and reports it. A
+  # public/unknown answer is a privacy refusal (exit 3). check never writes.
+  if [ "$verify" -eq 1 ] && [ "${D_MODE:-}" = "remote" ] &&
+    [ -n "${D_REPO:-}" ]; then
+    local fresh_visibility=""
+    if capture_redacted "$helper_dir/repo" visibility "$D_REPO"; then
+      :
+    fi
+    fresh_visibility="${CAPTURE_STDOUT:-}"
+    if [ "$fresh_visibility" = "private" ]; then
+      check_ok verify-visibility "fresh visibility is private"
+    else
+      check_fail privacy \
+        "fresh visibility ${fresh_visibility:-unknown} is not private"
+      privacy=1
+    fi
   fi
-  case "$stamp_state" in
+
+  # A detached HEAD is a warning: the store still resolves, but commits made in
+  # the clone would not land on a branch. A broken repository warns too and is
+  # never a crash. --strict turns the warning into exit 1.
+  if [ "${D_MODE:-}" = "remote" ] && [ -d "${D_ROOT:-}" ]; then
+    case "$(git_head_state "$D_ROOT")" in
+      detached)
+        check_warn detached "HEAD is detached"
+        ;;
+      broken)
+        check_warn detached "Git HEAD is missing or unreadable"
+        ;;
+      *)
+        check_ok detached
+        ;;
+    esac
+  fi
+
+  stamp="$(stamp_state "$D_VERIFIED_AT")"
+  case "$stamp" in
     stale)
       check_warn verified-stale "verified_at is older than seven days"
       ;;

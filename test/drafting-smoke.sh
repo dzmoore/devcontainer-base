@@ -158,6 +158,13 @@ case "${1:-}" in
       exit 1
     fi
     mkdir -p "$(dirname -- "$destination")"
+    if [ "${STUB_CLONE_SYMLINK:-0}" = "1" ]; then
+      real_destination="${destination}-real"
+      git clone -q -- "$source" "$real_destination" || exit 1
+      ln -s "$real_destination" "$destination"
+      printf '%s\n' "$destination"
+      exit 0
+    fi
     git clone -q -- "$source" "$destination"
     if [ -n "${STUB_ORIGIN_URL:-}" ]; then
       git -C "$destination" remote set-url origin "$STUB_ORIGIN_URL"
@@ -348,6 +355,18 @@ expected_fallback_id() {
   local root="$1" digest
   digest="$(printf '%s' "$(realpath -m -- "$root")" | sha256sum | awk '{print $1}')"
   printf 'drafting-local-%s\n' "${digest:0:12}"
+}
+
+# A UTC ISO-8601 stamp the given number of days in the past, for staleness.
+days_ago_stamp() {
+  python3 - "$1" <<'PY'
+import datetime
+import sys
+
+days = int(sys.argv[1])
+stamp = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+print(stamp.strftime("%Y-%m-%dT%H:%M:%SZ"))
+PY
 }
 
 # The default layout value for each subpath flag.
@@ -4829,6 +4848,39 @@ case_redaction() {
   fi
   assert_no_credentials "redaction: redact_text output" "$redacted" "$token"
 
+  # Cloud key IDs, GitLab personal access tokens, and generic scp-like userinfo
+  # are redacted too, while a normal SSH origin keeps its user and host.
+  local cloud="AKIAIOSFODNN7EXAMPLE"
+  local gitlab="glpat-SYNTHETICGITLABTOKEN00"
+  local scp_secret="user:synthetic-scp-secret@example.invalid:acme/repo.git"
+  local scp_plain="git@example.invalid:acme/repo.git"
+  local extra=""
+  if extra="$(printf '%s\n%s\n%s\n%s\n' \
+    "$cloud" "$gitlab" "$scp_secret" "$scp_plain" |
+    bash -c 'source "$1"; redact_text' _ "$helper" 2>/dev/null)"; then
+    pass "redaction: redact_text handles cloud, GitLab, and scp-like text"
+  else
+    bad "redaction: redact_text handles cloud, GitLab, and scp-like text"
+  fi
+  local secret
+  for secret in "$cloud" "$gitlab" "synthetic-scp-secret"; do
+    if printf '%s\n' "$extra" | grep -qF -- "$secret"; then
+      bad "redaction: redact_text removes $secret"
+    else
+      pass "redaction: redact_text removes $secret"
+    fi
+  done
+  if printf '%s\n' "$extra" | grep -qF -- "$scp_plain"; then
+    pass "redaction: normal scp-like origin is preserved"
+  else
+    bad "redaction: normal scp-like origin is preserved (got '$extra')"
+  fi
+  if printf '%s\n' "$extra" | grep -qF -- "example.invalid:acme/repo.git"; then
+    pass "redaction: scp-like host and path survive redaction"
+  else
+    bad "redaction: scp-like host and path survive redaction (got '$extra')"
+  fi
+
   # A failing OpenSpec stub emits a token, an Authorization header, a token URL,
   # and an environment token; the helper must relay none of them.
   local fakebin="$ROOT/fakebin"
@@ -4913,6 +4965,17 @@ JSON
   run_capture "$ROOT/link-local.out" "$ROOT/link-local.err" "$helper" status
   assert_exit "redaction: symlinked local root" 2
   assert_mentions "redaction: symlinked local root" "$RUN_STDERR" "symlink"
+  local local_cfg_before
+  local_cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/link-local-path.out" "$ROOT/link-local-path.err" \
+    "$helper" path
+  assert_exit "redaction: symlinked local root via path" 2
+  if [ "$local_cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ ! -e "$real_clone/docs" ]; then
+    pass "redaction: symlinked local root writes nothing"
+  else
+    bad "redaction: symlinked local root writes nothing"
+  fi
 
   # A default remote root that is a symlink exits 2 before realpath resolves it.
   mkdir -p "$REPO_ROOT/acme"
@@ -4927,9 +4990,17 @@ JSON
   "verified_at": "2026-12-01T00:00:00Z"
 }
 JSON
+  local default_cfg_before
+  default_cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
   run_capture "$ROOT/link-default.out" "$ROOT/link-default.err" "$helper" path
   assert_exit "redaction: symlinked default remote root" 2
   assert_mentions "redaction: symlinked default remote root" "$RUN_STDERR" "symlink"
+  if [ "$default_cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ ! -e "$real_clone/docs" ]; then
+    pass "redaction: symlinked default remote root writes nothing"
+  else
+    bad "redaction: symlinked default remote root writes nothing"
+  fi
 
   # A symlinked fallback root exits 2 and writes no config.
   local fb_project="$ROOT/symlink-fallback-project"
@@ -5012,6 +5083,24 @@ JSON
   assert_exit "redaction: missing layout subpath stays a warning" 0
   assert_mentions "redaction: missing layout subpath stays a warning" \
     "$RUN_STDERR" "does not exist"
+
+  # A clone destination returned by the sibling repo helper as a symlink is
+  # refused before realpath and writes no config or layout.
+  if make_remote_store_fixture acme/symlink-clone symlink-clone-id; then
+    rm -f -- "$cfg"
+    run_capture "$ROOT/link-clone.out" "$ROOT/link-clone.err" \
+      env STUB_VISIBILITY=private STUB_CLONE_SYMLINK=1 \
+      "$helper" init --repo acme/symlink-clone
+    assert_exit "redaction: symlinked clone root" 2
+    assert_mentions "redaction: symlinked clone root" "$RUN_STDERR" "symlink"
+    if [ ! -e "$cfg" ] && [ ! -e "$REPO_ROOT/acme/symlink-clone/docs" ]; then
+      pass "redaction: symlinked clone root writes no config or layout"
+    else
+      bad "redaction: symlinked clone root writes no config or layout"
+    fi
+  else
+    bad "redaction: symlinked clone fixture is created"
+  fi
 
   # The helper never reads the machine registry or sources store metadata.
   if ! grep -q 'registry.yaml' "$helper"; then
@@ -5462,6 +5551,390 @@ JSON
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Group 10: staleness, locking, and detached clones
+# ---------------------------------------------------------------------------
+
+# A verification stamp older than seven days warns from path and status, check
+# reports WARN verified-stale, and check --verify forces a fresh visibility and
+# store-doctor read without writing.
+case_stale_stamp() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "stale-stamp: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  export REPO_ROOT="$ROOT/repos"
+
+  if ! make_remote_store_fixture acme/stale-repo stale-id; then
+    bad "stale-stamp: remote store fixture is created"
+    return 0
+  fi
+  local root
+  root="$(clone_remote_fixture acme/stale-repo)"
+  if ! openspec store register "$root" --yes --json >/dev/null 2>&1; then
+    bad "stale-stamp: clone store registers"
+    return 0
+  fi
+  mkdir -p "$root/docs" "$root/issues" "$root/ledger"
+
+  local old_stamp
+  old_stamp="$(days_ago_stamp 8)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/stale-repo",
+  "path": "$root",
+  "store": "stale-id",
+  "visibility": "private",
+  "verified_at": "$old_stamp"
+}
+JSON
+  local cfg_before
+  cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+
+  # path prints the root and warns about the stale stamp, still exiting 0.
+  run_capture "$ROOT/stale-path.out" "$ROOT/stale-path.err" "$helper" path
+  assert_exit "stale-stamp: path" 0
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$root")" ]; then
+    pass "stale-stamp: path still prints the root"
+  else
+    bad "stale-stamp: path still prints the root (got '$RUN_STDOUT')"
+  fi
+  assert_mentions "stale-stamp: path warning" "$RUN_STDERR" "seven days"
+  assert_mentions "stale-stamp: path warning names verified_at" "$RUN_STDERR" \
+    "verified_at"
+
+  # status reports a warning and exits 0; JSON carries the same warning.
+  run_capture "$ROOT/stale-status.out" "$ROOT/stale-status.err" "$helper" status
+  assert_exit "stale-stamp: status" 0
+  assert_mentions "stale-stamp: status warning" "$RUN_STDERR" "seven days"
+  run_capture "$ROOT/stale-status-json.out" "$ROOT/stale-status-json.err" \
+    "$helper" status --json
+  assert_exit "stale-stamp: status --json" 0
+  if python3 - "$ROOT/stale-status-json.out" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+raise SystemExit(0 if any("seven days" in item for item in data["warnings"]) else 1)
+PY
+  then
+    pass "stale-stamp: status JSON warns about the stale stamp"
+  else
+    bad "stale-stamp: status JSON warns about the stale stamp"
+  fi
+
+  # check reports WARN verified-stale and exits 0; --strict turns it into 1.
+  run_capture "$ROOT/stale-check.out" "$ROOT/stale-check.err" "$helper" check
+  assert_exit "stale-stamp: check" 0
+  assert_mentions "stale-stamp: check warns" "$RUN_STDOUT" "WARN verified-stale"
+  run_capture "$ROOT/stale-check-strict.out" "$ROOT/stale-check-strict.err" \
+    "$helper" check --strict
+  assert_exit "stale-stamp: check --strict" 1
+  assert_mentions "stale-stamp: --strict still warns" "$RUN_STDOUT" \
+    "WARN verified-stale"
+
+  # check --verify probes the sibling repo helper and forces a fresh doctor
+  # read. Both are observed through logging wrappers.
+  local real_openspec wrapper
+  real_openspec="$(command -v openspec)"
+  wrapper="$ROOT/wrapperbin"
+  mkdir -p "$wrapper"
+  cat >"$wrapper/openspec" <<'EOF'
+#!/usr/bin/env bash
+printf 'openspec %s\n' "$*" >>"${PROBE_LOG:?}"
+exec "${REAL_OPENSPEC:?}" "$@"
+EOF
+  chmod 700 "$wrapper/openspec"
+  : >"$STUB_REPO_LOG"
+  : >"$ROOT/probe.log"
+  run_capture "$ROOT/stale-verify.out" "$ROOT/stale-verify.err" \
+    env PATH="$wrapper:$PATH" PROBE_LOG="$ROOT/probe.log" \
+    REAL_OPENSPEC="$real_openspec" STUB_VISIBILITY=private \
+    "$helper" check --verify
+  assert_exit "stale-stamp: check --verify private" 0
+  if grep -qF -- "visibility acme/stale-repo" "$STUB_REPO_LOG"; then
+    pass "stale-stamp: --verify probes fresh visibility"
+  else
+    bad "stale-stamp: --verify probes fresh visibility"
+  fi
+  if grep -qF -- "store doctor stale-id --json" "$ROOT/probe.log"; then
+    pass "stale-stamp: --verify probes a fresh store doctor"
+  else
+    bad "stale-stamp: --verify probes a fresh store doctor"
+  fi
+  assert_mentions "stale-stamp: --verify reports the fresh visibility" \
+    "$RUN_STDOUT" "OK verify-visibility"
+
+  # A fresh public or unknown result is a privacy refusal (exit 3), and an
+  # unhealthy doctor is an operational failure (exit 1). Neither writes.
+  run_capture "$ROOT/stale-public.out" "$ROOT/stale-public.err" \
+    env STUB_VISIBILITY=public "$helper" check --verify
+  assert_exit "stale-stamp: --verify public" 3
+  assert_mentions "stale-stamp: --verify public fails privacy" "$RUN_STDOUT" \
+    "FAIL privacy"
+  run_capture "$ROOT/stale-unknown.out" "$ROOT/stale-unknown.err" \
+    env STUB_VISIBILITY=unknown "$helper" check --verify
+  assert_exit "stale-stamp: --verify unknown" 3
+  if [ "$cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ]; then
+    pass "stale-stamp: path, status, check, and verify do not write"
+  else
+    bad "stale-stamp: path, status, check, and verify do not write"
+  fi
+
+  # An invalid stamp warns instead of crashing.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/stale-repo",
+  "path": "$root",
+  "store": "stale-id",
+  "visibility": "private",
+  "verified_at": "not-a-timestamp"
+}
+JSON
+  cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  run_capture "$ROOT/stale-invalid-path.out" "$ROOT/stale-invalid-path.err" \
+    "$helper" path
+  assert_exit "stale-stamp: invalid stamp path" 0
+  assert_mentions "stale-stamp: invalid stamp path warns" "$RUN_STDERR" \
+    "verified_at"
+  run_capture "$ROOT/stale-invalid-status.out" "$ROOT/stale-invalid-status.err" \
+    "$helper" status
+  assert_exit "stale-stamp: invalid stamp status" 0
+  assert_mentions "stale-stamp: invalid stamp status warns" "$RUN_STDERR" \
+    "verified_at"
+  run_capture "$ROOT/stale-invalid-check.out" "$ROOT/stale-invalid-check.err" \
+    "$helper" check
+  assert_exit "stale-stamp: invalid stamp check" 0
+  assert_mentions "stale-stamp: invalid stamp check warns" "$RUN_STDOUT" \
+    "WARN verified-stale"
+
+  # An unhealthy doctor makes check --verify exit 1.
+  rm -f -- "$root/openspec/config.yaml"
+  run_capture "$ROOT/stale-unhealthy.out" "$ROOT/stale-unhealthy.err" \
+    env STUB_VISIBILITY=private "$helper" check --verify
+  assert_exit "stale-stamp: --verify unhealthy doctor" 1
+  assert_mentions "stale-stamp: --verify unhealthy doctor" "$RUN_STDOUT" \
+    "FAIL store-doctor"
+
+  # No path, status, check, or verify run writes the config.
+  if [ "$cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "stale-stamp: read-only commands write nothing"
+  else
+    bad "stale-stamp: read-only commands write nothing"
+  fi
+}
+
+# Two concurrent use-local writers serialize on the lock, leave exactly one
+# valid mode-600 config, no temp residue, and a single store registration.
+case_parallel_init() {
+  new_isolated_root
+  local project="$ROOT/parallel-project"
+  if ! make_git_project "$project" 1; then
+    bad "parallel-init: drafting helper exists"
+    return 0
+  fi
+  local helper="$project/.devcontainer/bin/drafting"
+  local cfg="$project/.devcontainer/drafting.json"
+  local lock="$project/.devcontainer/.drafting.lock"
+  local fallback="$project/.drafting"
+  local status1 status2 pid1 pid2
+
+  set +e
+  "$helper" use-local >"$ROOT/writer1.out" 2>"$ROOT/writer1.err" &
+  pid1=$!
+  "$helper" use-local >"$ROOT/writer2.out" 2>"$ROOT/writer2.err" &
+  pid2=$!
+  wait "$pid1"
+  status1=$?
+  wait "$pid2"
+  status2=$?
+  set -e
+
+  if [ "$status1" -eq 0 ] && [ "$status2" -eq 0 ]; then
+    pass "parallel-init: both use-local writers exit 0"
+  else
+    bad "parallel-init: both use-local writers exit 0 (got $status1 and $status2)"
+    printf '%s\n' "writer1: $(cat "$ROOT/writer1.err")" >&2
+    printf '%s\n' "writer2: $(cat "$ROOT/writer2.err")" >&2
+  fi
+
+  local id
+  id="$(expected_fallback_id "$project")"
+  assert_config_value "parallel-init: config path" "$cfg" "path" \
+    "$(realpath -m -- "$fallback")"
+  assert_config_value "parallel-init: config store" "$cfg" "store" "$id"
+  assert_config_value "parallel-init: config visibility" "$cfg" "visibility" \
+    "local-only"
+  assert_mode "parallel-init: config" "$cfg" 600
+  assert_mode "parallel-init: fallback root" "$fallback" 700
+
+  if [ -f "$fallback/openspec/config.yaml" ] &&
+    [ -n "$(find "$fallback" -mindepth 1 -print -quit)" ]; then
+    pass "parallel-init: fallback store is materialized once"
+  else
+    bad "parallel-init: fallback store is materialized once"
+  fi
+
+  local configs
+  configs="$(find "$project/.devcontainer" -maxdepth 1 -name 'drafting.json' \
+    -print | wc -l)"
+  if [ "$configs" -eq 1 ]; then
+    pass "parallel-init: exactly one config remains"
+  else
+    bad "parallel-init: exactly one config remains (got $configs)"
+  fi
+
+  local residue
+  residue="$(find "$project/.devcontainer" -maxdepth 1 \
+    \( -name '.drafting.json.*' -o -name '*.tmp' \) -print)"
+  if [ -z "$residue" ]; then
+    pass "parallel-init: no temp file residue remains"
+  else
+    bad "parallel-init: no temp file residue remains (got '$residue')"
+  fi
+
+  if [ -f "$lock" ] && [ ! -s "$lock" ]; then
+    pass "parallel-init: lock file is empty and holds no secret"
+  else
+    bad "parallel-init: lock file is empty and holds no secret"
+  fi
+  assert_mode "parallel-init: lock file" "$lock" 600
+
+  local registrations
+  registrations="$(openspec store list --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+data = json.load(sys.stdin)
+print(sum(1 for store in data.get("stores", []) if store.get("id") == identifier))
+' "$id")"
+  if [ "$registrations" = "1" ]; then
+    pass "parallel-init: store is registered exactly once"
+  else
+    bad "parallel-init: store is registered exactly once (got $registrations)"
+  fi
+
+  # Static writer contract: one lock, a same-directory temp file, an atomic
+  # same-directory rename, and no shell tracing.
+  local pattern
+  for pattern in 'flock -x 9' 'mktemp "$dir/.drafting.json.XXXXXX"' \
+    'mv -f -T' 'chmod 600'; do
+    if grep -qF -- "$pattern" "$helper"; then
+      pass "parallel-init: helper contains '$pattern'"
+    else
+      bad "parallel-init: helper contains '$pattern'"
+    fi
+  done
+  local body
+  for body in _init_remote_body _init_local_body _use_local_body \
+    _ensure_remote_body _ensure_local_body _ensure_fallback_body; do
+    if grep -qF -- "with_writer_lock $body" "$helper"; then
+      pass "parallel-init: $body runs under the writer lock"
+    else
+      bad "parallel-init: $body runs under the writer lock"
+    fi
+  done
+  if ! grep -qF -- 'eval ' "$helper" && ! grep -qF -- 'set -x' "$helper"; then
+    pass "parallel-init: helper uses no eval or shell tracing"
+  else
+    bad "parallel-init: helper uses no eval or shell tracing"
+  fi
+}
+
+# A detached drafting clone warns from status and check and fails only under
+# check --strict. A missing Git HEAD is a warning, never a crash.
+case_detached() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "detached: drafting helper exists"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local root="$ROOT/detached-clone"
+
+  git init -q "$root"
+  git -C "$root" config user.email fixture@example.invalid
+  git -C "$root" config user.name fixture
+  if ! openspec store setup detached-id --path "$root" --no-init-git --json \
+    >/dev/null; then
+    bad "detached: store fixture is created"
+    return 0
+  fi
+  git -C "$root" add -A
+  git -C "$root" commit -qm fixture >/dev/null
+  git -C "$root" checkout -q --detach
+  mkdir -p "$root/docs" "$root/issues" "$root/ledger"
+  if ! openspec store register "$root" --id detached-id --yes --json \
+    >/dev/null 2>&1; then
+    bad "detached: store registers"
+    return 0
+  fi
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/detached-repo",
+  "path": "$root",
+  "store": "detached-id",
+  "visibility": "private",
+  "verified_at": "$(days_ago_stamp 1)"
+}
+JSON
+  local cfg_before
+  cfg_before="$(sha256sum "$cfg" | awk '{print $1}')"
+
+  run_capture "$ROOT/detached-status.out" "$ROOT/detached-status.err" \
+    "$helper" status
+  assert_exit "detached: status" 0
+  assert_mentions "detached: status warns" "$RUN_STDERR" "detached HEAD"
+  run_capture "$ROOT/detached-status-json.out" "$ROOT/detached-status-json.err" \
+    "$helper" status --json
+  assert_exit "detached: status --json" 0
+  assert_json_field "detached: status JSON" "$ROOT/detached-status-json.out" \
+    "detached" "true"
+
+  run_capture "$ROOT/detached-check.out" "$ROOT/detached-check.err" \
+    "$helper" check
+  assert_exit "detached: check" 0
+  assert_mentions "detached: check warns" "$RUN_STDOUT" "WARN detached"
+  run_capture "$ROOT/detached-strict.out" "$ROOT/detached-strict.err" \
+    "$helper" check --strict
+  assert_exit "detached: check --strict" 1
+  assert_mentions "detached: --strict still warns" "$RUN_STDOUT" "WARN detached"
+
+  # A missing HEAD is a broken repository: warn from status and check, no crash.
+  rm -f -- "$root/.git/HEAD"
+  run_capture "$ROOT/broken-status.out" "$ROOT/broken-status.err" \
+    "$helper" status
+  assert_exit "detached: broken repo status" 0
+  assert_mentions "detached: broken repo status warns" "$RUN_STDERR" "Git HEAD"
+  run_capture "$ROOT/broken-check.out" "$ROOT/broken-check.err" \
+    "$helper" check
+  assert_exit "detached: broken repo check" 0
+  assert_mentions "detached: broken repo check warns" "$RUN_STDOUT" "WARN detached"
+
+  if [ "$cfg_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ ! -e "$PROJECT/.devcontainer/.drafting.lock" ]; then
+    pass "detached: status and check write nothing"
+  else
+    bad "detached: status and check write nothing"
+  fi
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
@@ -5469,7 +5942,8 @@ if [ "$#" -eq 0 ]; then
     invalid-config store-config local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
-    redaction credential-origin store-failures
+    redaction credential-origin store-failures \
+    stale-stamp parallel-init detached
 fi
 
 for requested in "$@"; do
@@ -5501,6 +5975,9 @@ for requested in "$@"; do
     redaction) case_redaction ;;
     credential-origin) case_credential_origin ;;
     store-failures) case_store_failures ;;
+    stale-stamp) case_stale_stamp ;;
+    parallel-init) case_parallel_init ;;
+    detached) case_detached ;;
     *)
       bad "unknown case '$requested'"
       ;;
