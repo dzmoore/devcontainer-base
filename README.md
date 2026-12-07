@@ -175,6 +175,7 @@ repo list
 - `repo pr <number>` runs `gh pr checkout`.
 - `repo worktree <name> <branch>` creates `/workspace/repos/.worktrees/<owner>/<repo>/<name>`.
 - `repo list` prints each clone, its branch, and whether it is dirty.
+- `repo visibility <owner>/<name>` prints `private`, `public`, or `unknown` and exits 3 for public or unknown. The private-visibility check is additive: it reuses the existing auth selection, prints no token, and leaves the other `repo` commands unchanged.
 
 `repo` uses the GitHub App helper when the `GITHUB_APP_*` variables are present in the environment or the env file. The repo helper reads `GITHUB_APP_ENV_FILE` first, then `GITHUB_ENV_FILE`, then `~/.dc/github/.env`, and passes the same file to `gh-app-token check`. `gh-app` performs the clone (`gh repo clone`) and `gh pr checkout`; `gh-app-token git-credential` authenticates network `fetch`. If the App is configured but the check fails, the command prints the error and stops instead of silently downgrading. Without App variables it sources the same env file when `GITHUB_TOKEN` is unset, exports `GH_TOKEN`, and uses plain `gh`/`git`. Tokens are never written into a remote URL.
 
@@ -202,7 +203,10 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `.devcontainer/examples/opencode/` | Example host MCP configuration and `research` agent override |
 | `.devcontainer/bin/gh-app-token` | GitHub App installation token CLI: token, JSON, check, exec, and Git credential modes |
 | `.devcontainer/bin/gh-app` | Wrapper that runs `gh` with a freshly minted installation token |
-| `.devcontainer/bin/repo` | Multi-repo helper: clone, fork, list, switch, pr, and worktree |
+| `.devcontainer/bin/repo` | Multi-repo helper: clone, fork, list, switch, pr, worktree, and visibility |
+| `.devcontainer/bin/drafting` | Drafting store helper: `init`, `use-local`, `status`, `path`, `ensure`, and `check` |
+| `.devcontainer/drafting.example.json` | Tracked placeholder example for the drafting config |
+| `.devcontainer/drafting.json` | Untracked mode 600 drafting config (git-ignored) |
 | `.devcontainer/bin/git-safe-directory` | Conditional Git `safe.directory` fallback for `/workspace` |
 | `.devcontainer/aliases.sh` | Interactive shell aliases |
 | `.devcontainer/starship.toml` | Starship prompt configuration |
@@ -226,6 +230,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `scripts/update-writing-skills.sh` | Refresh or verify the vendored writing skills |
 | `research/` | Local research artifacts (gitignored) |
 | `repos/` | Local multi-repo clones (gitignored, created by host-init) |
+| `.drafting/` | Local drafting fallback store (gitignored, created by host-init) |
 | `test/devcontainer-smoke.sh` | End-to-end smoke suite |
 | `test/agents-smoke.sh` | Control-plane instructions and agent prompts |
 | `test/skills-smoke.sh` | Native process skills and orchestration |
@@ -375,6 +380,48 @@ Elements of Style trees with their pinned commits. It needs network access and
 does not run in `post-create.sh` or the smoke suite. After an OpenSpec pin
 change, run `openspec update` to refresh the generated skills in
 `.agents/skills/`.
+
+### Drafting repository
+
+A drafting repository holds docs, specs, changes, issues, and ledger evidence for work that stays private. `.devcontainer/bin/drafting` resolves the source, reports the OpenSpec store that holds the drafts, and creates or repairs the local fallback. Its six commands are `init`, `use-local`, `status`, `path`, `ensure`, and `check`.
+
+The base is store-optional. It keeps its own `openspec/` root for control-plane specs and changes, and it adds no `store:` line to `openspec/config.yaml`. A drafting repository is a separate OpenSpec store: an `openspec/` root plus a committed `.openspec-store/store.yaml` with `version: 1` and the store ID. The machine registration that maps the ID to a path lives outside the repository, in the OpenSpec store registry, and is never committed. A fresh clone therefore carries the store metadata but no registration; `drafting status` reports it as unregistered and `drafting ensure` registers it.
+
+| Command | Purpose |
+| --- | --- |
+| `drafting init --repo <owner>/<name>` | Clone a private drafting repository, verify and register its store, and write the config |
+| `drafting init --local <path>` | Register an existing local OpenSpec store; add `--init-store` to create the root in an empty directory |
+| `drafting use-local` | Create and register the `.drafting/` fallback store, then write the config |
+| `drafting status` | Report the source, mode, root, store ID, registration, doctor state, and layout; `--json` prints one object |
+| `drafting path` | Print one path or the store ID and nothing else |
+| `drafting ensure` | Clone a missing remote, register or repair the store, and create the layout directories |
+| `drafting check` | Print `OK`, `WARN`, and `FAIL` lines; `--strict` turns a warning into exit 1 and `--verify` rechecks remote visibility |
+
+The config is `.devcontainer/drafting.example.json` as a tracked placeholder example. Copy it to `.devcontainer/drafting.json`, which is untracked, mode 600, and git-ignored. The example names `<owner>/<name>` and a placeholder store ID only.
+
+#### Store routing and lifecycle
+
+`drafting path --store` prints the store ID. `drafting path --docs`, `--specs`, `--changes`, `--issues`, and `--ledger` print the layout paths under the drafting root. These reads never clone, register, or create anything. Together they are the read-only seam that agents call instead of hardcoding a private path.
+
+Drafting changes route through the store. Run `openspec new change <name> --store <id>`, then `openspec status --change <name> --store <id>`, `openspec validate <name> --store <id>`, and `openspec archive <name> --store <id>`. The helper prints the ID and does not wrap the OpenSpec commands. Get the ID from `drafting path --store` and pass it as `--store="$id"` so the ID stays one argument.
+
+The store lifecycle commands are `openspec store setup <id> --path <path> --no-init-git` for a new store, `openspec store register <path> --id <id> --yes` for an existing root, and `openspec store doctor <id>` for health. `drafting ensure` runs the right one as needed.
+
+#### Remote, local, and fallback modes
+
+`drafting init --repo <owner>/<name>` requires private visibility. It calls `repo visibility` before it clones and refuses a public or unknown repository with exit 3. It never silently creates an OpenSpec root: a clone without `openspec/` fails unless you pass `--init-store`, which runs `openspec init --tools none`.
+
+`drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--init-store` to create an OpenSpec root in an empty directory. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
+
+When no source is configured, the helper uses `<project>/.drafting`. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
+
+`references: [<id>]` in `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement, and the base config keeps no `store:` line.
+
+OpenSpec 2.1.1 pins stores, which remain beta. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
+
+The Beads pilot is out of scope for this base: it adds no `bd` command, `.beads/` directory, or Dolt configuration.
+
+Public files carry no private repository name, token, or credential-bearing URL. Use `<owner>/<name>` placeholders in examples.
 
 ### OpenSpec telemetry
 
