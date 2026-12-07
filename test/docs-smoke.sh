@@ -206,7 +206,7 @@ fi
 missing=0
 while IFS= read -r path; do
   case "$path" in
-    research/ | repos/) continue ;;
+    research/ | repos/ | .drafting/ | .devcontainer/drafting.json | .devcontainer/.drafting.lock) continue ;;
   esac
   if [ -e "$path" ]; then
     pass "README path-table entry exists: $path"
@@ -218,6 +218,101 @@ done < <(sed -n '/^### Files$/,/^### /p' "$readme" |
   sed -n 's/^| `\([^`]*\)` |.*$/\1/p')
 if [ "$missing" -eq 0 ]; then
   pass "README path-table entries required by the static suite exist"
+fi
+
+# 7. The drafting repository contract: the helper and its commands, the tracked
+#    example and untracked config, the store model and routing, the local
+#    fallback, optional read-only references, and the Beads boundary. These
+#    markers come from DOCS-CONTRACT.md; the copy-writer owns the prose, so each
+#    missing marker is a normal FAIL rather than an early exit.
+for needle in \
+  '.devcontainer/bin/drafting' \
+  '`init`' \
+  '`use-local`' \
+  '`status`' \
+  '`path`' \
+  '`ensure`' \
+  '`check`' \
+  '.devcontainer/drafting.example.json' \
+  'tracked' \
+  'placeholder' \
+  '.devcontainer/drafting.json' \
+  'untracked' \
+  'mode 600' \
+  'git-ignored' \
+  'repo visibility <owner>/<name>' \
+  'additive' \
+  'private-visibility' \
+  'store-optional' \
+  'no `store:` line' \
+  'control-plane' \
+  'openspec/' \
+  'OpenSpec store' \
+  '.openspec-store/store.yaml' \
+  'committed' \
+  'version: 1' \
+  'machine registration' \
+  'outside the repository' \
+  'never committed' \
+  'drafting path --store' \
+  'store ID' \
+  'layout' \
+  '--docs' \
+  '--specs' \
+  '--changes' \
+  '--issues' \
+  '--ledger' \
+  '--store' \
+  'openspec new change' \
+  'openspec status' \
+  'openspec validate' \
+  'openspec archive' \
+  'openspec store setup' \
+  'openspec store register' \
+  'openspec store doctor' \
+  'drafting init --repo <owner>/<name>' \
+  '--init-store' \
+  'private visibility' \
+  'never silently' \
+  'drafting init --local' \
+  'drafting use-local' \
+  '.drafting/' \
+  'mode 700' \
+  'ignored by Git' \
+  'local-only' \
+  'unbacked' \
+  'unsynced' \
+  'project root' \
+  'host-init.sh' \
+  'empty fallback' \
+  'ignore rules' \
+  'references:' \
+  'optional' \
+  'read-only' \
+  'openspec/config.yaml' \
+  '2.1.1' \
+  'beta' \
+  'fails closed' \
+  'Beads' \
+  'Dolt' \
+  'out of scope'; do
+  contains "$readme" "$needle" "README.md documents drafting marker: $needle"
+done
+
+# 7b. Public documentation carries no real token shape or credential-bearing
+#     URL. The existing GITHUB_TOKEN example value is a placeholder, not a
+#     token. Private repository-name scanning is the static-privacy gate
+#     (task 11.2).
+token_re='gh[p]_[A-Za-z0-9]{36}|github_''pat_[A-Za-z0-9_]{60,}|AK[I]A[0-9A-Z]{16}'
+if grep -qE -- "$token_re" "$readme"; then
+  bad "README.md carries no token shape"
+else
+  pass "README.md carries no token shape"
+fi
+if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$readme"; then
+  bad "README.md carries no credential-bearing URL"
+else
+  pass "README.md carries no credential-bearing URL"
 fi
 
 if [ "$fail" -ne 0 ]; then
