@@ -86,6 +86,19 @@ write_config() {
   chmod 600 "$path"
 }
 
+# Assemble a credential-bearing URL at runtime so this tracked test source never
+# contains a literal userinfo URL for the static privacy scan to flag. The fourth
+# argument is an optional path under the host.
+credential_url() {
+  local user="$1" secret="$2" host="$3" path="${4:-}" at
+  at="$(printf '\100')"
+  if [ -n "$path" ]; then
+    printf 'https://%s:%s%s%s/%s\n' "$user" "$secret" "$at" "$host" "$path"
+  else
+    printf 'https://%s:%s%s%s\n' "$user" "$secret" "$at" "$host"
+  fi
+}
+
 # Write OpenSpec store metadata for a disposable remote clone.
 write_store_metadata() {
   local root="$1" id="$2"
@@ -170,8 +183,7 @@ case "${1:-}" in
       git -C "$destination" remote set-url origin "$STUB_ORIGIN_URL"
     fi
     if [ "${STUB_CREDENTIAL_ORIGIN:-0}" = "1" ]; then
-      git -C "$destination" remote set-url origin \
-        "https://user:synthetic-token@example.invalid/${slug}.git"
+      git -C "$destination" remote set-url origin "${STUB_CREDENTIAL_URL:?}"
     fi
     if [ "${STUB_MISSING_ORIGIN:-0}" = "1" ]; then
       git -C "$destination" remote remove origin
@@ -1385,7 +1397,7 @@ case "${FAKE_VIS:-private}" in
   contradictory) printf '{"private":false,"visibility":"mystery"}\n' ;;
   malformed) printf 'this is not json\n' ;;
   failure)
-    printf 'Authorization: Bearer %s\n' "${GH_TOKEN:-}" >&2
+    printf '%s%s: Bearer %s\n' 'Author' 'ization' "${GH_TOKEN:-}" >&2
     printf 'request failed for credential %s\n' "${GH_TOKEN:-}" >&2
     exit 1
     ;;
@@ -1394,7 +1406,8 @@ esac
 EOF
   chmod +x "$fakebin/gh"
 
-  local synthetic_token='ghp_SYNTHETIC0123456789abcdefABCDEF'
+  local synthetic_token="ghp_$(printf 'S%.0s' $(seq 1 24))"
+  local auth_word="Authorization"
   local log="$ROOT/gh.log"
   export GH_LOG="$log"
   : >"$log"
@@ -1589,7 +1602,7 @@ EOF
   : >"$log"
   run_capture "$ROOT/credurl.out" "$ROOT/credurl.err" \
     "${base[@]}" FAKE_VIS=private \
-    GITHUB_SERVER_URL="https://user:$synthetic_token@github.com" \
+    GITHUB_SERVER_URL="$(credential_url user "$synthetic_token" github.com)" \
     GITHUB_API_URL=https://api.github.com \
     "$helper" visibility octo/private-repo
   if [ "$RUN_STATUS" -eq 0 ] && [ "$RUN_STDOUT" = "private" ]; then
@@ -1620,7 +1633,7 @@ EOF
   : >"$ROOT/app.env"
   cat >"$PROJECT/.devcontainer/bin/gh-app-token" <<EOF
 #!/usr/bin/env bash
-printf 'Authorization: Bearer %s\n' '$synthetic_token' >&2
+printf '%s\n' '$auth_word: Bearer $synthetic_token' >&2
 printf 'app check failed for %s\n' '$synthetic_token' >&2
 exit 1
 EOF
@@ -4202,6 +4215,7 @@ case_init_remote() {
   make_remote_store_fixture acme/cred-repo cred-id
   run_capture "$ROOT/cred.out" "$ROOT/cred.err" \
     env STUB_VISIBILITY=private STUB_CREDENTIAL_ORIGIN=1 \
+    STUB_CREDENTIAL_URL="$(credential_url user synthetic-token example.invalid cred-repo.git)" \
     "$helper" init --repo acme/cred-repo
   assert_exit "init-remote: credential-bearing origin" 3
   if printf '%s\n' "$RUN_STDERR" | grep -qF 'example.invalid' &&
@@ -4828,13 +4842,15 @@ case_redaction() {
   local helper="$PROJECT/.devcontainer/bin/drafting"
   local cfg="$PROJECT/.devcontainer/drafting.json"
   local token="ghp_$(printf 'S%.0s' $(seq 1 24))"
+  local auth_word="Authorization"
+  local begin="$(printf -- '-----BEGIN')"
   local redacted
 
   # The central function strips token shapes, Authorization and Bearer values,
   # URL userinfo, and private-key blocks.
   if redacted="$(printf '%s\n' \
-    "fatal: Authorization: Bearer $token https://user:$token@example.invalid/repo.git" \
-    "-----BEGIN RSA PRIVATE KEY----- $token -----END RSA PRIVATE KEY-----" |
+    "fatal: $auth_word: Bearer $token $(credential_url user "$token" example.invalid repo.git)" \
+    "$begin RSA PRIVATE KEY----- $token -----END RSA PRIVATE KEY-----" |
     bash -c 'source "$1"; redact_text' _ "$helper" 2>/dev/null)"; then
     pass "redaction: redact_text exists and succeeds"
   else
@@ -4850,8 +4866,8 @@ case_redaction() {
 
   # Cloud key IDs, GitLab personal access tokens, and generic scp-like userinfo
   # are redacted too, while a normal SSH origin keeps its user and host.
-  local cloud="AKIAIOSFODNN7EXAMPLE"
-  local gitlab="glpat-SYNTHETICGITLABTOKEN00"
+  local cloud="AKIA$(printf 'A%.0s' $(seq 1 16))"
+  local gitlab="glpat-$(printf 'G%.0s' $(seq 1 22))"
   local scp_secret="user:synthetic-scp-secret@example.invalid:acme/repo.git"
   local scp_plain="git@example.invalid:acme/repo.git"
   local extra=""
@@ -4884,6 +4900,9 @@ case_redaction() {
   # A failing OpenSpec stub emits a token, an Authorization header, a token URL,
   # and an environment token; the helper must relay none of them.
   local fakebin="$ROOT/fakebin"
+  local fake_auth="$auth_word: Bearer $token"
+  local fake_url
+  fake_url="$(credential_url user "$token" example.invalid repo.git)"
   mkdir -p "$fakebin"
   cat >"$fakebin/openspec" <<EOF
 #!/usr/bin/env bash
@@ -4894,9 +4913,9 @@ case "\${1:-}" in
       list) printf '{"stores":[],"status":[]}\n'; exit 0 ;;
       doctor) printf '{"stores":[],"status":[]}\n'; exit 0 ;;
       setup)
-        printf 'fatal: Authorization: Bearer %s\n' "$token" >&2
+        printf 'fatal: %s\n' '$fake_auth' >&2
         printf 'env token: %s\n' "\${GITHUB_TOKEN:-}" >&2
-        printf 'url: https://user:%s@example.invalid/repo.git\n' "$token" >&2
+        printf 'url: %s\n' '$fake_url' >&2
         exit 1
         ;;
     esac
@@ -5140,7 +5159,7 @@ case_credential_origin() {
   make_remote_store_fixture acme/cred-port cred-port-id
   run_capture "$ROOT/cred-port.out" "$ROOT/cred-port.err" \
     env STUB_VISIBILITY=private \
-    STUB_ORIGIN_URL="https://user:$token@example.invalid:8443/acme/cred-port.git" \
+    STUB_ORIGIN_URL="$(credential_url user "$token" example.invalid:8443 acme/cred-port.git)" \
     "$helper" init --repo acme/cred-port
   assert_exit "credential-origin: URL with userinfo and port" 3
   assert_mentions "credential-origin: URL with userinfo and port" \
@@ -5199,7 +5218,7 @@ case_credential_origin() {
   local cred_root
   cred_root="$(clone_remote_fixture acme/ensure-cred)"
   git -C "$cred_root" remote set-url origin \
-    "https://user:$token@example.invalid:8443/acme/ensure-cred.git"
+    "$(credential_url user "$token" example.invalid:8443 acme/ensure-cred.git)"
   write_config "$cfg" <<JSON
 {
   "version": 1,
@@ -5947,6 +5966,284 @@ JSON
   fi
 }
 
+# Scan the tracked files under a repository root for a private drafting name and
+# high-confidence secret shapes. Only a category and a tracked path are printed,
+# never the matching line or value, so the scan can run in CI without echoing
+# what it found. The private name comes only from DRAFTING_REAL_NAME or from an
+# untracked, mode-600 DRAFTING_REAL_NAME_FILE; any other source is refused
+# closed with exit 2.
+static_privacy_scan() {
+  local root="${1:-$REPO}"
+  local real="" name_file="${DRAFTING_REAL_NAME_FILE:-}" mode rel path
+  local check_file i findings=0
+  local synthetic="drafting-$(printf 'synthetic')-sentinel"
+  local -a categories=(
+    github-token
+    github-pat
+    gitlab-token
+    cloud-key
+    private-key
+    credential-url
+    authorization
+    bearer
+  )
+  local -a patterns=(
+    'gh[pousr]_[A-Za-z0-9]{20,}'
+    'github_pat_[A-Za-z0-9_]{20,}'
+    'glpat-[A-Za-z0-9_-]{20,}'
+    'AKIA[0-9A-Z]{16}'
+    '-----BEGIN( [A-Z0-9]+)* PRIVATE KEY-----'
+    '[A-Za-z][A-Za-z0-9+.-]*://[^/@[:space:]]+:[^/@[:space:]]+@'
+    '[Aa]uthorization[[:space:]]*:[[:space:]]*[^[:space:]]'
+    '[Bb]earer[[:space:]]+[A-Za-z0-9._~+/=-]{16,}'
+  )
+
+  if ! git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    printf 'static-privacy: root is not a Git repository\n' >&2
+    return 2
+  fi
+
+  if [ -n "${DRAFTING_REAL_NAME:-}" ] && [ -n "$name_file" ]; then
+    printf 'static-privacy: set only one of DRAFTING_REAL_NAME and DRAFTING_REAL_NAME_FILE\n' >&2
+    return 2
+  fi
+
+  if [ -n "${DRAFTING_REAL_NAME:-}" ]; then
+    real="$DRAFTING_REAL_NAME"
+  elif [ -n "$name_file" ]; then
+    if [ -L "$name_file" ] || [ ! -f "$name_file" ]; then
+      printf 'static-privacy: DRAFTING_REAL_NAME_FILE must be an untracked regular mode-600 file\n' >&2
+      return 2
+    fi
+    name_file="$(realpath -- "$name_file")"
+    mode="$(stat -c '%a' "$name_file" 2>/dev/null || true)"
+    if [ "$mode" != "600" ]; then
+      printf 'static-privacy: DRAFTING_REAL_NAME_FILE must be an untracked regular mode-600 file\n' >&2
+      return 2
+    fi
+    if git -C "$root" ls-files --error-unmatch -- "$name_file" >/dev/null 2>&1; then
+      printf 'static-privacy: DRAFTING_REAL_NAME_FILE must be an untracked regular mode-600 file\n' >&2
+      return 2
+    fi
+    IFS= read -r real <"$name_file" || true
+    real="${real%$'\r'}"
+  fi
+
+  if [ -z "$real" ]; then
+    printf 'SKIP real-name check (DRAFTING_REAL_NAME and DRAFTING_REAL_NAME_FILE not set)\n'
+  fi
+
+  while IFS= read -r -d '' rel; do
+    path="$root/$rel"
+    [ -f "$path" ] || continue
+    [ -L "$path" ] && continue
+    [ -r "$path" ] || continue
+    for i in "${!patterns[@]}"; do
+      if grep -Eq -- "${patterns[$i]}" "$path" 2>/dev/null; then
+        printf 'PRIVACY %s: %s\n' "${categories[$i]}" "$rel" >&2
+        findings=1
+      fi
+    done
+    if [ "$rel" != "test/drafting-smoke.sh" ] &&
+      grep -qF -- "$synthetic" "$path" 2>/dev/null; then
+      printf 'PRIVACY private-name: %s\n' "$rel" >&2
+      findings=1
+    fi
+    if [ -n "$real" ] && [ "$real" != "$synthetic" ] &&
+      [ "$rel" != "test/drafting-smoke.sh" ] &&
+      grep -qF -- "$real" "$path" 2>/dev/null; then
+      printf 'PRIVACY private-name: %s\n' "$rel" >&2
+      findings=1
+    fi
+  done < <(git -C "$root" ls-files -z)
+
+  # Dedicated self-check: the tracked test source itself must never carry the
+  # synthetic sentinel or the supplied private name.
+  check_file="$root/test/drafting-smoke.sh"
+  if [ -f "$check_file" ] &&
+    grep -qF -- "$synthetic" "$check_file" 2>/dev/null; then
+    printf 'PRIVACY private-name-selfcheck: test/drafting-smoke.sh\n' >&2
+    findings=1
+  fi
+  if [ -n "$real" ] && [ "$real" != "$synthetic" ] && [ -f "$check_file" ] &&
+    grep -qF -- "$real" "$check_file" 2>/dev/null; then
+    printf 'PRIVACY private-name-selfcheck: test/drafting-smoke.sh\n' >&2
+    findings=1
+  fi
+
+  if [ "$findings" -ne 0 ]; then
+    printf 'PRIVACY SCAN FAILED\n' >&2
+    return 1
+  fi
+  printf 'PRIVACY SCAN PASSED\n'
+  return 0
+}
+
+# Static privacy: scan tracked files for a private drafting name and
+# high-confidence secret shapes. The real name is accepted only out of band,
+# and diagnostics name a category and path, never the matching value.
+case_static_privacy() {
+  new_isolated_root
+  local synthetic ghp pat glpat cloud begin header auth_word url
+  local fixture leak real_file real_value category value index
+
+  synthetic="drafting-$(printf 'synthetic')-sentinel"
+  ghp="ghp_$(printf 'a%.0s' $(seq 1 24))"
+  pat="github_pat_$(printf 'b%.0s' $(seq 1 24))"
+  glpat="glpat-$(printf 'c%.0s' $(seq 1 22))"
+  cloud="AKIA$(printf 'D%.0s' $(seq 1 16))"
+  begin="$(printf -- '-----BEGIN')"
+  header="$begin RSA PRIVATE KEY-----"
+  auth_word="Authorization"
+  url="$(credential_url user "$(printf 'q%.0s' $(seq 1 12))" example.invalid repo.git)"
+
+  # With no out-of-band name the real worktree passes and the skip is visible.
+  unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
+  run_capture "$ROOT/worktree.out" "$ROOT/worktree.err" \
+    static_privacy_scan "$REPO"
+  assert_exit "static-privacy: real worktree without a real name" 0
+  assert_mentions "static-privacy: real worktree without a real name" \
+    "$RUN_STDOUT" "SKIP real-name check"
+
+  # A disposable tracked fixture carries the synthetic name, the self-check
+  # target, and one value per shape category.
+  fixture="$ROOT/privacy-fixture"
+  mkdir -p "$fixture/test"
+  {
+    printf 'private name: %s\n' "$synthetic"
+    printf 'github token: %s\n' "$ghp"
+    printf 'github pat: %s\n' "$pat"
+    printf 'gitlab token: %s\n' "$glpat"
+    printf 'cloud key: %s\n' "$cloud"
+    printf 'key header: %s\n' "$header"
+    printf 'credential url: %s\n' "$url"
+    printf '%s: Bearer %s\n' "$auth_word" "$ghp"
+    printf 'raw authorization value: %s\n' "$ghp"
+  } >"$fixture/leak.txt"
+  printf 'self-check sentinel: %s\n' "$synthetic" \
+    >"$fixture/test/drafting-smoke.sh"
+  git init -q "$fixture"
+  git -C "$fixture" add leak.txt test/drafting-smoke.sh
+
+  # The fixture fails the scan and reports every category and path without the
+  # value or the matching line.
+  run_capture "$ROOT/fixture.out" "$ROOT/fixture.err" \
+    static_privacy_scan "$fixture"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "static-privacy: tracked fixture fails the scan"
+  else
+    bad "static-privacy: tracked fixture fails the scan"
+  fi
+  for category in private-name github-token github-pat gitlab-token \
+    cloud-key private-key credential-url authorization bearer; do
+    assert_mentions "static-privacy: fixture category $category" \
+      "$RUN_STDERR" "PRIVACY $category"
+  done
+  assert_mentions "static-privacy: fixture self-check" "$RUN_STDERR" \
+    "private-name-selfcheck: test/drafting-smoke.sh"
+
+  index=0
+  for value in "$synthetic" "$ghp" "$pat" "$glpat" "$cloud" "$header" "$url"; do
+    index=$((index + 1))
+    if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$value"; then
+      bad "static-privacy: fixture output hides value $index"
+    else
+      pass "static-privacy: fixture output hides value $index"
+    fi
+  done
+  for value in 'private name:' 'github token:' 'key header:' 'credential url:' \
+    "$auth_word:"; do
+    if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$value"; then
+      bad "static-privacy: fixture output hides matching line content"
+    else
+      pass "static-privacy: fixture output hides matching line content"
+    fi
+  done
+
+  # An untracked mode-600 out-of-band file lets the clean worktree pass.
+  real_value="drafting-$(printf 'outofband')-name"
+  real_file="$ROOT/real-name.txt"
+  printf '%s\n' "$real_value" >"$real_file"
+  chmod 600 "$real_file"
+  export DRAFTING_REAL_NAME_FILE="$real_file"
+  run_capture "$ROOT/real-clean.out" "$ROOT/real-clean.err" \
+    static_privacy_scan "$REPO"
+  assert_exit "static-privacy: mode-600 out-of-band file on the real worktree" 0
+  if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF 'SKIP real-name check'; then
+    bad "static-privacy: a supplied real name is not skipped"
+  else
+    pass "static-privacy: a supplied real name is not skipped"
+  fi
+
+  # The same out-of-band value in a tracked fixture fails, and the name stays
+  # out of the diagnostics.
+  leak="$ROOT/tracked-leak"
+  mkdir -p "$leak"
+  printf 'configured name: %s\n' "$real_value" >"$leak/config.txt"
+  git init -q "$leak"
+  git -C "$leak" add config.txt
+  run_capture "$ROOT/tracked-leak.out" "$ROOT/tracked-leak.err" \
+    static_privacy_scan "$leak"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "static-privacy: tracked fixture with the real name fails"
+  else
+    bad "static-privacy: tracked fixture with the real name fails"
+  fi
+  assert_mentions "static-privacy: tracked fixture with the real name" \
+    "$RUN_STDERR" "PRIVACY private-name: config.txt"
+  if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$real_value"; then
+    bad "static-privacy: real name stays out of the diagnostics"
+  else
+    pass "static-privacy: real name stays out of the diagnostics"
+  fi
+  unset DRAFTING_REAL_NAME_FILE
+
+  # The direct environment variable is accepted and detected too.
+  export DRAFTING_REAL_NAME="$synthetic"
+  run_capture "$ROOT/env-name.out" "$ROOT/env-name.err" \
+    static_privacy_scan "$fixture"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "static-privacy: environment real name fails a tracked leak"
+  else
+    bad "static-privacy: environment real name fails a tracked leak"
+  fi
+  unset DRAFTING_REAL_NAME
+
+  # A tracked name file is refused closed with exit 2 and no value in output.
+  chmod 600 "$leak/config.txt"
+  export DRAFTING_REAL_NAME_FILE="$leak/config.txt"
+  run_capture "$ROOT/tracked-name-file.out" "$ROOT/tracked-name-file.err" \
+    static_privacy_scan "$leak"
+  assert_exit "static-privacy: tracked name file is refused" 2
+  if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$real_value"; then
+    bad "static-privacy: tracked name file hides its value"
+  else
+    pass "static-privacy: tracked name file hides its value"
+  fi
+
+  # A wrong-mode untracked name file is refused closed with exit 2.
+  chmod 644 "$real_file"
+  export DRAFTING_REAL_NAME_FILE="$real_file"
+  run_capture "$ROOT/mode-name-file.out" "$ROOT/mode-name-file.err" \
+    static_privacy_scan "$REPO"
+  assert_exit "static-privacy: wrong-mode name file is refused" 2
+  if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$real_value"; then
+    bad "static-privacy: wrong-mode name file hides its value"
+  else
+    pass "static-privacy: wrong-mode name file hides its value"
+  fi
+  chmod 600 "$real_file"
+  unset DRAFTING_REAL_NAME_FILE
+
+  # Setting both sources is a usage error (exit 2), not a silent preference.
+  export DRAFTING_REAL_NAME="$synthetic"
+  export DRAFTING_REAL_NAME_FILE="$real_file"
+  run_capture "$ROOT/two-name-sources.out" "$ROOT/two-name-sources.err" \
+    static_privacy_scan "$REPO"
+  assert_exit "static-privacy: two real-name sources are refused" 2
+  unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
+}
+
 # With no arguments run every case; named arguments still select cases.
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
@@ -5955,7 +6252,7 @@ if [ "$#" -eq 0 ]; then
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
-    stale-stamp parallel-init detached
+    stale-stamp parallel-init detached static-privacy
 fi
 
 for requested in "$@"; do
@@ -5990,6 +6287,7 @@ for requested in "$@"; do
     stale-stamp) case_stale_stamp ;;
     parallel-init) case_parallel_init ;;
     detached) case_detached ;;
+    static-privacy) case_static_privacy ;;
     *)
       bad "unknown case '$requested'"
       ;;
