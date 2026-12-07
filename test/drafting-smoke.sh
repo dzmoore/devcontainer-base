@@ -1542,6 +1542,35 @@ EOF
   else
     bad "repo-visibility: private sends the selected token to gh"
   fi
+  if grep -qF '<--hostname> <github.com>' "$log"; then
+    pass "repo-visibility: private pins gh api to the github.com host"
+  else
+    bad "repo-visibility: private pins gh api to the github.com host"
+  fi
+
+  # GitHub Enterprise pair: the request is pinned to the GHE host.
+  : >"$log"
+  run_capture "$ROOT/ghe.out" "$ROOT/ghe.err" \
+    "${base[@]}" FAKE_VIS=private \
+    GITHUB_SERVER_URL=https://ghe.example.com \
+    GITHUB_API_URL=https://ghe.example.com \
+    "$helper" visibility octo/private-repo
+  if [ "$RUN_STATUS" -eq 0 ]; then
+    pass "repo-visibility: GHE private exits 0"
+  else
+    bad "repo-visibility: GHE private exits 0 (got $RUN_STATUS)"
+  fi
+  if [ "$RUN_STDOUT" = "private" ]; then
+    pass "repo-visibility: GHE private prints exactly private"
+  else
+    bad "repo-visibility: GHE private prints exactly private (got '$RUN_STDOUT')"
+  fi
+  check_clean "GHE private" "$ROOT/ghe.out" "$ROOT/ghe.err"
+  if grep -qF '<--hostname> <ghe.example.com>' "$log"; then
+    pass "repo-visibility: GHE private pins gh api to the GHE host"
+  else
+    bad "repo-visibility: GHE private pins gh api to the GHE host"
+  fi
 
   # Public: stdout public and exit 3.
   : >"$log"

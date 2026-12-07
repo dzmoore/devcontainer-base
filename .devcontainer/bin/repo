@@ -224,7 +224,7 @@ cmd_visibility() {
   select_auth --soft
   response_file="$(mktemp "${TMPDIR:-/tmp}/repo-visibility.XXXXXX")"
   set +e
-  error="$(gh_run api "repos/$slug" 2>&1 >"$response_file")"
+  error="$(gh_run api --hostname "$server_host" "repos/$slug" 2>&1 >"$response_file")"
   api_status=$?
   set -e
   response="$(cat "$response_file")"
