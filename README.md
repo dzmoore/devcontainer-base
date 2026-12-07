@@ -385,25 +385,25 @@ change, run `openspec update` to refresh the generated skills in
 
 A drafting repository holds docs, specs, changes, issues, and ledger evidence for work that stays private. `.devcontainer/bin/drafting` resolves the source, reports the OpenSpec store that holds the drafts, and creates or repairs the local fallback. Its six commands are `init`, `use-local`, `status`, `path`, `ensure`, and `check`.
 
-The base is store-optional. It keeps its own `openspec/` root for control-plane specs and changes, and it adds no `store:` line to `openspec/config.yaml`. A drafting repository is a separate OpenSpec store: an `openspec/` root plus a committed `.openspec-store/store.yaml` with `version: 1` and the store ID. The machine registration that maps the ID to a path lives outside the repository, in the OpenSpec store registry, and is never committed. A fresh clone therefore carries the store metadata but no registration; `drafting status` reports it as unregistered and `drafting ensure` registers it.
+The base is store-optional. It keeps its own `openspec/` root for control-plane specs and changes, and carries no `store:` line in `openspec/config.yaml`. A drafting repository is a separate OpenSpec store: an `openspec/` root plus a committed `.openspec-store/store.yaml` with `version: 1` and the store ID. The machine registration that maps the ID to a path lives outside the repository, in the OpenSpec store registry, and is never committed. A fresh clone therefore carries the store metadata but no registration; `drafting status` reports it as unregistered and `drafting ensure` registers it.
 
 | Command | Purpose |
 | --- | --- |
 | `drafting init --repo <owner>/<name>` | Clone a private drafting repository, verify and register its store, and write the config |
 | `drafting init --local <path>` | Register an existing local OpenSpec store; add `--init-store` to create the root in an empty directory |
 | `drafting use-local` | Create and register the `.drafting/` fallback store, then write the config |
-| `drafting status` | Report the source, mode, root, store ID, registration, doctor state, and layout; `--json` prints one object |
-| `drafting path` | Print one path or the store ID and nothing else |
+| `drafting status` | Report the source, mode, root, label, visibility, store ID, registration, doctor state, and layout; `--json` prints one object |
+| `drafting path` | Print one path or the store ID on stdout; warnings go to stderr |
 | `drafting ensure` | Clone a missing remote, register or repair the store, and create the layout directories |
 | `drafting check` | Print `OK`, `WARN`, and `FAIL` lines; `--strict` turns a warning into exit 1 and `--verify` rechecks remote visibility |
 
-The config is `.devcontainer/drafting.example.json` as a tracked placeholder example. Copy it to `.devcontainer/drafting.json`, which is untracked, mode 600, and git-ignored. The example names `<owner>/<name>` and a placeholder store ID only.
+The tracked example is `.devcontainer/drafting.example.json`, which names `<owner>/<name>` and a placeholder store ID only. Copy it to `.devcontainer/drafting.json`, replace the placeholders, and run `chmod 600 .devcontainer/drafting.json`; the real file is untracked and git-ignored. `drafting init` and `drafting use-local` write that file themselves with mode 600.
 
 #### Store routing and lifecycle
 
 `drafting path --store` prints the store ID. `drafting path --docs`, `--specs`, `--changes`, `--issues`, and `--ledger` print the layout paths under the drafting root. These reads never clone, register, or create anything. Together they are the read-only seam that agents call instead of hardcoding a private path.
 
-Drafting changes route through the store. Run `openspec new change <name> --store <id>`, then `openspec status --change <name> --store <id>`, `openspec validate <name> --store <id>`, and `openspec archive <name> --store <id>`. The helper prints the ID and does not wrap the OpenSpec commands. Get the ID from `drafting path --store` and pass it as `--store="$id"` so the ID stays one argument.
+Drafting changes route through the store. Run `openspec new change <name> --store <id>`, then `openspec status --change <name> --store <id>`, `openspec validate <name> --store <id>`, and `openspec archive <name> --store <id>`. Read the ID from `drafting path --store` and pass it as `--store="$id"` so the ID stays one argument; the helper does not wrap the OpenSpec commands.
 
 The store lifecycle commands are `openspec store setup <id> --path <path> --no-init-git` for a new store, `openspec store register <path> --id <id> --yes` for an existing root, and `openspec store doctor <id>` for health. `drafting ensure` runs the right one as needed.
 
@@ -413,13 +413,13 @@ The store lifecycle commands are `openspec store setup <id> --path <path> --no-i
 
 `drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--init-store` to create an OpenSpec root in an empty directory. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
 
-When no source is configured, the helper uses `<project>/.drafting`. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
+When no source is configured, the helper uses `<project>/.drafting`. The helper derives the project root from its own resolved path, not the current directory, so `.drafting/` stays at the root of the checkout that owns the helper. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
 
-`references: [<id>]` in `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement, and the base config keeps no `store:` line.
+`references: [<id>]` in `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement.
 
-OpenSpec 2.1.1 pins stores, which remain beta. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
+Stores are beta in OpenSpec 2.1.1, the version the base pins. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
 
-The Beads pilot is out of scope for this base: it adds no `bd` command, `.beads/` directory, or Dolt configuration.
+The Beads pilot is out of scope for this base, which provides no `bd` command, `.beads/` directory, or Dolt configuration.
 
 Public files carry no private repository name, token, or credential-bearing URL. Use `<owner>/<name>` placeholders in examples.
 
