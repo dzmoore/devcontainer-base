@@ -2030,6 +2030,15 @@ do_path() {
       ;;
   esac
 
+  # Local-only and fallback sources warn about their privacy status for every
+  # path form, including --store. This runs before the store early return.
+  if [ "$D_MODE" = "fallback" ]; then
+    warn_local_fallback "$D_ROOT"
+  elif [ "$D_MODE" = "local" ]; then
+    printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
+      "$D_ROOT" | redact_text >&2
+  fi
+
   if [ "$want" = "store" ]; then
     if [ -z "$D_STORE" ]; then
       die_config "no store ID is configured for the drafting source"
@@ -2041,12 +2050,6 @@ do_path() {
   if [ ! -d "$D_ROOT" ]; then
     printf 'drafting: drafting root %s is unavailable\n' "$D_ROOT" | redact_text >&2
     exit 4
-  fi
-  if [ "$D_MODE" = "fallback" ]; then
-    warn_local_fallback "$D_ROOT"
-  elif [ "$D_MODE" = "local" ]; then
-    printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
-      "$D_ROOT" | redact_text >&2
   fi
 
   local value

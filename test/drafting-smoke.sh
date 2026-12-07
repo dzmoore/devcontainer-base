@@ -3283,10 +3283,16 @@ JSON
   else
     bad "store-path: --store prints only the store ID (got '$RUN_STDOUT')"
   fi
-  if [ -z "$RUN_STDERR" ]; then
-    pass "store-path: --store writes nothing to stderr"
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'local-only' &&
+    printf '%s\n' "$RUN_STDERR" | grep -qi 'privacy is not verified'; then
+    pass "store-path: --store warns local-only and privacy is not verified"
   else
-    bad "store-path: --store writes nothing to stderr (got '$RUN_STDERR')"
+    bad "store-path: --store warns local-only and privacy is not verified"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'unbacked\|unsynced'; then
+    bad "store-path: --store keeps the fallback unbacked/unsynced text off a local config"
+  else
+    pass "store-path: --store keeps the fallback unbacked/unsynced text off a local config"
   fi
   run_capture "$ROOT/specs.out" "$ROOT/specs.err" "$helper" path --specs
   if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root/control/specs")" ]; then
@@ -3370,6 +3376,39 @@ JSON
     pass "store-path: path creates no store registry of its own"
   else
     bad "store-path: path leaves the store registry unchanged"
+  fi
+
+  # A fallback source (a local config pointing at .drafting) also warns from
+  # --store, with the unbacked/unsynced wording.
+  mkdir -p "$PROJECT/.drafting"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$PROJECT/.drafting",
+  "store": "fallback-store-id"
+}
+JSON
+  run_capture "$ROOT/fallback-store.out" "$ROOT/fallback-store.err" \
+    "$helper" path --store
+  assert_exit "store-path: fallback --store" 0
+  if [ "$RUN_STDOUT" = "fallback-store-id" ]; then
+    pass "store-path: fallback --store prints the store ID"
+  else
+    bad "store-path: fallback --store prints the store ID (got '$RUN_STDOUT')"
+  fi
+  local word
+  for word in local-only unbacked unsynced; do
+    if printf '%s\n' "$RUN_STDERR" | grep -qi -- "$word"; then
+      pass "store-path: fallback --store warning mentions $word"
+    else
+      bad "store-path: fallback --store warning mentions $word"
+    fi
+  done
+  if printf '%s\n' "$RUN_STDOUT" | grep -qi 'unbacked\|unsynced\|local-only'; then
+    bad "store-path: fallback --store keeps the warning off stdout"
+  else
+    pass "store-path: fallback --store keeps the warning off stdout"
   fi
 
   # A missing store ID is exit 2, not a path.
