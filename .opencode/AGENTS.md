@@ -116,6 +116,27 @@ deny in every non-research agent, including the host copy of that agent.
   proposal, delta specs, design, and tasks.
 - Living specs: `<repo>/openspec/specs/`, updated when a change is archived.
 
+## Drafting repositories
+
+A drafting repository is an OpenSpec store. Resolve its root and store ID with
+`drafting path`; never hardcode a private repository name or path.
+
+- The base is **store-optional**: it keeps its own `openspec/` root for
+  control-plane specs and has no `store:` line.
+- Drafting changes use `--store` with the ID from `drafting path --store` on
+  `openspec new change`, `openspec status`, `openspec validate`, and
+  `openspec archive`.
+- Control-plane changes use the base `openspec/` and no `--store`.
+- `references:` in `openspec/config.yaml` stays optional and read-only.
+- The `.drafting/` fallback is local-only, unbacked, and unsynced; surface that
+  warning to the user.
+- Use `openspec store setup`, `openspec store register`, and
+  `openspec store doctor` for the store lifecycle. The machine registry is
+  never committed.
+- Public files carry no private repository name, token, or credential-bearing
+  URL.
+- The Beads pilot is out of scope: no `bd`, `.beads/`, or Dolt configuration.
+
 ## Copy-writer boundaries
 
 `copy-writer` owns finished prose and Excalidraw diagrams. It may edit Markdown,
