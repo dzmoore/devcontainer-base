@@ -6195,6 +6195,9 @@ case_static_privacy() {
   new_isolated_root
   local synthetic ghp pat glpat cloud begin header auth_word url
   local fixture leak real_file real_value category value index
+  local saved_real_name="${DRAFTING_REAL_NAME:-}"
+  local saved_real_name_file="${DRAFTING_REAL_NAME_FILE:-}"
+  local operator_name=""
 
   synthetic="drafting-$(printf 'synthetic')-sentinel"
   ghp="ghp_$(printf 'a%.0s' $(seq 1 24))"
@@ -6207,12 +6210,30 @@ case_static_privacy() {
   url="$(credential_url user "$(printf 'q%.0s' $(seq 1 12))" example.invalid repo.git)"
 
   # With no out-of-band name the real worktree passes and the skip is visible.
-  unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
-  run_capture "$ROOT/worktree.out" "$ROOT/worktree.err" \
+  # The demonstration runs in a subshell so it cannot consume the operator's
+  # out-of-band name that the documented invocation supplies.
+  if (
+    unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
     static_privacy_scan "$REPO"
+  ) >"$ROOT/worktree.out" 2>"$ROOT/worktree.err"; then
+    RUN_STATUS=0
+  else
+    RUN_STATUS=$?
+  fi
+  RUN_STDOUT="$(cat "$ROOT/worktree.out")"
+  RUN_STDERR="$(cat "$ROOT/worktree.err")"
   assert_exit "static-privacy: real worktree without a real name" 0
   assert_mentions "static-privacy: real worktree without a real name" \
     "$RUN_STDOUT" "SKIP real-name check"
+
+  # The no-name demonstration must not consume an operator-supplied name; the
+  # documented invocation relies on it for the final real-worktree scan.
+  if [ "${DRAFTING_REAL_NAME:-}" = "$saved_real_name" ] &&
+    [ "${DRAFTING_REAL_NAME_FILE:-}" = "$saved_real_name_file" ]; then
+    pass "static-privacy: no-name demonstration preserves the operator environment"
+  else
+    bad "static-privacy: no-name demonstration preserves the operator environment"
+  fi
 
   # A disposable tracked fixture carries the synthetic name, the self-check
   # target, and one value per shape category.
@@ -6351,6 +6372,42 @@ case_static_privacy() {
     static_privacy_scan "$REPO"
   assert_exit "static-privacy: two real-name sources are refused" 2
   unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
+
+  # The documented invocation supplies the real name out of band
+  # (DRAFTING_REAL_NAME or DRAFTING_REAL_NAME_FILE). After the fixture cases, the
+  # scan must still run against the real worktree with that name and not skip it.
+  if [ -n "$saved_real_name" ] || [ -n "$saved_real_name_file" ]; then
+    export DRAFTING_REAL_NAME="$saved_real_name"
+    export DRAFTING_REAL_NAME_FILE="$saved_real_name_file"
+    run_capture "$ROOT/operator-scan.out" "$ROOT/operator-scan.err" \
+      static_privacy_scan "$REPO"
+    assert_exit "static-privacy: operator real name scans the real worktree" 0
+    if printf '%s\n' "$RUN_STDOUT" | grep -qF 'SKIP real-name check'; then
+      bad "static-privacy: operator real name is not skipped"
+    else
+      pass "static-privacy: operator real name is not skipped"
+    fi
+
+    # Read the operator's value only to prove it is never echoed. It is never
+    # printed, including by the failure labels below.
+    operator_name="$saved_real_name"
+    if [ -z "$operator_name" ] && [ -f "$saved_real_name_file" ] &&
+      [ -r "$saved_real_name_file" ]; then
+      IFS= read -r operator_name <"$saved_real_name_file" || true
+      operator_name="${operator_name%$'\r'}"
+    fi
+    if [ -n "$operator_name" ] &&
+      printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qF -- "$operator_name"; then
+      bad "static-privacy: operator real name stays out of the diagnostics"
+    else
+      pass "static-privacy: operator real name stays out of the diagnostics"
+    fi
+    if printf '%s\n' "$RUN_STDOUT$RUN_STDERR" | grep -qE '^PRIVACY [a-z-]+: '; then
+      bad "static-privacy: operator real name scan hides matching content"
+    else
+      pass "static-privacy: operator real name scan hides matching content"
+    fi
+  fi
 }
 
 # With no arguments run every case; named arguments still select cases.
