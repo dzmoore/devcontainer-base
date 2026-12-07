@@ -59,10 +59,20 @@ make_project_fixture() {
   fi
 }
 
+# Create a disposable Git project with the real host-init.sh and .gitignore.
+make_host_init_project() {
+  PROJECT="$ROOT/project"
+  mkdir -p "$PROJECT/.devcontainer" "$PROJECT/sub"
+  cp "$REPO/.devcontainer/host-init.sh" "$PROJECT/.devcontainer/host-init.sh"
+  cp "$REPO/.gitignore" "$PROJECT/.gitignore"
+  git init -q "$PROJECT"
+  git init -q --bare "$ROOT/remote.git"
+  git -C "$PROJECT" remote add origin "$ROOT/remote.git"
+}
+
 # Create a disposable Git project that carries the drafting ignore patterns and
 # a copy of the helper. Config cases write ignored, mode-600 files under it.
-make_config_fixture() {
-  PROJECT="$ROOT/project"
+make_config_fixture() {  PROJECT="$ROOT/project"
   mkdir -p "$PROJECT/.devcontainer/bin" "$PROJECT/.devcontainer/configs"
   HELPER="$PROJECT/.devcontainer/bin/drafting"
   if [ ! -f "$REPO/.devcontainer/bin/drafting" ]; then
@@ -774,8 +784,6 @@ case_fallback_path() {
 
 case_fallback_ignore() {
   new_isolated_root
-  PROJECT="$ROOT/project"
-  mkdir -p "$PROJECT/.devcontainer" "$PROJECT/sub"
   if [ ! -f "$REPO/.devcontainer/host-init.sh" ]; then
     bad "fallback-ignore: .devcontainer/host-init.sh exists"
     return 0
@@ -784,11 +792,7 @@ case_fallback_ignore() {
     bad "fallback-ignore: .gitignore exists"
     return 0
   fi
-  cp "$REPO/.devcontainer/host-init.sh" "$PROJECT/.devcontainer/host-init.sh"
-  cp "$REPO/.gitignore" "$PROJECT/.gitignore"
-  git init -q "$PROJECT"
-  git init -q --bare "$ROOT/remote.git"
-  git -C "$PROJECT" remote add origin "$ROOT/remote.git"
+  make_host_init_project
 
   # Run host-init twice, once from the project root and once from a
   # subdirectory, to prove path resolution and idempotency.
@@ -872,6 +876,72 @@ case_fallback_ignore() {
       bad "fallback-ignore: '$ignored' is ignored from a subdirectory"
     fi
   done
+
+  # A pre-existing symlink must be left untouched: host-init must not follow it
+  # and chmod an outside target, and must not abort.
+  new_isolated_root
+  make_host_init_project
+  local outside="$ROOT/outside"
+  mkdir -p "$outside"
+  chmod 755 "$outside"
+  ln -s "$outside" "$PROJECT/.drafting"
+  run_capture "$ROOT/symlink.out" "$ROOT/symlink.err" \
+    bash -c 'cd -- "$1" && shift && exec "$@"' _ \
+    "$PROJECT" bash .devcontainer/host-init.sh
+  assert_exit "fallback-ignore: symlink .drafting does not abort host-init" 0
+  assert_mentions "fallback-ignore: symlink .drafting" "$RUN_STDERR" "symlink"
+  if [ -L "$PROJECT/.drafting" ]; then
+    pass "fallback-ignore: symlink .drafting is left in place"
+  else
+    bad "fallback-ignore: symlink .drafting is left in place"
+  fi
+  if [ "$(readlink "$PROJECT/.drafting" 2>/dev/null || true)" = "$outside" ]; then
+    pass "fallback-ignore: symlink .drafting still points at the outside target"
+  else
+    bad "fallback-ignore: symlink .drafting still points at the outside target"
+  fi
+  if [ "$(stat -c '%a' "$outside" 2>/dev/null || true)" = "755" ]; then
+    pass "fallback-ignore: symlink target keeps mode 755"
+  else
+    bad "fallback-ignore: symlink target keeps mode 755 (got $(stat -c '%a' "$outside" 2>/dev/null || true))"
+  fi
+  local symlink_exclude
+  symlink_exclude="$(git -C "$PROJECT" rev-parse --git-path info/exclude)"
+  case "$symlink_exclude" in
+    /*) ;;
+    *) symlink_exclude="$PROJECT/$symlink_exclude" ;;
+  esac
+  if grep -qxF '.drafting/' "$symlink_exclude"; then
+    pass "fallback-ignore: symlink .drafting still adds the ignore rules"
+  else
+    bad "fallback-ignore: symlink .drafting still adds the ignore rules"
+  fi
+
+  # A regular file at .drafting must be left untouched and must not abort.
+  new_isolated_root
+  make_host_init_project
+  printf 'keep\n' >"$PROJECT/.drafting"
+  chmod 644 "$PROJECT/.drafting"
+  run_capture "$ROOT/file.out" "$ROOT/file.err" \
+    bash -c 'cd -- "$1" && shift && exec "$@"' _ \
+    "$PROJECT" bash .devcontainer/host-init.sh
+  assert_exit "fallback-ignore: file .drafting does not abort host-init" 0
+  assert_mentions "fallback-ignore: file .drafting" "$RUN_STDERR" "not a directory"
+  if [ -f "$PROJECT/.drafting" ] && [ ! -d "$PROJECT/.drafting" ]; then
+    pass "fallback-ignore: file .drafting is left in place"
+  else
+    bad "fallback-ignore: file .drafting is left in place"
+  fi
+  if [ "$(stat -c '%a' "$PROJECT/.drafting" 2>/dev/null || true)" = "644" ]; then
+    pass "fallback-ignore: file .drafting keeps mode 644"
+  else
+    bad "fallback-ignore: file .drafting keeps mode 644 (got $(stat -c '%a' "$PROJECT/.drafting" 2>/dev/null || true))"
+  fi
+  if [ "$(cat "$PROJECT/.drafting" 2>/dev/null || true)" = "keep" ]; then
+    pass "fallback-ignore: file .drafting keeps its content"
+  else
+    bad "fallback-ignore: file .drafting keeps its content"
+  fi
 }
 
 case_store_capability() {

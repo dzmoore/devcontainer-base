@@ -15,9 +15,27 @@ chmod 700 "$HOST_CONFIG_DIR" "$HOST_CONFIG_DIR/secrets"
 
 # The local drafting fallback is an empty, private store root. A later
 # `drafting use-local` or `drafting ensure` materializes the store; host-init
-# only guarantees the directory exists with mode 700.
-mkdir -p "$project_root/.drafting"
-chmod 700 "$project_root/.drafting"
+# only guarantees the directory exists with mode 700. Never follow a
+# pre-existing symlink or replace a non-directory entry: either would touch
+# something outside the project or destroy user data.
+drafting_fallback="$project_root/.drafting"
+if [ -L "$drafting_fallback" ]; then
+  printf 'host-init: warning: %s is a symlink; leaving it untouched\n' \
+    "$drafting_fallback" >&2
+elif [ -e "$drafting_fallback" ] && [ ! -d "$drafting_fallback" ]; then
+  printf 'host-init: warning: %s exists and is not a directory; leaving it untouched\n' \
+    "$drafting_fallback" >&2
+elif [ -d "$drafting_fallback" ]; then
+  if ! chmod 700 -- "$drafting_fallback" 2>/dev/null; then
+    printf 'host-init: warning: could not set mode 700 on %s\n' \
+      "$drafting_fallback" >&2
+  fi
+else
+  if ! mkdir -m 700 -- "$drafting_fallback"; then
+    printf 'host-init: warning: could not create %s\n' \
+      "$drafting_fallback" >&2
+  fi
+fi
 
 umask 022
 mkdir -p "$project_root/repos"
