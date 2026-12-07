@@ -202,12 +202,15 @@ fi
 
 # host-init.sh creates the local drafting fallback as an empty directory. Repair
 # an existing directory to mode 700, but never follow a symlink: chmod would
-# change the target, which may be a user file or a separate store. Do not create
-# .drafting here; host-init.sh and `drafting use-local` own that.
+# change the target, which may be a user file or a separate store. The repair is
+# best-effort so a host-owned bind mount cannot abort container setup. Do not
+# create .drafting here; host-init.sh and `drafting use-local` own that.
 if [ -L /workspace/.drafting ]; then
   echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
 elif [ -d /workspace/.drafting ]; then
-  chmod 700 /workspace/.drafting
+  if ! chmod 700 /workspace/.drafting 2>/dev/null; then
+    echo "WARNING: could not set mode 700 on /workspace/.drafting; leaving it unchanged" >&2
+  fi
 fi
 
 # --- openspec ---

@@ -1351,6 +1351,12 @@ if fallback_block is not None:
           'post-create.sh must not chmod a symlinked /workspace/.drafting')
     check('chmod 700 /workspace/.drafting' in fallback_block.group('real_dir'),
           'post-create.sh must chmod a real /workspace/.drafting to mode 700')
+    check('if ! chmod 700 /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
+          'post-create.sh must treat the fallback chmod as best-effort')
+    check('WARNING: could not set mode 700 on /workspace/.drafting' in fallback_block.group('real_dir'),
+          'post-create.sh must warn when the fallback chmod fails')
+    check('>&2' in fallback_block.group('real_dir'),
+          'post-create.sh must warn on stderr when the fallback chmod fails')
 
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
