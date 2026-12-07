@@ -118,14 +118,14 @@ deny in every non-research agent, including the host copy of that agent.
 
 ## Drafting repositories
 
-A drafting repository is an OpenSpec store. Resolve its root and store ID with
-`drafting path`; never hardcode a private repository name or path.
+A drafting repository is an OpenSpec store. Resolve its root with
+`drafting path` and its store ID with `drafting path --store`; never hardcode
+a private repository name or path.
 
-- The base is **store-optional**: it keeps its own `openspec/` root for
-  control-plane specs and has no `store:` line.
-- Drafting changes use `--store` with the ID from `drafting path --store` on
-  `openspec new change`, `openspec status`, `openspec validate`, and
-  `openspec archive`.
+- The base is store-optional: it keeps its own `openspec/` root for
+  control-plane specs and has no `store:` line in `openspec/config.yaml`.
+- Drafting changes pass `--store <id>` to `openspec new change`,
+  `openspec status`, `openspec validate`, and `openspec archive`.
 - Control-plane changes use the base `openspec/` and no `--store`.
 - `references:` in `openspec/config.yaml` stays optional and read-only.
 - The `.drafting/` fallback is local-only, unbacked, and unsynced; surface that
@@ -135,7 +135,8 @@ A drafting repository is an OpenSpec store. Resolve its root and store ID with
   never committed.
 - Public files carry no private repository name, token, or credential-bearing
   URL.
-- The Beads pilot is out of scope: no `bd`, `.beads/`, or Dolt configuration.
+- The Beads pilot is out of scope for this base: no `bd`, `.beads/`, or Dolt
+  configuration.
 
 ## Copy-writer boundaries
 
