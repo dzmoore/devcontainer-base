@@ -194,6 +194,22 @@ if [ -x "$src" ]; then
   ln -sfn "$src" "$HOME/.local/bin/repo"
 fi
 
+echo "Installing drafting helper command..."
+src="/workspace/.devcontainer/bin/drafting"
+if [ -x "$src" ]; then
+  ln -sfn "$src" "$HOME/.local/bin/drafting"
+fi
+
+# host-init.sh creates the local drafting fallback as an empty directory. Repair
+# an existing directory to mode 700, but never follow a symlink: chmod would
+# change the target, which may be a user file or a separate store. Do not create
+# .drafting here; host-init.sh and `drafting use-local` own that.
+if [ -L /workspace/.drafting ]; then
+  echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
+elif [ -d /workspace/.drafting ]; then
+  chmod 700 /workspace/.drafting
+fi
+
 # --- openspec ---
 # The CLI is installed from the standalone release in the Dockerfile, so it does
 # not depend on Node and post-create does not install it. Verify the exact
