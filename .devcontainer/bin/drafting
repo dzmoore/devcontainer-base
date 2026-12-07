@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Drafting helper. Resolves a private drafting repository, an explicit local
-# path, or the local .drafting fallback. This change implements the CLI
-# contract, project-root resolution, the fallback path, the OpenSpec 2.1.1
-# capability check, safe store registry helpers, layered config resolution, and
-# the local/fallback writers (`init --local` and `use-local`); remote writers
-# land in later changes.
+# path, or the local .drafting fallback, routes drafts through a registered
+# OpenSpec store, and provides the init, use-local, status, path, ensure, and
+# check commands.
 set -euo pipefail
 
 # Resolve the project root from the helper's real location, never the current
@@ -767,7 +765,7 @@ resolve_drafting() {
     fi
   fi
 
-  local cfg_version="" cfg_mode="" cfg_repo="" cfg_path="" cfg_store=""
+  local cfg_mode="" cfg_repo="" cfg_path="" cfg_store=""
   local cfg_openspec_root="openspec"
   local cfg_docs="docs" cfg_specs="openspec/specs"
   local cfg_changes="openspec/changes" cfg_issues="issues" cfg_ledger="ledger"
@@ -790,7 +788,6 @@ resolve_drafting() {
     if [ "${#cfg[@]}" -ne 13 ]; then
       die_config "invalid config $config_path: unexpected field count"
     fi
-    cfg_version="${cfg[0]}"
     cfg_mode="${cfg[1]}"
     cfg_repo="${cfg[2]}"
     cfg_path="${cfg[3]}"

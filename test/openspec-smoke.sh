@@ -132,8 +132,9 @@ else
   done
 fi
 
-# 4b. The drafting change carries all five artifacts while active; after archive
-#     its three delta specs live on as living specs.
+# 4b. The drafting change carries six artifacts while active (proposal, design,
+#     tasks, and three delta specs); after archive its three delta specs live on
+#     as living specs.
 drafting_change_name="add-drafting-repository"
 drafting_active_dir="openspec/changes/$drafting_change_name"
 drafting_archived_dir="$(find openspec/changes/archive -mindepth 1 -maxdepth 1 -type d \
