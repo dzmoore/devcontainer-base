@@ -2016,6 +2016,20 @@ do_path() {
 
   resolve_drafting
 
+  # A stale or unparsable stamp warns without changing the printed value or the
+  # exit status; a missing stamp is expected for local-only sources. This runs
+  # before the --store return so every path form warns.
+  case "$(stamp_state "$D_VERIFIED_AT")" in
+    stale)
+      printf 'drafting: warning: verified_at is stale (older than seven days)\n' |
+        redact_text >&2
+      ;;
+    unreadable)
+      printf 'drafting: warning: verified_at could not be parsed\n' |
+        redact_text >&2
+      ;;
+  esac
+
   if [ "$want" = "store" ]; then
     if [ -z "$D_STORE" ]; then
       die_config "no store ID is configured for the drafting source"
@@ -2034,19 +2048,6 @@ do_path() {
     printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
       "$D_ROOT" | redact_text >&2
   fi
-
-  # A stale or unparsable stamp warns without changing the printed value or the
-  # exit status; a missing stamp is expected for local-only sources.
-  case "$(stamp_state "$D_VERIFIED_AT")" in
-    stale)
-      printf 'drafting: warning: verified_at is stale (older than seven days)\n' |
-        redact_text >&2
-      ;;
-    unreadable)
-      printf 'drafting: warning: verified_at could not be parsed\n' |
-        redact_text >&2
-      ;;
-  esac
 
   local value
   if [ "$want" = "root" ]; then
@@ -2082,7 +2083,7 @@ do_status() {
 
   local label present active registration doctor exit_code=0 detached=false
   local -a warnings=()
-  local name path stamp
+  local name path
 
   # The label describes the resolved visibility, not just the mode. A remote
   # config is only labelled private when its verified visibility is private;

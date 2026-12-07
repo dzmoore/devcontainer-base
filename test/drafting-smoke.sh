@@ -5608,6 +5608,18 @@ JSON
   assert_mentions "stale-stamp: path warning names verified_at" "$RUN_STDERR" \
     "verified_at"
 
+  # path --store prints the store ID and still warns about the stale stamp.
+  run_capture "$ROOT/stale-path-store.out" "$ROOT/stale-path-store.err" \
+    "$helper" path --store
+  assert_exit "stale-stamp: path --store" 0
+  if [ "$RUN_STDOUT" = "stale-id" ]; then
+    pass "stale-stamp: path --store still prints the store ID"
+  else
+    bad "stale-stamp: path --store still prints the store ID (got '$RUN_STDOUT')"
+  fi
+  assert_mentions "stale-stamp: path --store warning" "$RUN_STDERR" \
+    "seven days"
+
   # status reports a warning and exits 0; JSON carries the same warning.
   run_capture "$ROOT/stale-status.out" "$ROOT/stale-status.err" "$helper" status
   assert_exit "stale-stamp: status" 0
