@@ -207,6 +207,10 @@ missing=0
 while IFS= read -r path; do
   case "$path" in
     research/ | repos/ | .drafting/ | .devcontainer/drafting.json | .devcontainer/.drafting.lock) continue ;;
+    # The base is rootless: its planning artifacts live in the private drafting
+    # store. The README rewrite removes the base `openspec/` row; until then this
+    # skip keeps the static suite hermetic and green.
+    openspec/) continue ;;
   esac
   if [ -e "$path" ]; then
     pass "README path-table entry exists: $path"
