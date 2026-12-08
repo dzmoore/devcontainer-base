@@ -250,6 +250,18 @@ make_remote_store_fixture() {
   publish_remote_fixture "$slug" "$work"
 }
 
+# An existing nested OpenSpec store inside a Git fixture, left unregistered so
+# ensure must register the nested root rather than the clone root.
+make_remote_nested_store_fixture() {
+  local slug="$1" id="$2" store_path="$3" work
+  work="$(fixture_work_dir "$slug")"
+  mkdir -p "$work"
+  openspec store setup "$id" --path "$work/$store_path" --no-init-git --json >/dev/null
+  openspec store unregister "$id" --json >/dev/null 2>&1 || true
+  printf 'fixture\n' >"$work/README.md"
+  publish_remote_fixture "$slug" "$work"
+}
+
 # A Git fixture with an OpenSpec root and hand-written metadata. Used for an ID
 # that another registry entry already holds and for version/ID validation.
 make_remote_metadata_fixture() {
@@ -3297,6 +3309,215 @@ case_multi_store_init() {
   else
     bad "multi-store-init: symlinked --store-path writes no config"
   fi
+}
+
+case_multi_store_ensure() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "multi-store-ensure: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local registry="$XDG_DATA_HOME/openspec/stores/registry.yaml"
+  local clone_root store_root config_before registry_before tree_before tree_after
+
+  # A clone with a healthy nested store is preflighted, registered at the store
+  # root, and given the layout only there. A second run changes nothing.
+  make_remote_nested_store_fixture acme/ensure-nested ensure-nested-id stores/a
+  clone_root="$(clone_remote_fixture acme/ensure-nested)"
+  store_root="$(realpath -m -- "$clone_root/stores/a")"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-nested",
+  "path": "$clone_root",
+  "store": "ensure-nested-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/ensure-nested.out" "$ROOT/ensure-nested.err" "$helper" ensure
+  assert_exit "multi-store-ensure: healthy nested store" 0
+  if [ "$RUN_STDOUT" = "$clone_root" ]; then
+    pass "multi-store-ensure: prints the drafting root"
+  else
+    bad "multi-store-ensure: prints the drafting root (got '$RUN_STDOUT')"
+  fi
+  local dir
+  for dir in docs openspec/specs openspec/changes issues ledger; do
+    if [ -d "$store_root/$dir" ]; then
+      pass "multi-store-ensure: creates nested $dir"
+    else
+      bad "multi-store-ensure: creates nested $dir"
+    fi
+  done
+  for dir in docs issues ledger openspec; do
+    if [ ! -e "$clone_root/$dir" ]; then
+      pass "multi-store-ensure: container root has no $dir"
+    else
+      bad "multi-store-ensure: container root has no $dir"
+    fi
+  done
+  assert_registered_root "multi-store-ensure: nested registration" \
+    ensure-nested-id "$store_root"
+  if doctor_healthy ensure-nested-id; then
+    pass "multi-store-ensure: nested store doctor is healthy"
+  else
+    bad "multi-store-ensure: nested store doctor is healthy"
+  fi
+  tree_before="$(find "$clone_root" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  run_capture "$ROOT/ensure-nested2.out" "$ROOT/ensure-nested2.err" \
+    "$helper" ensure
+  assert_exit "multi-store-ensure: second nested run is idempotent" 0
+  tree_after="$(find "$clone_root" -mindepth 1 -printf '%P\n' | sort | sha256sum)"
+  if [ "$tree_before" = "$tree_after" ]; then
+    pass "multi-store-ensure: second nested run creates nothing new"
+  else
+    bad "multi-store-ensure: second nested run creates nothing new"
+  fi
+
+  # A clone with only a root store and no stores/a exits 1 before registering or
+  # writing layout. The registry and config stay byte-identical.
+  make_remote_store_fixture acme/ensure-root-only missing-ensure-id
+  local root_only_root
+  root_only_root="$(clone_remote_fixture acme/ensure-root-only)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-root-only",
+  "path": "$root_only_root",
+  "store": "missing-ensure-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  run_capture "$ROOT/ensure-root-only.out" "$ROOT/ensure-root-only.err" \
+    "$helper" ensure
+  assert_exit "multi-store-ensure: missing nested store" 1
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "multi-store-ensure: missing nested store leaves config and registry"
+  else
+    bad "multi-store-ensure: missing nested store leaves config and registry"
+  fi
+  if [ ! -e "$root_only_root/stores/a" ] && [ ! -e "$root_only_root/docs" ] &&
+    [ ! -e "$root_only_root/issues" ] && [ ! -e "$root_only_root/ledger" ]; then
+    pass "multi-store-ensure: missing nested store writes no layout"
+  else
+    bad "multi-store-ensure: missing nested store writes no layout"
+  fi
+  assert_registration "multi-store-ensure: missing nested store is not registered" \
+    missing-ensure-id unregistered
+
+  # A non-empty non-store directory at the store root exits 1 and writes nothing.
+  make_remote_store_fixture acme/ensure-nonstore ensure-nonstore-id
+  local nonstore_root
+  nonstore_root="$(clone_remote_fixture acme/ensure-nonstore)"
+  mkdir -p "$nonstore_root/stores/a"
+  printf 'not a store\n' >"$nonstore_root/stores/a/keep.txt"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-nonstore",
+  "path": "$nonstore_root",
+  "store": "ensure-nonstore-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  run_capture "$ROOT/ensure-nonstore.out" "$ROOT/ensure-nonstore.err" \
+    "$helper" ensure
+  assert_exit "multi-store-ensure: non-store nested directory" 1
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "multi-store-ensure: non-store directory leaves config and registry"
+  else
+    bad "multi-store-ensure: non-store directory leaves config and registry"
+  fi
+  if [ "$(cat "$nonstore_root/stores/a/keep.txt" 2>/dev/null)" = "not a store" ] &&
+    [ ! -e "$nonstore_root/stores/a/docs" ] &&
+    [ ! -e "$nonstore_root/docs" ]; then
+    pass "multi-store-ensure: non-store directory keeps its data and writes no layout"
+  else
+    bad "multi-store-ensure: non-store directory keeps its data and writes no layout"
+  fi
+  assert_registration "multi-store-ensure: non-store directory is not registered" \
+    ensure-nonstore-id unregistered
+
+  # A config ID that disagrees with the nested metadata exits 2 and writes
+  # nothing.
+  make_remote_nested_store_fixture acme/ensure-mismatch meta-ensure-id stores/a
+  local mismatch_root
+  mismatch_root="$(clone_remote_fixture acme/ensure-mismatch)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-mismatch",
+  "path": "$mismatch_root",
+  "store": "other-ensure-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  run_capture "$ROOT/ensure-mismatch.out" "$ROOT/ensure-mismatch.err" \
+    "$helper" ensure
+  assert_exit "multi-store-ensure: config and metadata disagree" 2
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "multi-store-ensure: mismatch leaves config and registry"
+  else
+    bad "multi-store-ensure: mismatch leaves config and registry"
+  fi
+  if [ ! -e "$mismatch_root/stores/a/docs" ] &&
+    [ ! -e "$mismatch_root/docs" ]; then
+    pass "multi-store-ensure: mismatch writes no layout"
+  else
+    bad "multi-store-ensure: mismatch writes no layout"
+  fi
+  assert_registration "multi-store-ensure: mismatch is not registered" \
+    other-ensure-id unregistered
+
+  # The legacy "." path is unchanged: the clone root itself is registered and
+  # receives the layout.
+  make_remote_store_fixture acme/ensure-default default-ensure-id
+  local default_root
+  default_root="$(clone_remote_fixture acme/ensure-default)"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-default",
+  "path": "$default_root",
+  "store": "default-ensure-id",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/ensure-default.out" "$ROOT/ensure-default.err" "$helper" ensure
+  assert_exit "multi-store-ensure: default path" 0
+  if [ "$RUN_STDOUT" = "$default_root" ] && [ -d "$default_root/docs" ] &&
+    [ -d "$default_root/issues" ] && [ -d "$default_root/ledger" ]; then
+    pass "multi-store-ensure: default path registers and materializes the root"
+  else
+    bad "multi-store-ensure: default path registers and materializes the root"
+  fi
+  assert_registered_root "multi-store-ensure: default registration" \
+    default-ensure-id "$default_root"
 }
 
 case_local_mode() {
@@ -7273,7 +7494,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata multi-store-init local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata multi-store-init multi-store-ensure local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -7299,6 +7520,7 @@ for requested in "$@"; do
     multi-store-layout) case_multi_store_layout ;;
     multi-store-metadata) case_multi_store_metadata ;;
     multi-store-init) case_multi_store_init ;;
+    multi-store-ensure) case_multi_store_ensure ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;

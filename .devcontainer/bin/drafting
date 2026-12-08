@@ -1126,6 +1126,7 @@ resolve_drafting() {
   D_REPO="$selected_repo"
   D_ROOT="$root"
   D_STORE_ROOT="$store_root"
+  D_STORE_PATH="$store_path"
   D_STORE="$store"
   D_OPENSPEC_ROOT="$openspec_root"
   D_VISIBILITY="$visibility"
@@ -1948,8 +1949,28 @@ ensure_store_id() {
   printf '%s\n' "$id"
 }
 
+# Preflight a configured nested store before any registration or write. The
+# store root must already be a healthy OpenSpec store: an existing directory
+# with an openspec/config.yaml and committed metadata the resolved ID agrees
+# with. A missing or rootless root exits 1; an invalid, unreadable, or
+# disagreeing ID exits 2. Prints the authoritative store ID on success.
+require_healthy_store_root() {
+  local root="$1" id="${2-}"
+  if [ ! -d "$root" ]; then
+    die_operational "store root $root does not exist"
+  fi
+  if ! openspec_root_present "$root"; then
+    die_operational "store root $root has no OpenSpec root"
+  fi
+  if [ ! -f "$root/.openspec-store/store.yaml" ]; then
+    die_operational "store root $root has no store metadata"
+  fi
+  ensure_store_id "$root" "$id" "$D_SOURCE"
+}
+
 _ensure_remote_body() {
-  local root="$D_ROOT" id visibility clone_root other
+  local root="$D_ROOT" id visibility clone_root
+  local store_root store_status=0 cloned=0
   if [ ! -d "$root" ]; then
     if ! capture_redacted "$helper_dir/repo" visibility "$D_REPO"; then
       printf 'drafting: repository visibility is not private; refusing to clone\n' | redact_text >&2
@@ -1970,7 +1991,7 @@ _ensure_remote_body() {
       die_config "clone root must not be a symlink: $clone_root"
     root="$(realpath -m -- "$clone_root")"
     verify_remote_clone "$root"
-    refresh_config_verified_at
+    cloned=1
   else
     # An environment-selected existing clone has no config stamp to trust, so
     # verify visibility before registering or materializing it (group-08 F1).
@@ -1988,21 +2009,52 @@ _ensure_remote_body() {
     verify_remote_clone "$root"
   fi
 
-  id="$(ensure_store_id "$root" "$D_STORE" "$D_SOURCE")"
-  ensure_store_at "$id" "$root"
-  ensure_layout_dirs "$root"
+  # Re-resolve the store root under the clone that now exists, so a store_path
+  # symlink in the cloned content is refused before any write.
+  store_root="$(resolve_store_root "$root" "$D_STORE_PATH")" || store_status=$?
+  case "$store_status" in
+    0) ;;
+    1) die_config "store_path escapes the drafting root: $D_STORE_PATH" ;;
+    3) die_config "store_path traverses a symlink: $D_STORE_PATH" ;;
+    *) die_config "invalid store_path: $D_STORE_PATH" ;;
+  esac
+
+  if [ "$D_STORE_PATH" = "." ]; then
+    id="$(ensure_store_id "$store_root" "$D_STORE" "$D_SOURCE")"
+  else
+    # Preflight the nested store before any registration, config, or layout
+    # write. A missing or rootless root exits 1 and never falls back to the
+    # drafting root.
+    id="$(require_healthy_store_root "$store_root" "$D_STORE")"
+  fi
+  if [ "$cloned" -eq 1 ]; then
+    refresh_config_verified_at
+  fi
+  ensure_store_at "$id" "$store_root"
+  ensure_layout_dirs "$store_root"
   printf '%s\n' "$root"
 }
 
 _ensure_local_body() {
-  local root="$D_ROOT" id
+  local root="$D_ROOT" id store_root store_status=0
   if [ ! -d "$root" ] || [ -L "$root" ]; then
     printf 'drafting: drafting root %s is unavailable\n' "$root" | redact_text >&2
     exit 4
   fi
-  id="$(ensure_store_id "$root" "$D_STORE" "$D_SOURCE")"
-  ensure_store_at "$id" "$root"
-  ensure_layout_dirs "$root"
+  store_root="$(resolve_store_root "$root" "$D_STORE_PATH")" || store_status=$?
+  case "$store_status" in
+    0) ;;
+    1) die_config "store_path escapes the drafting root: $D_STORE_PATH" ;;
+    3) die_config "store_path traverses a symlink: $D_STORE_PATH" ;;
+    *) die_config "invalid store_path: $D_STORE_PATH" ;;
+  esac
+  if [ "$D_STORE_PATH" = "." ]; then
+    id="$(ensure_store_id "$store_root" "$D_STORE" "$D_SOURCE")"
+  else
+    id="$(require_healthy_store_root "$store_root" "$D_STORE")"
+  fi
+  ensure_store_at "$id" "$store_root"
+  ensure_layout_dirs "$store_root"
   printf 'drafting: warning: %s is local-only; privacy is not verified\n' \
     "$root" | redact_text >&2
   printf '%s\n' "$root"
