@@ -4858,6 +4858,125 @@ JSON
   fi
 }
 
+# Status reports both roots: the JSON gains drafting_root, store_root, and
+# store_path while root stays the drafting root, and the human block names the
+# store root. A missing nested store warns without moving root, and a legacy
+# config keeps every existing field while adding the new ones at the drafting
+# root.
+case_multi_store_status() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-status: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/status-root"
+  local store_root="$config_root/stores/a"
+  mkdir -p "$store_root/openspec"
+  printf 'version: 1\n' >"$store_root/openspec/config.yaml"
+  write_store_metadata "$store_root" "status-store"
+
+  # A nested store: one JSON object that names both roots and the relative
+  # store_path, with root still the drafting root.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "status-store",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/nested.out" "$ROOT/nested.err" \
+    "$helper" status --json
+  assert_exit "multi-store-status: nested store" 0
+  assert_status_schema "multi-store-status: nested store" "$ROOT/nested.out"
+  assert_json_field "multi-store-status: nested store" "$ROOT/nested.out" \
+    store_root "$(realpath -m -- "$store_root")"
+  assert_json_field "multi-store-status: nested store" "$ROOT/nested.out" \
+    drafting_root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: nested store" "$ROOT/nested.out" \
+    root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: nested store" "$ROOT/nested.out" \
+    store_path stores/a
+
+  # store_root in the JSON is exactly what path --store-root prints.
+  run_capture "$ROOT/path-root.out" "$ROOT/path-root.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-status: path --store-root" 0
+  assert_json_field "multi-store-status: store_root matches path" \
+    "$ROOT/nested.out" store_root "$RUN_STDOUT"
+
+  # The human block names the same store root.
+  run_capture "$ROOT/nested-human.out" "$ROOT/nested-human.err" \
+    "$helper" status
+  assert_exit "multi-store-status: nested human" 0
+  if printf '%s\n' "$RUN_STDOUT" |
+    grep -qxF "store-root: $(realpath -m -- "$store_root")"; then
+    pass "multi-store-status: human block names the store root"
+  else
+    bad "multi-store-status: human block names the store root"
+  fi
+
+  # A missing nested store warns, keeps root at the drafting root, and exits 0.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "status-store",
+  "store_path": "stores/missing"
+}
+JSON
+  run_capture "$ROOT/missing-store.out" "$ROOT/missing-store.err" \
+    "$helper" status --json
+  assert_exit "multi-store-status: missing nested store" 0
+  assert_json_field "multi-store-status: missing nested store" \
+    "$ROOT/missing-store.out" root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: missing nested store" \
+    "$ROOT/missing-store.out" drafting_root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: missing nested store" \
+    "$ROOT/missing-store.out" store_root \
+    "$(realpath -m -- "$config_root/stores/missing")"
+  if printf '%s\n' "$RUN_STDERR" | grep -qi 'store root.*unavailable'; then
+    pass "multi-store-status: missing nested store warns"
+  else
+    bad "multi-store-status: missing nested store warns (got '$RUN_STDERR')"
+  fi
+
+  # A legacy config without store_path keeps the old fields and adds the new
+  # ones at the drafting root.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "status-store"
+}
+JSON
+  run_capture "$ROOT/legacy.out" "$ROOT/legacy.err" \
+    "$helper" status --json
+  assert_exit "multi-store-status: legacy config" 0
+  assert_status_schema "multi-store-status: legacy config" "$ROOT/legacy.out"
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    source config
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    store status-store
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    drafting_root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    store_root "$(realpath -m -- "$config_root")"
+  assert_json_field "multi-store-status: legacy config" "$ROOT/legacy.out" \
+    store_path .
+}
+
 # Check reports health without writing. It resolves through the same precedence
 # path as path and status, tags every line, and exits 4 for a missing root, 3 for
 # a privacy refusal, 2 for a missing store ID, and 1 for an operational failure.
@@ -7527,6 +7646,7 @@ for requested in "$@"; do
     path-readonly) case_path_readonly ;;
     store-path) case_store_path ;;
     status) case_status ;;
+    multi-store-status) case_multi_store_status ;;
     store-status) case_store_status ;;
     check) case_check ;;
     store-check) case_store_check ;;

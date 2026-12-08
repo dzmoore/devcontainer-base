@@ -2528,6 +2528,14 @@ do_status() {
     fi
   fi
 
+  # A missing nested store warns but never moves the reported root: root stays
+  # the drafting root, and only store_root names the missing directory. The
+  # default "." keeps the store root at the drafting root, where the existing
+  # root-unavailable warning already covers a missing root.
+  if [ "$D_STORE_PATH" != "." ] && [ ! -d "$D_STORE_ROOT" ]; then
+    warnings+=("store root $D_STORE_ROOT is unavailable")
+  fi
+
   local docs specs changes issues ledger
   docs="$(layout_abs docs)"
   specs="$(layout_abs specs)"
@@ -2556,20 +2564,25 @@ do_status() {
     python3 - "$D_SOURCE" "$D_MODE" "$D_ROOT" "$label" "$D_VISIBILITY" \
       "$D_STORE" "$registration" "$doctor" "$present" "$active" \
       "$docs" "$specs" "$changes" "$issues" "$ledger" "$detached" \
+      "$D_STORE_PATH" "$D_STORE_ROOT" \
       ${warnings[@]+"${warnings[@]}"} <<'PY'
 import json
 import sys
 
 args = sys.argv[1:]
-fixed = args[:16]
-warnings = args[16:]
+fixed = args[:18]
+warnings = args[18:]
 source, mode, root, label, visibility, store, registration, doctor, present, \
-    active, docs, specs, changes, issues, ledger, detached = fixed
+    active, docs, specs, changes, issues, ledger, detached, store_path, \
+    store_root = fixed
 
 data = {
     "source": source,
     "mode": mode,
     "root": root,
+    "drafting_root": root,
+    "store_root": store_root,
+    "store_path": store_path,
     "label": label,
     "visibility": visibility,
     "layout": {
@@ -2595,6 +2608,7 @@ PY
     printf 'source: %s\n' "$D_SOURCE"
     printf 'mode: %s\n' "$D_MODE"
     printf 'root: %s\n' "$D_ROOT"
+    printf 'store-root: %s\n' "$D_STORE_ROOT"
     printf 'label: %s\n' "$label"
     printf 'visibility: %s\n' "$D_VISIBILITY"
     printf 'store: %s\n' "${D_STORE:--}"
