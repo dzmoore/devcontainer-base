@@ -38,20 +38,20 @@ their links, commands, and claims must still be checked.
 
 ## OpenSpec workflow
 
-The planning root is a repo-local `openspec/` or the drafting store resolved
-with `drafting path --store-root`. In `devcontainer-base` the planning root is
-the drafting store, and `openspec init` is forbidden in the base. Plan work as
-an OpenSpec change under the planning root:
+The OpenSpec root is a repo-local `openspec/` or `<store root>/openspec`, where
+`store_root="$(drafting path --store-root)"`. In `devcontainer-base` the
+OpenSpec root is `<store root>/openspec`, and `openspec init` is forbidden in
+the base. Plan work as an OpenSpec change under the OpenSpec root:
 
-- `<planning root>/openspec/changes/<change>/proposal.md` states what and why.
-- `<planning root>/openspec/changes/<change>/specs/<capability>/spec.md` holds
-  the delta specs.
-- `<planning root>/openspec/changes/<change>/design.md` records the approach
-  when the change is architectural or cross-cutting.
-- `<planning root>/openspec/changes/<change>/tasks.md` lists ordered
-  implementation tasks, each with its failing test and verification command.
-- `<planning root>/openspec/specs/` holds the living specs, updated when a
-  change is archived.
+- `<openspec root>/changes/<change>/proposal.md` states what and why.
+- `<openspec root>/changes/<change>/specs/<capability>/spec.md` holds the delta
+  specs.
+- `<openspec root>/changes/<change>/design.md` records the approach when the
+  change is architectural or cross-cutting.
+- `<openspec root>/changes/<change>/tasks.md` lists ordered implementation
+  tasks, each with its failing test and verification command.
+- `<openspec root>/specs/` holds the living specs, updated when a change is
+  archived.
 
 Use `/openspec-propose` for the generated planning skill that creates the
 change artifacts. Do not run `openspec propose` as a shell command. The CLI

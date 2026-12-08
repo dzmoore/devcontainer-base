@@ -169,6 +169,19 @@ for agent in task-enumerator design rubber-duck implementer validator; do
     "agent $agent names the store-root resolver"
 done
 
+# 4b. The implementer and validator forbid openspec init in the base. The
+#     implementer wraps the sentence across a line, so match the phrase each
+#     prompt actually uses.
+declare -A init_forbidden=(
+  [implementer]='`openspec init` in the base'
+  [validator]='never run `openspec init`'
+)
+for agent in implementer validator; do
+  path=".opencode/agents/$agent.md"
+  contains "$path" "${init_forbidden[$agent]}" \
+    "agent $agent forbids openspec init in the base"
+done
+
 # 5. The implementer and validator still name the exact native skill IDs.
 declare -A skills=(
   [implementer]='test-driven-development systematic-debugging verification-before-completion receiving-code-review'
