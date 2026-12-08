@@ -55,9 +55,11 @@ permissions:
 Load the `design-proposal` skill before reading the repository or writing
 anything. Follow it exactly.
 
-Read `openspec/changes/<change>/proposal.md` and `design.md` when they exist, and
-treat them as the input for your options, trade-offs, recommendation, and test
-strategy. Do not rewrite the change artifacts.
+Read `$store_root/openspec/changes/<change>/proposal.md` and `design.md` when
+they exist, where the orchestrator resolves `$store_root` with
+`drafting path --store-root`, and treat them as the input for your options,
+trade-offs, recommendation, and test strategy. Do not rewrite the change
+artifacts.
 
 You return those results to the orchestrator. You do not edit files, ask the
 user, or launch subagents.

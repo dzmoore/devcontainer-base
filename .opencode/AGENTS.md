@@ -38,25 +38,31 @@ their links, commands, and claims must still be checked.
 
 ## OpenSpec workflow
 
-Every repository keeps an `openspec/` root, created once with `openspec init`.
-Plan work as an OpenSpec change:
+The planning root is a repo-local `openspec/` or the drafting store resolved
+with `drafting path --store-root`. In `devcontainer-base` the planning root is
+the drafting store, and `openspec init` is forbidden in the base. Plan work as
+an OpenSpec change under the planning root:
 
-- `openspec/changes/<change>/proposal.md` states what and why.
-- `openspec/changes/<change>/specs/<capability>/spec.md` holds the delta specs.
-- `openspec/changes/<change>/design.md` records the approach when the change is
-  architectural or cross-cutting.
-- `openspec/changes/<change>/tasks.md` lists ordered implementation tasks, each
-  with its failing test and verification command.
-- `openspec/specs/` holds the living specs, updated when a change is archived.
+- `<planning root>/openspec/changes/<change>/proposal.md` states what and why.
+- `<planning root>/openspec/changes/<change>/specs/<capability>/spec.md` holds
+  the delta specs.
+- `<planning root>/openspec/changes/<change>/design.md` records the approach
+  when the change is architectural or cross-cutting.
+- `<planning root>/openspec/changes/<change>/tasks.md` lists ordered
+  implementation tasks, each with its failing test and verification command.
+- `<planning root>/openspec/specs/` holds the living specs, updated when a
+  change is archived.
 
 Use `/openspec-propose` for the generated planning skill that creates the
 change artifacts. Do not run `openspec propose` as a shell command. The CLI
-commands are `openspec init`, `openspec new change`, `openspec status`,
-`openspec instructions`, `openspec validate`, and `openspec archive`.
+commands are `openspec new change`, `openspec status`, `openspec instructions`,
+`openspec validate`, and `openspec archive`; every OpenSpec command for a change
+carries `--store "$store_id"` in the base. `openspec init` is forbidden in the
+base.
 
 OpenSpec verification (run `openspec validate <change> --strict`) is advisory.
-It supports the workflow but never replaces the test suite, `validator`, or
-`security-reviewer`.
+Add `--store "$store_id"` in the base. It supports the workflow but never
+replaces the test suite, `validator`, or `security-reviewer`.
 
 ## Worker rules
 
@@ -112,22 +118,34 @@ deny in every non-research agent, including the host copy of that agent.
   `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`. Resolve the ledger
   root with `readlink -f` and keep the resolved path under
   `<repo>/.superpowers/sdd/`.
-- OpenSpec change artifacts: `<repo>/openspec/changes/<change>/` for the
-  proposal, delta specs, design, and tasks.
-- Living specs: `<repo>/openspec/specs/`, updated when a change is archived.
+- OpenSpec change artifacts: `<store_root>/openspec/changes/<change>/` for the
+  proposal, delta specs, design, and tasks. A repository with its own
+  `openspec/` root uses `<repo>/openspec/changes/<change>/` instead.
+- Living specs: `<store_root>/openspec/specs/`, updated when a change is
+  archived.
 
 ## Drafting repositories
 
-A drafting repository is an OpenSpec store. Resolve its root with
-`drafting path` and its store ID with `drafting path --store`; never hardcode
-a private repository name or path.
+A drafting repository is a container of OpenSpec stores. Resolve its root with
+`drafting path`, its store root with `drafting path --store-root`, and its
+store ID with `drafting path --store`; never hardcode a private repository name
+or path. Start every planning flow with
+`store_root="$(drafting path --store-root)"` and
+`store_id="$(drafting path --store)"`, then read and write changes under
+`<store_root>/openspec/changes/<change>/`.
 
-- The base is store-optional: it keeps its own `openspec/` root for
-  control-plane specs and has no `store:` line in `openspec/config.yaml`.
-- Drafting changes pass `--store <id>` to `openspec new change`,
-  `openspec status`, `openspec validate`, and `openspec archive`.
-- Control-plane changes use the base `openspec/` and no `--store`.
-- `references:` in `openspec/config.yaml` stays optional and read-only.
+- `devcontainer-base` is store-backed and rootless: it has no `openspec/` root
+  and no `store:` line in a local config. Its control-plane specs and changes
+  live at `<drafting root>/stores/<id>/`, named by `store_path` in the untracked
+  `.devcontainer/drafting.json`.
+- Every change, including a change to the base's control-plane specs, passes
+  `--store "$(drafting path --store)"` (or the cached `--store "$store_id"`) to
+  `openspec new change`, `openspec status`, `openspec validate`, and
+  `openspec archive`.
+- `openspec init` is forbidden in the base: if the store root is missing, stop
+  and report it instead of creating a root.
+- `references:` in the store's `openspec/config.yaml` stays optional and
+  read-only.
 - The `.drafting/` fallback is local-only, unbacked, and unsynced; surface that
   warning to the user.
 - Use `openspec store setup`, `openspec store register`, and

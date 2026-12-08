@@ -211,6 +211,36 @@ else
   done
 fi
 
+# 9. The planning step and artifact paths resolve the store root from the
+#    drafting helper and route every OpenSpec command through the store. The
+#    base-root requirement and the stop-for-init instruction are gone.
+for needle in \
+  'drafting path --store-root' \
+  'drafting path --store' \
+  'store_root' \
+  '--store "$(drafting path --store)"' \
+  '--store <id>' \
+  '<resolved root>/openspec/changes/' \
+  '`openspec init` is forbidden'; do
+  if grep -qF -- "$needle" "$orchestration"; then
+    pass "orchestration resolves the store root: $needle"
+  else
+    bad "orchestration resolves the store root: $needle"
+  fi
+done
+for removed in \
+  'Every repository keeps an `openspec/` root' \
+  'The base is store-optional' \
+  'keeps its own `openspec/` root' \
+  'Confirm the repository has an `openspec/` root' \
+  'stop and ask the user to run `openspec init`'; do
+  if grep -qF -- "$removed" "$orchestration"; then
+    bad "orchestration drops base-root wording: $removed"
+  else
+    pass "orchestration drops base-root wording: $removed"
+  fi
+done
+
 if [ "$fail" -ne 0 ]; then
   echo "SKILLS SMOKE FAILED" >&2
   exit 1

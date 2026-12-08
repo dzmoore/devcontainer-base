@@ -68,8 +68,11 @@ when the work needs an isolated worktree.
 - Delegate finished prose and diagrams to `copy-writer`.
 - Delegate web evidence to `research`.
 - Keep the ledger under `.superpowers/sdd/`. The design and plan live in the
-  OpenSpec change under `openspec/changes/<change>/`. The `orchestration` skill
-  defines the artifact layout and the delegation brief.
+  OpenSpec change under `$store_root/openspec/changes/<change>/`, where
+  `store_root="$(drafting path --store-root)"` and
+  `store_id="$(drafting path --store)"`. Pass `--store "$store_id"` on every
+  OpenSpec command; `openspec init` is forbidden in the base. The
+  `orchestration` skill defines the artifact layout and the delegation brief.
 
 ## Approvals
 

@@ -67,6 +67,58 @@ contains "$agents" \
 absent "$agents" 'OpenSpec `verify` is advisory' \
   "AGENTS.md does not present openspec verify as a command"
 
+# 2c. The drafting-repository subsection: agents resolve the store root and store
+#     ID with `drafting path`, read and write changes under the store root, route
+#     every OpenSpec command with --store, and forbid `openspec init` in the
+#     rootless base. The copy-writer owns the prose, so each missing marker is a
+#     normal FAIL rather than an early exit.
+for needle in \
+  'drafting path' \
+  'drafting path --store-root' \
+  'drafting path --store' \
+  'store_root' \
+  'store_id' \
+  'store_path' \
+  'stores/<id>' \
+  '--store "$(drafting path --store)"' \
+  'never hardcode' \
+  'private repository' \
+  'store ID' \
+  '--store' \
+  'openspec new change' \
+  'openspec status' \
+  'openspec validate' \
+  'openspec archive' \
+  'control-plane' \
+  'openspec/' \
+  'no `store:` line' \
+  '`openspec init` is forbidden' \
+  'references:' \
+  'optional' \
+  'local-only' \
+  'unbacked' \
+  'unsynced' \
+  'surface' \
+  'warn' \
+  'openspec store setup' \
+  'openspec store register' \
+  'openspec store doctor' \
+  'machine registry' \
+  'never committed' \
+  'Beads' \
+  'out of scope'; do
+  contains "$agents" "$needle" "AGENTS.md documents drafting marker: $needle"
+done
+
+# 2d. The base-root model is gone: no repository-wide root, no store-optional
+#     base, and no base-owned openspec/ root.
+for removed in \
+  'Every repository keeps an `openspec/` root' \
+  'The base is store-optional' \
+  'keeps its own `openspec/` root'; do
+  absent "$agents" "$removed" "AGENTS.md drops base-root wording: $removed"
+done
+
 # 3. The orchestrator prompt drops the plugin bootstrap and owns openspec/**.
 orchestrator=".opencode/agents/orchestrator.md"
 if [ ! -f "$orchestrator" ]; then
@@ -85,6 +137,12 @@ else
     "orchestrator.md no longer allows edit on all of openspec/**"
   absent "$orchestrator" '**/docs/superpowers/**' \
     "orchestrator.md no longer allows edit on **/docs/superpowers/**"
+  contains "$orchestrator" '$store_root/openspec/changes/' \
+    "orchestrator.md reads changes under the store root"
+  contains "$orchestrator" 'drafting path --store-root' \
+    "orchestrator.md names the store-root resolver"
+  contains "$orchestrator" '`openspec init` is forbidden' \
+    "orchestrator.md forbids openspec init in the base"
 fi
 
 # 4. Each worker names the OpenSpec change artifacts its role needs.
@@ -105,6 +163,10 @@ for agent in task-enumerator design rubber-duck implementer validator; do
   for needle in ${artifacts[$agent]}; do
     contains "$path" "$needle" "agent $agent references $needle"
   done
+  contains "$path" '$store_root/openspec/changes/' \
+    "agent $agent reads changes under the store root"
+  contains "$path" 'drafting path --store-root' \
+    "agent $agent names the store-root resolver"
 done
 
 # 5. The implementer and validator still name the exact native skill IDs.
@@ -137,45 +199,7 @@ for needle in \
   contains "$agents" "$needle" "AGENTS.md ledger rule contains: $needle"
 done
 
-# 8. The drafting-repository subsection: agents resolve the root and store ID
-#    with `drafting path`, route drafting changes with --store, leave the base
-#    store-optional, and surface the local-only fallback warning. These markers
-#    come from DOCS-CONTRACT.md; the copy-writer owns the prose, so each missing
-#    marker is a normal FAIL rather than an early exit.
-for needle in \
-  'drafting path' \
-  'drafting path --store' \
-  'never hardcode' \
-  'private repository' \
-  'store ID' \
-  '--store' \
-  'openspec new change' \
-  'openspec status' \
-  'openspec validate' \
-  'openspec archive' \
-  'control-plane' \
-  'no `--store`' \
-  'openspec/' \
-  'store-optional' \
-  'no `store:` line' \
-  'references:' \
-  'optional' \
-  'local-only' \
-  'unbacked' \
-  'unsynced' \
-  'surface' \
-  'warn' \
-  'openspec store setup' \
-  'openspec store register' \
-  'openspec store doctor' \
-  'machine registry' \
-  'never committed' \
-  'Beads' \
-  'out of scope'; do
-  contains "$agents" "$needle" "AGENTS.md documents drafting marker: $needle"
-done
-
-# 8b. Public agent instructions carry no real token shape or credential-bearing
+# 8. Public agent instructions carry no real token shape or credential-bearing
 #     URL. Private repository-name scanning is the static-privacy gate
 #     (task 11.2).
 token_re='gh[p]_[A-Za-z0-9]{36}|github_''pat_[A-Za-z0-9_]{60,}|AK[I]A[0-9A-Z]{16}'
