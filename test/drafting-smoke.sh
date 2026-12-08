@@ -1866,8 +1866,8 @@ if not isinstance(data, dict):
     raise SystemExit(1)
 
 required = [
-    "version", "mode", "repo", "path", "store", "openspec_root",
-    "layout", "visibility", "verified_at",
+    "version", "mode", "repo", "path", "store", "store_path",
+    "openspec_root", "layout", "visibility", "verified_at",
 ]
 missing = [key for key in required if key not in data]
 if missing:
@@ -1884,8 +1884,8 @@ if missing:
     print("missing layout key(s): %s" % ", ".join(missing))
     raise SystemExit(1)
 
-for key in ("version", "mode", "repo", "path", "store", "openspec_root",
-            "visibility", "verified_at"):
+for key in ("version", "mode", "repo", "path", "store", "store_path",
+            "openspec_root", "visibility", "verified_at"):
     print("%s=%s" % (key.upper(), data[key]))
 for key in layout_keys:
     print("%s=%s" % (key.upper(), layout[key]))
@@ -1900,8 +1900,8 @@ PY
     printf '%s\n' "$parsed" | sed -n "s/^$1=//p"
   }
   local value
-  for value in VERSION MODE REPO PATH STORE OPENSPEC_ROOT VISIBILITY \
-    VERIFIED_AT DOCS SPECS CHANGES ISSUES LEDGER; do
+  for value in VERSION MODE REPO PATH STORE STORE_PATH OPENSPEC_ROOT \
+    VISIBILITY VERIFIED_AT DOCS SPECS CHANGES ISSUES LEDGER; do
     if [ -n "$(example_field "$value")" ]; then
       pass "example-config: has a non-empty $value value"
     else
@@ -1946,6 +1946,11 @@ PY
     pass "example-config: store is a placeholder ID"
   else
     bad "example-config: store is a placeholder ID (got '$(example_field STORE)')"
+  fi
+  if [ "$(example_field STORE_PATH)" = "stores/<store-id>" ]; then
+    pass "example-config: store_path is the stores/<store-id> placeholder"
+  else
+    bad "example-config: store_path is the stores/<store-id> placeholder (got '$(example_field STORE_PATH)')"
   fi
   if [ "$(example_field PATH)" = "/workspace/repos/<owner>/<name>" ]; then
     pass "example-config: path is a placeholder path"
