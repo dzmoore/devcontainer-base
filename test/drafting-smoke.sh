@@ -604,6 +604,40 @@ assert_registration() {
   fi
 }
 
+# Print the registered root for one store ID, or an empty line when the ID is
+# not registered. Read through the CLI only so the isolated registry is the
+# single source of truth.
+registered_root_for() {
+  local id="$1"
+  openspec store list --json 2>/dev/null | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("")
+    raise SystemExit(0)
+for store in data.get("stores", []):
+    if store.get("id") != identifier:
+        continue
+    print(store.get("root") or "")
+    raise SystemExit(0)
+print("")
+' "$id" || true
+}
+
+assert_registered_root() {
+  local label="$1" id="$2" want="$3" got
+  got="$(registered_root_for "$id")"
+  if [ "$got" = "$want" ]; then
+    pass "$label: registered root is $want"
+  else
+    bad "$label: registered root is $want (got '$got')"
+  fi
+}
+
 # Fail when any credential shape appears in captured helper output.
 assert_no_credentials() {
   local label="$1" text="$2" token="$3" leaked=0
@@ -3105,6 +3139,163 @@ JSON
     pass "multi-store-metadata: legacy config reads the drafting-root metadata"
   else
     bad "multi-store-metadata: legacy config reads the drafting-root metadata (got '$RUN_STDOUT')"
+  fi
+}
+
+case_multi_store_init() {
+  new_isolated_root
+  if ! make_remote_project; then
+    bad "multi-store-init: drafting helper exists"
+    return 0
+  fi
+  local helper="$PROJECT/.devcontainer/bin/drafting"
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+
+  # A nested remote store with --init-store is created at the nested root, not
+  # at the clone root, and registered by its absolute realpath.
+  make_remote_plain_fixture acme/nested-repo
+  run_capture "$ROOT/nested.out" "$ROOT/nested.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
+    --store nested-id --store-path stores/a --init-store
+  assert_exit "multi-store-init: nested remote --init-store" 0
+  local nested_clone nested_store
+  nested_clone="$(realpath -m -- "$REPO_ROOT/acme/nested-repo")"
+  nested_store="$(realpath -m -- "$nested_clone/stores/a")"
+  if [ "$RUN_STDOUT" = "$nested_clone" ]; then
+    pass "multi-store-init: nested remote prints the drafting root"
+  else
+    bad "multi-store-init: nested remote prints the drafting root (got '$RUN_STDOUT')"
+  fi
+  if [ -f "$nested_store/openspec/config.yaml" ]; then
+    pass "multi-store-init: nested remote creates the store root"
+  else
+    bad "multi-store-init: nested remote creates the store root"
+  fi
+  if [ ! -e "$nested_clone/openspec" ]; then
+    pass "multi-store-init: nested remote leaves the clone root rootless"
+  else
+    bad "multi-store-init: nested remote leaves the clone root rootless"
+  fi
+  assert_mode "multi-store-init: config is mode 600" "$cfg" 600
+  assert_config_value "multi-store-init: config mode" "$cfg" mode remote
+  assert_config_value "multi-store-init: config path" "$cfg" path "$nested_clone"
+  assert_config_value "multi-store-init: config store" "$cfg" store nested-id
+  assert_config_value "multi-store-init: config store_path" "$cfg" store_path stores/a
+  assert_registered_root "multi-store-init: nested registration" nested-id "$nested_store"
+  if doctor_healthy nested-id; then
+    pass "multi-store-init: nested remote doctor is healthy"
+  else
+    bad "multi-store-init: nested remote doctor is healthy"
+  fi
+
+  # A root store with no nested root, without --init-store, exits 1 and writes
+  # no config, no registration, and no nested layout.
+  make_remote_store_fixture acme/root-only-repo root-id
+  rm -f -- "$cfg"
+  run_capture "$ROOT/nested-missing.out" "$ROOT/nested-missing.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/root-only-repo \
+    --store nested-missing-id --store-path stores/a
+  assert_exit "multi-store-init: missing nested without --init-store" 1
+  local root_only_clone
+  root_only_clone="$(realpath -m -- "$REPO_ROOT/acme/root-only-repo")"
+  if [ ! -e "$cfg" ]; then
+    pass "multi-store-init: missing nested writes no config"
+  else
+    bad "multi-store-init: missing nested writes no config"
+  fi
+  assert_registration "multi-store-init: missing nested is not registered" \
+    nested-missing-id unregistered
+  if [ ! -e "$root_only_clone/stores" ]; then
+    pass "multi-store-init: missing nested creates no nested layout"
+  else
+    bad "multi-store-init: missing nested creates no nested layout"
+  fi
+
+  # The default path is unchanged: a healthy root store is used directly and
+  # the config has no store_path key.
+  make_remote_store_fixture acme/default-repo default-id
+  rm -f -- "$cfg"
+  run_capture "$ROOT/default.out" "$ROOT/default.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/default-repo
+  assert_exit "multi-store-init: default init" 0
+  assert_config_value "multi-store-init: default store" "$cfg" store default-id
+  assert_config_key_absent "multi-store-init: default omits store_path" \
+    "$cfg" store_path
+
+  # Local mode applies the same nested-root rule: missing without --init-store
+  # exits 1, and --init-store creates the nested store and records store_path.
+  local local_root="$ROOT/local-nested"
+  mkdir -p -- "$local_root"
+  rm -f -- "$cfg"
+  run_capture "$ROOT/local-missing.out" "$ROOT/local-missing.err" \
+    "$helper" init --local "$local_root" --store local-nested-id \
+    --store-path stores/a
+  assert_exit "multi-store-init: missing local nested without --init-store" 1
+  if [ ! -e "$cfg" ] && [ ! -e "$local_root/stores" ]; then
+    pass "multi-store-init: missing local nested writes no config or layout"
+  else
+    bad "multi-store-init: missing local nested writes no config or layout"
+  fi
+  run_capture "$ROOT/local-nested.out" "$ROOT/local-nested.err" \
+    "$helper" init --local "$local_root" --store local-nested-id \
+    --store-path stores/a --init-store
+  assert_exit "multi-store-init: local nested --init-store" 0
+  local local_store local_base
+  local_base="$(realpath -m -- "$local_root")"
+  local_store="$(realpath -m -- "$local_root/stores/a")"
+  if [ "$RUN_STDOUT" = "$local_base" ]; then
+    pass "multi-store-init: local nested prints the drafting root"
+  else
+    bad "multi-store-init: local nested prints the drafting root (got '$RUN_STDOUT')"
+  fi
+  if [ -f "$local_store/openspec/config.yaml" ]; then
+    pass "multi-store-init: local nested creates the store root"
+  else
+    bad "multi-store-init: local nested creates the store root"
+  fi
+  assert_config_value "multi-store-init: local config mode" "$cfg" mode local
+  assert_config_value "multi-store-init: local config path" "$cfg" path "$local_base"
+  assert_config_value "multi-store-init: local config store" "$cfg" store local-nested-id
+  assert_config_value "multi-store-init: local config store_path" "$cfg" store_path stores/a
+  assert_config_value "multi-store-init: local config visibility" "$cfg" visibility local-only
+  assert_registered_root "multi-store-init: local nested registration" \
+    local-nested-id "$local_store"
+  if doctor_healthy local-nested-id; then
+    pass "multi-store-init: local nested doctor is healthy"
+  else
+    bad "multi-store-init: local nested doctor is healthy"
+  fi
+
+  # --store-path is validated like the config value: an absolute path and a
+  # '..' escape are usage errors that write nothing.
+  rm -f -- "$cfg"
+  run_capture "$ROOT/store-path-absolute.out" "$ROOT/store-path-absolute.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
+    --store nested-id --store-path /absolute/store
+  assert_exit "multi-store-init: absolute --store-path" 2
+  if [ ! -e "$cfg" ]; then
+    pass "multi-store-init: absolute --store-path writes no config"
+  else
+    bad "multi-store-init: absolute --store-path writes no config"
+  fi
+  run_capture "$ROOT/store-path-dotdot.out" "$ROOT/store-path-dotdot.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
+    --store nested-id --store-path stores/../escape
+  assert_exit "multi-store-init: escaping --store-path" 2
+
+  # A symlinked store-path component is refused before any setup or config.
+  local link_root="$ROOT/local-link"
+  mkdir -p -- "$link_root/stores" "$ROOT/link-outside"
+  ln -s -- "$ROOT/link-outside" "$link_root/stores/a"
+  rm -f -- "$cfg"
+  run_capture "$ROOT/store-path-symlink.out" "$ROOT/store-path-symlink.err" \
+    "$helper" init --local "$link_root" --store link-id \
+    --store-path stores/a --init-store
+  assert_exit "multi-store-init: symlinked --store-path" 2
+  if [ ! -e "$cfg" ]; then
+    pass "multi-store-init: symlinked --store-path writes no config"
+  else
+    bad "multi-store-init: symlinked --store-path writes no config"
   fi
 }
 
@@ -7082,7 +7273,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata multi-store-init local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -7107,6 +7298,7 @@ for requested in "$@"; do
     multi-store-path) case_multi_store_path ;;
     multi-store-layout) case_multi_store_layout ;;
     multi-store-metadata) case_multi_store_metadata ;;
+    multi-store-init) case_multi_store_init ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;
