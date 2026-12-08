@@ -516,8 +516,8 @@ call_resolve() {
       source "$1"
       shift
       resolve_drafting "$@"
-      printf "SOURCE=%s\nMODE=%s\nROOT=%s\nSTORE=%s\nOPENSPEC_ROOT=%s\nVISIBILITY=%s\nDOCS=%s\nSPECS=%s\nCHANGES=%s\nISSUES=%s\nLEDGER=%s\n" \
-        "$D_SOURCE" "$D_MODE" "$D_ROOT" "$D_STORE" "$D_OPENSPEC_ROOT" \
+      printf "SOURCE=%s\nMODE=%s\nROOT=%s\nSTORE_ROOT=%s\nSTORE=%s\nOPENSPEC_ROOT=%s\nVISIBILITY=%s\nDOCS=%s\nSPECS=%s\nCHANGES=%s\nISSUES=%s\nLEDGER=%s\n" \
+        "$D_SOURCE" "$D_MODE" "$D_ROOT" "${D_STORE_ROOT-}" "$D_STORE" "$D_OPENSPEC_ROOT" \
         "$D_VISIBILITY" "$D_LAYOUT_DOCS" "$D_LAYOUT_SPECS" \
         "$D_LAYOUT_CHANGES" "$D_LAYOUT_ISSUES" "$D_LAYOUT_LEDGER"
     ' _ "$HELPER" "$@"
@@ -2467,6 +2467,115 @@ JSON
 JSON
   call_resolve
   assert_resolve_status "store-config: missing local directory" 4
+}
+
+# Write a config whose only variable field is store_path. A JSON encoder keeps
+# a control character escaped in the file instead of embedding a raw byte.
+write_store_path_config() {
+  local cfg="$1" value="$2" root="$3"
+  python3 - "$cfg" "$value" "$root" <<'PY'
+import json
+import sys
+
+cfg, store_path, root = sys.argv[1], sys.argv[2], sys.argv[3]
+data = {
+    "version": 1,
+    "mode": "remote",
+    "repo": "cfg-owner/cfg-repo",
+    "path": root,
+    "store": "cfg-store",
+    "store_path": store_path,
+    "openspec_root": "openspec",
+    "visibility": "private",
+    "verified_at": "2026-12-01T00:00:00Z",
+}
+with open(cfg, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\n")
+PY
+  chmod 600 "$cfg"
+}
+
+assert_store_path_named() {
+  local label="$1"
+  if printf '%s\n' "$RUN_STDERR" | grep -q 'store_path'; then
+    pass "$label: names store_path in stderr"
+  else
+    bad "$label: names store_path in stderr (got '$RUN_STDERR')"
+  fi
+}
+
+case_multi_store_config() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-config: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  mkdir -p "$config_root"
+
+  # A nested store_path resolves the store root under the drafting root while
+  # the drafting root itself is unchanged. This runs first: an older helper
+  # rejects the new key with exit 2, so the RED names store_path immediately.
+  write_store_path_config "$cfg" "stores/a" "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-config: nested store_path" 0
+  assert_resolve_field "multi-store-config: nested store_path" ROOT "$(realpath -m -- "$config_root")"
+  assert_resolve_field "multi-store-config: nested store_path" STORE_ROOT "$(realpath -m -- "$config_root/stores/a")"
+
+  # An absent store_path defaults to the drafting root, so every existing
+  # path and layout output is unchanged.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "openspec_root": "openspec",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  call_resolve
+  assert_resolve_status "multi-store-config: absent store_path" 0
+  assert_resolve_field "multi-store-config: absent store_path" ROOT "$(realpath -m -- "$config_root")"
+  assert_resolve_field "multi-store-config: absent store_path" STORE_ROOT "$(realpath -m -- "$config_root")"
+  assert_resolve_field "multi-store-config: absent store_path" SPECS openspec/specs
+  assert_resolve_field "multi-store-config: absent store_path" CHANGES openspec/changes
+
+  # An explicit "." is identical to an absent key.
+  write_store_path_config "$cfg" "." "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-config: dot store_path" 0
+  assert_resolve_field "multi-store-config: dot store_path" ROOT "$(realpath -m -- "$config_root")"
+  assert_resolve_field "multi-store-config: dot store_path" STORE_ROOT "$(realpath -m -- "$config_root")"
+
+  # Each invalid shape exits 2 and names store_path in stderr before any write.
+  local value
+  for value in "../escape" "/absolute/store" "a/../b" "~" "~/store" "-flag"; do
+    write_store_path_config "$cfg" "$value" "$config_root"
+    call_resolve
+    assert_resolve_status "multi-store-config: store_path '$value'" 2
+    assert_store_path_named "multi-store-config: store_path '$value'"
+  done
+
+  # A control character and an empty value are refused too.
+  write_store_path_config "$cfg" $'stores/\x01bad' "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-config: control character" 2
+  assert_store_path_named "multi-store-config: control character"
+
+  write_store_path_config "$cfg" "" "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-config: empty store_path" 2
+  assert_store_path_named "multi-store-config: empty store_path"
 }
 
 case_local_mode() {
@@ -6443,7 +6552,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -6463,6 +6572,7 @@ for requested in "$@"; do
     precedence) case_precedence ;;
     invalid-config) case_invalid_config ;;
     store-config) case_store_config ;;
+    multi-store-config) case_multi_store_config ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;

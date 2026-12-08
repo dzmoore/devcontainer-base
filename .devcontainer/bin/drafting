@@ -544,8 +544,8 @@ if not isinstance(data, dict):
     fail("config root is not a JSON object")
 
 allowed = {
-    "version", "mode", "repo", "path", "store", "openspec_root",
-    "layout", "visibility", "verified_at",
+    "version", "mode", "repo", "path", "store", "store_path",
+    "openspec_root", "layout", "visibility", "verified_at",
 }
 unknown = sorted(set(data) - allowed)
 if unknown:
@@ -577,6 +577,20 @@ def check_relative(label, value):
     return value
 
 
+def check_store_path(label, value):
+    # store_path selects a directory under the drafting root. It is untrusted,
+    # so it is relative, non-empty, and free of control characters, a leading
+    # dash or tilde, and '..' components before any root is resolved.
+    check_relative(label, value)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+        fail("%s must not contain control characters" % label)
+    if value.startswith("-"):
+        fail("%s must not start with '-'" % label)
+    if value.startswith("~"):
+        fail("%s must not start with '~'" % label)
+    return value
+
+
 version = require("version")
 if type(version) is not int or version != 1:
     fail("version must be 1")
@@ -598,12 +612,16 @@ if layout_present:
 repo = ""
 path_value = ""
 store = ""
+store_path = "."
 openspec_root = "openspec"
 visibility = ""
 verified_at = ""
 
 if "openspec_root" in data:
     openspec_root = check_relative("openspec_root", data["openspec_root"])
+
+if "store_path" in data:
+    store_path = check_store_path("store_path", data["store_path"])
 
 if "store" in data:
     store = check_text("store", data["store"])
@@ -658,12 +676,13 @@ if layout_present:
 keys = (
     "version", "mode", "repo", "path", "store", "openspec_root",
     "docs", "specs", "changes", "issues", "ledger", "visibility",
-    "verified_at",
+    "verified_at", "store_path",
 )
 resolved = (
     version, mode, repo, path_value, store, openspec_root,
     values["docs"], values["specs"], values["changes"],
     values["issues"], values["ledger"], visibility, verified_at,
+    store_path,
 )
 for key, value in zip(keys, resolved):
     print("%s=%s" % (key, value))
@@ -676,9 +695,9 @@ PY
 }
 
 # Resolve the effective drafting source and expose it through D_SOURCE,
-# D_MODE, D_ROOT, D_STORE, D_OPENSPEC_ROOT, D_VISIBILITY, and the D_LAYOUT_*
-# variables. A sourceable function, so command handlers and tests share one
-# precedence path. It never writes, clones, or registers.
+# D_MODE, D_ROOT, D_STORE_ROOT, D_STORE, D_OPENSPEC_ROOT, D_VISIBILITY, and the
+# D_LAYOUT_* variables. A sourceable function, so command handlers and tests
+# share one precedence path. It never writes, clones, or registers.
 resolve_drafting() {
   # Soft resolution is for `check`: it reports a missing root or store as a
   # FAIL line instead of exiting before the report. All other callers keep the
@@ -770,6 +789,7 @@ resolve_drafting() {
   local cfg_docs="docs" cfg_specs="openspec/specs"
   local cfg_changes="openspec/changes" cfg_issues="issues" cfg_ledger="ledger"
   local cfg_visibility="" cfg_verified_at=""
+  local cfg_store_path="." store_path="."
   if [ "$config_present" -eq 1 ]; then
     config_hygiene "$config_path"
     local parsed
@@ -785,7 +805,7 @@ resolve_drafting() {
     while IFS= read -r line; do
       cfg+=("${line#*=}")
     done <<<"$parsed"
-    if [ "${#cfg[@]}" -ne 13 ]; then
+    if [ "${#cfg[@]}" -ne 14 ]; then
       die_config "invalid config $config_path: unexpected field count"
     fi
     cfg_mode="${cfg[1]}"
@@ -800,6 +820,8 @@ resolve_drafting() {
     cfg_ledger="${cfg[10]}"
     cfg_visibility="${cfg[11]}"
     cfg_verified_at="${cfg[12]}"
+    cfg_store_path="${cfg[13]}"
+    store_path="$cfg_store_path"
   fi
 
   local mode="" source="" root="" selected_repo=""
@@ -955,10 +977,27 @@ resolve_drafting() {
     fi
   fi
 
+  # The store root is the drafting root plus the optional relative store_path.
+  # Absent and "." leave D_STORE_ROOT equal to D_ROOT, so every existing output
+  # is byte-identical. A resolved path outside the drafting root fails closed.
+  local store_root
+  store_root="$(realpath -m -- "$root/$store_path")"
+  case "$store_root" in
+    "$root"|"$root"/*) ;;
+    *)
+      if [ "$soft" -eq 1 ]; then
+        D_CONFIG_ERROR="invalid store_path '$store_path'"
+        return 2
+      fi
+      die_config "store_path escapes the drafting root: $store_path"
+      ;;
+  esac
+
   D_SOURCE="$source"
   D_MODE="$mode"
   D_REPO="$selected_repo"
   D_ROOT="$root"
+  D_STORE_ROOT="$store_root"
   D_STORE="$store"
   D_OPENSPEC_ROOT="$openspec_root"
   D_VISIBILITY="$visibility"
