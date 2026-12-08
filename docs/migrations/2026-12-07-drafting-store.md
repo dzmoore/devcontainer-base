@@ -45,6 +45,12 @@ base checkout.
    printf '%s\n' "$store_root" "$store_id"
    ```
 
+   If the installed `drafting` symlink predates this change, run the same
+   commands through the checkout copy (`./.devcontainer/bin/drafting path
+   --store-root` and `./.devcontainer/bin/drafting path --store`), or rebuild
+   and reopen the container so the installed command has the store layout and
+   commands.
+
    `drafting path --store-root` prints the store root and exits 4 when no store
    is configured. Stop and fix the configuration instead of creating an
    `openspec/` root in the base.

@@ -335,6 +335,8 @@ store_root="$(drafting path --store-root)"
 store_id="$(drafting path --store)"
 ```
 
+If the installed `drafting` symlink predates the drafting-store change, use the checkout copy (`./.devcontainer/bin/drafting path --store-root` and `./.devcontainer/bin/drafting path --store`) or rebuild and reopen the container so the installed command has the store layout and commands.
+
 Read changes under `<store_root>/openspec/changes/<change>/` and pass
 `--store "$store_id"` on every OpenSpec command. `drafting path --store-root`
 exits 4 when no store is configured; stop and fix the configuration instead of
@@ -432,9 +434,9 @@ The store lifecycle commands are `openspec store setup <id> --path <path> --no-i
 
 #### Remote, local, and fallback modes
 
-`drafting init --repo <owner>/<name>` requires private visibility. It calls `repo visibility` before it clones and refuses a public or unknown repository with exit 3. It never silently creates a store root: a clone without a store root fails unless you pass `--init-store`, which creates the store root with `openspec store setup <id> --path <store root> --no-init-git`.
+`drafting init --repo <owner>/<name>` requires private visibility. It calls `repo visibility` before it clones and refuses a public or unknown repository with exit 3. It never silently creates a store root: a clone without a store root fails unless you pass `--init-store`. With the default `.` `store_path` the helper creates the OpenSpec root with `openspec init --tools none`; with a nested `store_path` it creates the store with `openspec store setup <id> --path <store root> --no-init-git`.
 
-`drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--store-path <rel>` to select the store root under that directory, and `--init-store` to create the store root with `openspec store setup`. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
+`drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--store-path <rel>` to select the store root under that directory, and `--init-store` to create a missing store root. With the default `.` `store_path` it runs `openspec init --tools none`; with a nested `store_path` it runs `openspec store setup <id> --path <store root> --no-init-git`. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
 
 When no source is configured, the helper uses `<project>/.drafting`. The helper derives the project root from its own resolved path, not the current directory, so `.drafting/` stays at the root of the checkout that owns the helper. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
 
