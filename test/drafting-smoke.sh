@@ -7753,7 +7753,7 @@ if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
     invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata multi-store-init multi-store-ensure local-mode local-register local-fallback \
-    path-readonly store-path status multi-store-check store-status check store-check \
+    path-readonly store-path status multi-store-status multi-store-check store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
     stale-stamp parallel-init detached static-privacy
