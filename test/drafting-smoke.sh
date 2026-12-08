@@ -2619,9 +2619,25 @@ case_multi_store_invalid() {
   # A symlink whose target is outside the drafting root is refused too.
   ln -s -- "$outside" "$config_root/stores/outside-link"
   write_store_path_config "$cfg" "stores/outside-link" "$config_root"
+  before="$(tree_snapshot "$config_root")"
   call_resolve
   assert_resolve_status "multi-store-invalid: outside symlink" 2
   assert_store_path_named "multi-store-invalid: outside symlink"
+  after="$(tree_snapshot "$config_root")"
+  if [ "$after" = "$before" ]; then
+    pass "multi-store-invalid: outside symlink writes nothing"
+  else
+    bad "multi-store-invalid: outside symlink changed the drafting tree"
+  fi
+
+  # A symlink in an intermediate component is refused even when the component
+  # after it is a real directory.
+  mkdir -p "$config_root/stores/a/child"
+  ln -s -- "$config_root/stores/a" "$config_root/stores/link-parent"
+  write_store_path_config "$cfg" "stores/link-parent/child" "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-invalid: intermediate symlink" 2
+  assert_store_path_named "multi-store-invalid: intermediate symlink"
 
   # The command path refuses it as well, before it can print a store root.
   run_capture "$ROOT/outside.out" "$ROOT/outside.err" \
@@ -2656,7 +2672,9 @@ case_multi_store_path() {
   local cfg="$PROJECT/.devcontainer/drafting.json"
   local config_root="$ROOT/config-root"
   local store_root="$config_root/stores/a"
-  mkdir -p "$store_root"
+  mkdir -p "$store_root/openspec"
+  printf 'version: 1\n' >"$store_root/openspec/config.yaml"
+  write_store_metadata "$store_root" "cfg-store"
 
   # Bare `path` keeps printing the drafting root, never the store root.
   write_store_path_config "$cfg" "stores/a" "$config_root"
@@ -2689,6 +2707,45 @@ case_multi_store_path() {
     bad "multi-store-path: missing store root writes nothing to stdout (got '$RUN_STDOUT')"
   fi
 
+  # An existing directory that is not an OpenSpec store exits 4, never prints,
+  # and writes nothing.
+  mkdir -p "$config_root/stores/rootless"
+  write_store_path_config "$cfg" "stores/rootless" "$config_root"
+  local before after
+  before="$(tree_snapshot "$config_root")"
+  run_capture "$ROOT/rootless.out" "$ROOT/rootless.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-path: rootless store root" 4
+  after="$(tree_snapshot "$config_root")"
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: rootless store root writes nothing to stdout"
+  else
+    bad "multi-store-path: rootless store root writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+  if [ "$after" = "$before" ]; then
+    pass "multi-store-path: rootless store root writes nothing"
+  else
+    bad "multi-store-path: rootless store root changed the drafting tree"
+  fi
+  if [ -n "$RUN_STDERR" ]; then
+    pass "multi-store-path: rootless store root explains the refusal"
+  else
+    bad "multi-store-path: rootless store root printed no diagnostic"
+  fi
+
+  # An OpenSpec root without store metadata is not a usable store root either.
+  mkdir -p "$config_root/stores/no-metadata/openspec"
+  printf 'version: 1\n' >"$config_root/stores/no-metadata/openspec/config.yaml"
+  write_store_path_config "$cfg" "stores/no-metadata" "$config_root"
+  run_capture "$ROOT/no-metadata.out" "$ROOT/no-metadata.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-path: store root without metadata" 4
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: store root without metadata writes nothing to stdout"
+  else
+    bad "multi-store-path: store root without metadata writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
   # One selector only, and --store-path is not a path command option.
   run_capture "$ROOT/multi.out" "$ROOT/multi.err" \
     "$helper" path --store-root --docs
@@ -2706,6 +2763,16 @@ case_multi_store_path() {
     pass "multi-store-path: --store-path writes nothing to stdout"
   else
     bad "multi-store-path: --store-path writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  # --drafting-root is not a path selector; bare `path` already means the root.
+  run_capture "$ROOT/drafting-root.out" "$ROOT/drafting-root.err" \
+    "$helper" path --drafting-root
+  assert_exit "multi-store-path: path --drafting-root" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: --drafting-root writes nothing to stdout"
+  else
+    bad "multi-store-path: --drafting-root writes nothing to stdout (got '$RUN_STDOUT')"
   fi
 }
 
@@ -2977,6 +3044,50 @@ JSON
   fi
   assert_mentions "multi-store-metadata: missing store ID names store" \
     "$RUN_STDERR" "missing required key 'store'"
+
+  # Metadata that exists but carries no ID is a config error, not a silent
+  # fallback to the config ID.
+  local no_id_root="$config_root/stores/no-id"
+  mkdir -p "$no_id_root/.openspec-store"
+  printf 'version: 1\n' >"$no_id_root/.openspec-store/store.yaml"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "nested-id",
+  "store_path": "stores/no-id"
+}
+JSON
+  run_capture "$ROOT/no-id.out" "$ROOT/no-id.err" "$helper" path --store
+  assert_exit "multi-store-metadata: metadata without an ID" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-metadata: metadata without an ID prints no path"
+  else
+    bad "multi-store-metadata: metadata without an ID prints no path (got '$RUN_STDOUT')"
+  fi
+  assert_mentions "multi-store-metadata: metadata without an ID names metadata" \
+    "$RUN_STDERR" "store metadata"
+
+  # A root with no metadata at all keeps the legacy behavior: the config ID is
+  # printed unchanged.
+  local plain_root="$ROOT/plain-root"
+  mkdir -p "$plain_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$plain_root",
+  "store": "plain-id"
+}
+JSON
+  run_capture "$ROOT/plain.out" "$ROOT/plain.err" "$helper" path --store
+  assert_exit "multi-store-metadata: no metadata keeps the config ID" 0
+  if [ "$RUN_STDOUT" = "plain-id" ]; then
+    pass "multi-store-metadata: no metadata prints the config ID"
+  else
+    bad "multi-store-metadata: no metadata prints the config ID (got '$RUN_STDOUT')"
+  fi
 
   # A legacy config has no store_path: the drafting root is the store root, so
   # the drafting-root metadata is read as before and the output is unchanged.

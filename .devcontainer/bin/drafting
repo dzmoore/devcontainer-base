@@ -287,14 +287,20 @@ crosscheck_store_metadata() {
     :
   else
     status=$?
-    if [ "$status" -ne 2 ]; then
-      return 0
+    if [ "$status" -eq 2 ]; then
+      if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
+        D_CONFIG_ERROR="store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+        return 2
+      fi
+      die_config "store metadata at $root/.openspec-store/store.yaml has an invalid ID"
     fi
+    # The file exists (checked above) but yields no readable ID. Treat it as a
+    # config error rather than silently falling back to the config store ID.
     if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
-      D_CONFIG_ERROR="store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+      D_CONFIG_ERROR="store metadata at $root/.openspec-store/store.yaml has no readable ID"
       return 2
     fi
-    die_config "store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+    die_config "store metadata at $root/.openspec-store/store.yaml has no readable ID"
   fi
   if [ -n "$id" ] && [ "$id" != "$meta_id" ]; then
     if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
@@ -2173,11 +2179,24 @@ do_path() {
   fi
 
   # The store root is a directory under the drafting root; a missing one is a
-  # root-unavailable condition, not a usage error, and prints nothing.
+  # root-unavailable condition, not a usage error, and prints nothing. An
+  # existing directory is only a store root when it carries an OpenSpec root and
+  # readable metadata; anything else is refused without writing.
   if [ "$want" = "store-root" ]; then
     if [ ! -d "$D_STORE_ROOT" ]; then
       printf 'drafting: store root %s is unavailable\n' "$D_STORE_ROOT" |
         redact_text >&2
+      exit 4
+    fi
+    if ! openspec_root_present "$D_STORE_ROOT"; then
+      printf 'drafting: store root %s has no OpenSpec root\n' "$D_STORE_ROOT" |
+        redact_text >&2
+      exit 4
+    fi
+    if [ ! -f "$D_STORE_ROOT/.openspec-store/store.yaml" ] ||
+      ! store_metadata_id "$D_STORE_ROOT" >/dev/null 2>&1; then
+      printf 'drafting: store root %s has no readable store metadata\n' \
+        "$D_STORE_ROOT" | redact_text >&2
       exit 4
     fi
     printf '%s\n' "$D_STORE_ROOT"
