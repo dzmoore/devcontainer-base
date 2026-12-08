@@ -2505,6 +2505,12 @@ assert_store_path_named() {
   fi
 }
 
+# A stable description of every entry and type under a tree, so a refusal can be
+# proven to have written nothing.
+tree_snapshot() {
+  find "$1" -mindepth 1 -printf '%P %y\n' | sort
+}
+
 case_multi_store_config() {
   new_isolated_root
   make_config_fixture
@@ -2576,6 +2582,64 @@ JSON
   call_resolve
   assert_resolve_status "multi-store-config: empty store_path" 2
   assert_store_path_named "multi-store-config: empty store_path"
+}
+
+case_multi_store_invalid() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-invalid: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  local outside="$ROOT/outside"
+  mkdir -p "$config_root/stores/a" "$outside"
+
+  # A symlink that stays inside the drafting root is refused. realpath resolves
+  # it to stores/a, so only a walk of the raw components catches it.
+  ln -s -- "$config_root/stores/a" "$config_root/stores/link"
+  write_store_path_config "$cfg" "stores/link" "$config_root"
+  local before after
+  before="$(tree_snapshot "$config_root")"
+  call_resolve
+  assert_resolve_status "multi-store-invalid: inside symlink" 2
+  assert_store_path_named "multi-store-invalid: inside symlink"
+  after="$(tree_snapshot "$config_root")"
+  if [ "$after" = "$before" ]; then
+    pass "multi-store-invalid: inside symlink writes nothing"
+  else
+    bad "multi-store-invalid: inside symlink changed the drafting tree"
+  fi
+
+  # A symlink whose target is outside the drafting root is refused too.
+  ln -s -- "$outside" "$config_root/stores/outside-link"
+  write_store_path_config "$cfg" "stores/outside-link" "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-invalid: outside symlink" 2
+  assert_store_path_named "multi-store-invalid: outside symlink"
+
+  # The command path refuses it as well, before it can print a store root.
+  run_capture "$ROOT/outside.out" "$ROOT/outside.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-invalid: outside symlink path --store-root" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-invalid: outside symlink writes nothing to stdout"
+  else
+    bad "multi-store-invalid: outside symlink writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  # A nested path made only of real directories is still accepted.
+  mkdir -p "$config_root/stores/real/deep"
+  write_store_path_config "$cfg" "stores/real/deep" "$config_root"
+  call_resolve
+  assert_resolve_status "multi-store-invalid: real nested path" 0
+  assert_resolve_field "multi-store-invalid: real nested path" STORE_ROOT \
+    "$(realpath -m -- "$config_root/stores/real/deep")"
 }
 
 case_multi_store_path() {
@@ -6907,7 +6971,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config multi-store-path multi-store-layout multi-store-metadata local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -6928,6 +6992,7 @@ for requested in "$@"; do
     invalid-config) case_invalid_config ;;
     store-config) case_store_config ;;
     multi-store-config) case_multi_store_config ;;
+    multi-store-invalid) case_multi_store_invalid ;;
     multi-store-path) case_multi_store_path ;;
     multi-store-layout) case_multi_store_layout ;;
     multi-store-metadata) case_multi_store_metadata ;;

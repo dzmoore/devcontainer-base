@@ -125,6 +125,37 @@ reject_symlink_root() {
   fi
 }
 
+# Return 0 and print the first prefix of <relative> under <root> that is a
+# symlink. realpath resolves an inside-root symlink without complaint, so the raw
+# components are walked and each existing prefix is tested with -L. <relative>
+# has already passed config validation: non-empty, relative, and free of '..', a
+# leading '-', '~', and control characters.
+store_path_symlink_component() {
+  local root="${1-}" rest="${2-}" part prefix
+  prefix="$root"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      */*)
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        ;;
+      *)
+        part="$rest"
+        rest=""
+        ;;
+    esac
+    case "$part" in
+      ""|.) continue ;;
+    esac
+    prefix="$prefix/$part"
+    if [ -L "$prefix" ]; then
+      printf '%s\n' "$prefix"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Return 0 when $1 is at least version $2 under version-sort ordering.
 version_at_least() {
   local have="${1%%[[:space:]]*}" want="$2" lowest
@@ -1013,6 +1044,17 @@ resolve_drafting() {
       die_config "store_path escapes the drafting root: $store_path"
       ;;
   esac
+
+  # A store_path may not traverse a symlink, even one that resolves back inside
+  # the drafting root. The realpath above follows such a link silently, so walk
+  # the raw components and refuse before any metadata read or command.
+  if store_path_symlink_component "$root" "$store_path" >/dev/null; then
+    if [ "$soft" -eq 1 ]; then
+      D_CONFIG_ERROR="store_path traverses a symlink: $store_path"
+      return 2
+    fi
+    die_config "store_path traverses a symlink: $store_path"
+  fi
 
   # Committed metadata lives at the store root, never the drafting root: a
   # container of stores can carry container metadata at the drafting root and a
