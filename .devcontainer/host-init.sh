@@ -13,6 +13,30 @@ umask 077
 mkdir -p "$HOST_CONFIG_DIR/secrets" "$HOST_CONFIG_DIR/agents" "$HOST_CONFIG_DIR/skills"
 chmod 700 "$HOST_CONFIG_DIR" "$HOST_CONFIG_DIR/secrets"
 
+# The local drafting fallback is an empty, private store root. A later
+# `drafting use-local` or `drafting ensure` materializes the store; host-init
+# only guarantees the directory exists with mode 700. Never follow a
+# pre-existing symlink or replace a non-directory entry: either would touch
+# something outside the project or destroy user data.
+drafting_fallback="$project_root/.drafting"
+if [ -L "$drafting_fallback" ]; then
+  printf 'host-init: warning: %s is a symlink; leaving it untouched\n' \
+    "$drafting_fallback" >&2
+elif [ -e "$drafting_fallback" ] && [ ! -d "$drafting_fallback" ]; then
+  printf 'host-init: warning: %s exists and is not a directory; leaving it untouched\n' \
+    "$drafting_fallback" >&2
+elif [ -d "$drafting_fallback" ]; then
+  if ! chmod 700 -- "$drafting_fallback" 2>/dev/null; then
+    printf 'host-init: warning: could not set mode 700 on %s\n' \
+      "$drafting_fallback" >&2
+  fi
+else
+  if ! mkdir -m 700 -- "$drafting_fallback"; then
+    printf 'host-init: warning: could not create %s\n' \
+      "$drafting_fallback" >&2
+  fi
+fi
+
 umask 022
 mkdir -p "$project_root/repos"
 
@@ -23,12 +47,22 @@ if git -C "$project_root" rev-parse --git-dir >/dev/null 2>&1; then
     *) exclude_path="$project_root/$exclude_path" ;;
   esac
   mkdir -p "$(dirname "$exclude_path")"
-  if ! grep -qxF 'repos/' "$exclude_path" 2>/dev/null; then
-    if [ -s "$exclude_path" ] && [ "$(tail -c 1 "$exclude_path" | wc -l)" -eq 0 ]; then
-      printf '\n' >>"$exclude_path"
+  ensure_exclude() {
+    local pattern="$1"
+    if ! grep -qxF -- "$pattern" "$exclude_path" 2>/dev/null; then
+      if [ -s "$exclude_path" ] && [ "$(tail -c 1 "$exclude_path" | wc -l)" -eq 0 ]; then
+        printf '\n' >>"$exclude_path"
+      fi
+      printf '%s\n' "$pattern" >>"$exclude_path"
     fi
-    printf '%s\n' 'repos/' >>"$exclude_path"
-  fi
+  }
+  for pattern in \
+    'repos/' \
+    '.drafting/' \
+    '.devcontainer/drafting.json' \
+    '.devcontainer/.drafting.lock'; do
+    ensure_exclude "$pattern"
+  done
 fi
 
 printf 'Host config: %s\n' "$HOST_CONFIG_DIR"

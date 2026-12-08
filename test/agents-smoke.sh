@@ -137,6 +137,59 @@ for needle in \
   contains "$agents" "$needle" "AGENTS.md ledger rule contains: $needle"
 done
 
+# 8. The drafting-repository subsection: agents resolve the root and store ID
+#    with `drafting path`, route drafting changes with --store, leave the base
+#    store-optional, and surface the local-only fallback warning. These markers
+#    come from DOCS-CONTRACT.md; the copy-writer owns the prose, so each missing
+#    marker is a normal FAIL rather than an early exit.
+for needle in \
+  'drafting path' \
+  'drafting path --store' \
+  'never hardcode' \
+  'private repository' \
+  'store ID' \
+  '--store' \
+  'openspec new change' \
+  'openspec status' \
+  'openspec validate' \
+  'openspec archive' \
+  'control-plane' \
+  'no `--store`' \
+  'openspec/' \
+  'store-optional' \
+  'no `store:` line' \
+  'references:' \
+  'optional' \
+  'local-only' \
+  'unbacked' \
+  'unsynced' \
+  'surface' \
+  'warn' \
+  'openspec store setup' \
+  'openspec store register' \
+  'openspec store doctor' \
+  'machine registry' \
+  'never committed' \
+  'Beads' \
+  'out of scope'; do
+  contains "$agents" "$needle" "AGENTS.md documents drafting marker: $needle"
+done
+
+# 8b. Public agent instructions carry no real token shape or credential-bearing
+#     URL. Private repository-name scanning is the static-privacy gate
+#     (task 11.2).
+token_re='gh[p]_[A-Za-z0-9]{36}|github_''pat_[A-Za-z0-9_]{60,}|AK[I]A[0-9A-Z]{16}'
+if grep -qE -- "$token_re" "$agents"; then
+  bad "AGENTS.md carries no token shape"
+else
+  pass "AGENTS.md carries no token shape"
+fi
+if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$agents"; then
+  bad "AGENTS.md carries no credential-bearing URL"
+else
+  pass "AGENTS.md carries no credential-bearing URL"
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "AGENTS SMOKE FAILED" >&2
   exit 1

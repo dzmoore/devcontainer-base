@@ -1321,6 +1321,43 @@ check(re.search(r'ln\s+-s(?:f)?n?\s+/workspace/repos\s+/worktrees', post) is not
 check('ln -sfn "$src" "$HOME/.local/bin/repo"' in post,
       'post-create.sh must symlink the repo helper into ~/.local/bin')
 
+# --- drafting helper install and local fallback repair ---
+drafting_helper = repo / '.devcontainer' / 'bin' / 'drafting'
+check(drafting_helper.is_file(), '.devcontainer/bin/drafting missing')
+check(os.access(drafting_helper, os.X_OK), '.devcontainer/bin/drafting must be executable')
+check('src="/workspace/.devcontainer/bin/drafting"' in post,
+      'post-create.sh must install the drafting helper from the repo bin')
+check(re.search(
+    r'if \[ -x "\$src" \]; then\n'
+    r'\s*ln -sfn "\$src" "\$HOME/\.local/bin/drafting"\n'
+    r'fi', post) is not None,
+      'post-create.sh must symlink the drafting helper only when executable')
+check('registry.yaml' not in post and 'openspec/stores' not in post,
+      'post-create.sh must not create or copy the machine store registry')
+check(re.search(r'(?m)^\s*mkdir[^\n]*/workspace/\.drafting\b', post) is None,
+      'post-create.sh must not create /workspace/.drafting')
+fallback_block = re.search(
+    r'if \[ -L /workspace/\.drafting \]; then\n'
+    r'(?P<symlink>.*?)'
+    r'\nelif \[ -d /workspace/\.drafting \]; then\n'
+    r'(?P<real_dir>.*?)'
+    r'\nfi\b', post, re.S)
+check(fallback_block is not None,
+      'post-create.sh must guard a symlinked /workspace/.drafting before chmod')
+if fallback_block is not None:
+    check('>&2' in fallback_block.group('symlink'),
+          'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
+    check('chmod' not in fallback_block.group('symlink'),
+          'post-create.sh must not chmod a symlinked /workspace/.drafting')
+    check('chmod 700 /workspace/.drafting' in fallback_block.group('real_dir'),
+          'post-create.sh must chmod a real /workspace/.drafting to mode 700')
+    check('if ! chmod 700 /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
+          'post-create.sh must treat the fallback chmod as best-effort')
+    check('WARNING: could not set mode 700 on /workspace/.drafting' in fallback_block.group('real_dir'),
+          'post-create.sh must warn when the fallback chmod fails')
+    check('>&2' in fallback_block.group('real_dir'),
+          'post-create.sh must warn on stderr when the fallback chmod fails')
+
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
 check(repo_helper.is_file(), '.devcontainer/bin/repo missing')
@@ -1863,10 +1900,11 @@ check_eq "env: STARSHIP_CONFIG" /workspace/.devcontainer/starship.toml "${STARSH
 check_eq "env: EDITOR" nvim "${EDITOR:-}"
 check_eq "env: KUBECONFIG" /home/developer/.kube/config "${KUBECONFIG:-}"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app; do
+for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting; do
   check "command: $c" command -v "$c"
 done
 check "run: gh-app-token help" gh-app-token --help
+check "run: drafting help" drafting --help
 check "run: gh-app-token missing config" bash -c \
   'out=$(env -u GITHUB_APP_CLIENT_ID -u GITHUB_APP_ID -u GITHUB_APP_INSTALLATION_ID \
        -u GITHUB_APP_PRIVATE_KEY_FILE -u GITHUB_API_URL -u GITHUB_SERVER_URL \
