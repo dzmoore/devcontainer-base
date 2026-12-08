@@ -4977,6 +4977,145 @@ JSON
     store_path .
 }
 
+# check reports the store root itself: OK for a healthy nested store, FAIL for a
+# missing or mismatched one, and exit 2 for an invalid store_path. Layout is
+# checked under the store root, and the report never echoes an absolute path.
+case_multi_store_check() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-check: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "multi-store-check: openspec is installed"
+    return 0
+  fi
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/check-root"
+  local store_root="$config_root/stores/a"
+
+  run_capture "$ROOT/setup.out" "$ROOT/setup.err" \
+    "$real_openspec" store setup check-nested --path "$store_root" \
+    --no-init-git --json
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    bad "multi-store-check: nested store fixture is created (got $RUN_STATUS)"
+    return 0
+  fi
+  mkdir -p "$store_root/docs" "$store_root/issues" "$store_root/ledger"
+
+  check_has() {
+    if printf '%s\n' "$RUN_STDOUT" | grep -qF -- "$1"; then
+      pass "multi-store-check: $2"
+    else
+      bad "multi-store-check: $2"
+    fi
+  }
+  check_lacks() {
+    if printf '%s\n' "$RUN_STDOUT" | grep -qE -- "$1"; then
+      bad "multi-store-check: $2"
+    else
+      pass "multi-store-check: $2"
+    fi
+  }
+  assert_no_absolute_path() {
+    if printf '%s\n' "$RUN_STDOUT" |
+      grep -qE '(^|[[:space:]])/[^[:space:]]+'; then
+      bad "multi-store-check: $1 names no absolute path"
+    else
+      pass "multi-store-check: $1 names no absolute path"
+    fi
+  }
+
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "check-nested",
+  "store_path": "stores/a"
+}
+JSON
+
+  # A registered, healthy nested store is OK and exits 0 with no warnings.
+  run_capture "$ROOT/healthy.out" "$ROOT/healthy.err" "$helper" check
+  assert_exit "multi-store-check: healthy nested store" 0
+  check_has "OK store-root" "healthy nested store"
+  check_lacks '^(WARN|FAIL) ' "healthy nested store has no warnings or failures"
+  assert_no_absolute_path "healthy nested store"
+  if [ -z "$RUN_STDERR" ]; then
+    pass "multi-store-check: healthy nested store writes nothing to stderr"
+  else
+    bad "multi-store-check: healthy nested store writes nothing to stderr (got '$RUN_STDERR')"
+  fi
+
+  # Layout checks resolve under the store root: removing the nested docs while a
+  # drafting-root docs exists still warns, so the drafting-root copy is not used.
+  mkdir -p "$config_root/docs"
+  rm -rf "$store_root/docs"
+  run_capture "$ROOT/layout.out" "$ROOT/layout.err" "$helper" check
+  assert_exit "multi-store-check: missing store-root layout" 0
+  check_has "WARN layout-docs" "layout is checked under the store root"
+  rm -rf "$config_root/docs"
+  mkdir -p "$store_root/docs"
+
+  # A missing nested store fails the store-root check and exits 1.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "check-nested",
+  "store_path": "stores/missing"
+}
+JSON
+  run_capture "$ROOT/missing.out" "$ROOT/missing.err" "$helper" check
+  assert_exit "multi-store-check: missing nested store" 1
+  check_has "FAIL store-root" "missing nested store"
+  assert_no_absolute_path "missing nested store"
+
+  # A config ID that disagrees with the store-root metadata fails the
+  # store-root check and exits 1.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "other-nested",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/mismatch.out" "$ROOT/mismatch.err" "$helper" check
+  assert_exit "multi-store-check: config ID mismatch" 1
+  check_has "FAIL store-root" "config ID mismatch"
+  assert_no_absolute_path "config ID mismatch"
+
+  # An invalid store_path is a config error: exit 2 with a store-root or
+  # config-error line and no absolute path.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "check-nested",
+  "store_path": "../escape"
+}
+JSON
+  run_capture "$ROOT/invalid.out" "$ROOT/invalid.err" "$helper" check
+  assert_exit "multi-store-check: invalid store_path" 2
+  if printf '%s\n' "$RUN_STDOUT" | grep -qE '^FAIL (store-root|store)(: |$)'; then
+    pass "multi-store-check: invalid store_path names the failure"
+  else
+    bad "multi-store-check: invalid store_path names the failure"
+  fi
+  assert_no_absolute_path "invalid store_path"
+}
+
 # Check reports health without writing. It resolves through the same precedence
 # path as path and status, tags every line, and exits 4 for a missing root, 3 for
 # a privacy refusal, 2 for a missing store ID, and 1 for an operational failure.
@@ -7614,7 +7753,7 @@ if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
     invalid-config store-config multi-store-config multi-store-invalid multi-store-path multi-store-layout multi-store-metadata multi-store-init multi-store-ensure local-mode local-register local-fallback \
-    path-readonly store-path status store-status check store-check \
+    path-readonly store-path status multi-store-check store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
     stale-stamp parallel-init detached static-privacy
@@ -7647,6 +7786,7 @@ for requested in "$@"; do
     store-path) case_store_path ;;
     status) case_status ;;
     multi-store-status) case_multi_store_status ;;
+    multi-store-check) case_multi_store_check ;;
     store-status) case_store_status ;;
     check) case_check ;;
     store-check) case_store_check ;;

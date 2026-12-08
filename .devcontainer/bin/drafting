@@ -339,6 +339,7 @@ crosscheck_store_metadata() {
   fi
   if [ -n "$id" ] && [ "$id" != "$meta_id" ]; then
     if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
+      D_STORE_ROOT_MISMATCH=1
       D_CONFIG_ERROR="config store '$id' does not match metadata store '$meta_id'"
       return 2
     fi
@@ -811,6 +812,7 @@ resolve_drafting() {
   local soft="${DRAFTING_RESOLVE_SOFT:-0}"
   D_ROOT_MISSING=0
   D_CONFIG_ERROR=""
+  D_STORE_ROOT_MISMATCH=0
   local cli_repo="" cli_local="" cli_store=""
   local have_cli_repo=0 have_cli_local=0 have_cli_store=0
   while [ "$#" -gt 0 ]; do
@@ -2694,6 +2696,20 @@ do_check() {
   fi
 
   if [ "$resolve_status" -ne 0 ]; then
+    # A metadata ID disagreement is a store-root failure (exit 1), not a usage
+    # error: the configured root is present but names another store.
+    if [ "${D_STORE_ROOT_MISMATCH:-0}" -eq 1 ]; then
+      check_fail store-root "store root metadata names a different store"
+      exit 1
+    fi
+    # An unparsable config can embed the absolute config path, which the report
+    # never prints. Report the failure by check name instead.
+    case "${D_CONFIG_ERROR:-}" in
+      "invalid config "*)
+        check_fail store-root "config is invalid"
+        exit 2
+        ;;
+    esac
     printf 'FAIL store: %s\n' "${D_CONFIG_ERROR:-cannot resolve a safe store ID}"
     exit 2
   fi
@@ -2702,6 +2718,7 @@ do_check() {
   CHECK_FAILURES=0
   local exit_code=0 privacy=0 root_missing=0 store_valid=1
   local registration doctor stamp name path
+  local store_root_reason=""
 
   # The report names checks and states, not paths or IDs: a remote default root
   # and a derived store ID can both contain the private repository slug.
@@ -2710,6 +2727,28 @@ do_check() {
   else
     check_fail root "drafting root is unavailable"
     root_missing=1
+  fi
+
+  # The store root is a distinct location under the drafting root. It must be a
+  # real OpenSpec store in its own right (an OpenSpec root plus readable
+  # metadata) and, when the store ID is registered, the registry must name the
+  # same live path. Missing and unhealthy never fall back to the drafting root.
+  if [ ! -d "${D_STORE_ROOT:-}" ]; then
+    store_root_reason="store root is unavailable"
+  elif ! openspec_root_present "$D_STORE_ROOT"; then
+    store_root_reason="store root has no OpenSpec root"
+  elif [ ! -f "$D_STORE_ROOT/.openspec-store/store.yaml" ]; then
+    store_root_reason="store root has no store metadata"
+  elif ! store_metadata_id "$D_STORE_ROOT" >/dev/null 2>&1; then
+    store_root_reason="store root metadata is unreadable"
+  elif [ -n "${D_STORE:-}" ] &&
+    store_other_existing_root "$D_STORE" "$D_STORE_ROOT" >/dev/null; then
+    store_root_reason="store root differs from the registered store path"
+  fi
+  if [ -z "$store_root_reason" ]; then
+    check_ok store-root
+  else
+    check_fail store-root "$store_root_reason"
   fi
 
   if [ -z "${D_STORE:-}" ]; then
