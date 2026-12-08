@@ -2841,18 +2841,20 @@ case_multi_store_metadata() {
   write_store_metadata "$config_root" "container-id"
   write_store_metadata "$store_root" "nested-id"
 
-  # The config omits `store`; the committed metadata at stores/a is
-  # authoritative, so --store must print the nested ID, not the container ID.
+  # The config names the nested store ID. The drafting root's metadata says
+  # container-id, so a helper that cross-checked the drafting root would fail;
+  # matching against the store-root metadata proves where the read happens.
   write_config "$cfg" <<JSON
 {
   "version": 1,
   "mode": "local",
   "path": "$config_root",
+  "store": "nested-id",
   "store_path": "stores/a"
 }
 JSON
   run_capture "$ROOT/nested.out" "$ROOT/nested.err" "$helper" path --store
-  assert_exit "multi-store-metadata: nested metadata ID" 0
+  assert_exit "multi-store-metadata: store-root metadata authority" 0
   if [ "$RUN_STDOUT" = "nested-id" ]; then
     pass "multi-store-metadata: --store prints the nested metadata ID"
   else
@@ -2892,24 +2894,25 @@ JSON
     bad "multi-store-metadata: mismatch before --docs prints no path (got '$RUN_STDOUT')"
   fi
 
-  # A config ID that matches the nested metadata is accepted even though the
-  # drafting-root container metadata names a different store.
+  # The config still has to carry the store ID: store_path does not make it
+  # optional, even when the store-root metadata names a store.
   write_config "$cfg" <<JSON
 {
   "version": 1,
   "mode": "local",
   "path": "$config_root",
-  "store": "nested-id",
   "store_path": "stores/a"
 }
 JSON
-  run_capture "$ROOT/match.out" "$ROOT/match.err" "$helper" path --store
-  assert_exit "multi-store-metadata: matching config ID" 0
-  if [ "$RUN_STDOUT" = "nested-id" ]; then
-    pass "multi-store-metadata: matching config ID prints the nested ID"
+  run_capture "$ROOT/no-store.out" "$ROOT/no-store.err" "$helper" path --store
+  assert_exit "multi-store-metadata: missing store ID" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-metadata: missing store ID prints no path"
   else
-    bad "multi-store-metadata: matching config ID prints the nested ID (got '$RUN_STDOUT')"
+    bad "multi-store-metadata: missing store ID prints no path (got '$RUN_STDOUT')"
   fi
+  assert_mentions "multi-store-metadata: missing store ID names store" \
+    "$RUN_STDERR" "missing required key 'store'"
 
   # A legacy config has no store_path: the drafting root is the store root, so
   # the drafting-root metadata is read as before and the output is unchanged.

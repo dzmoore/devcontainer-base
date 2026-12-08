@@ -654,8 +654,7 @@ verified_at = ""
 if "openspec_root" in data:
     openspec_root = check_relative("openspec_root", data["openspec_root"])
 
-store_path_present = "store_path" in data
-if store_path_present:
+if "store_path" in data:
     store_path = check_store_path("store_path", data["store_path"])
 
 if "store" in data:
@@ -671,7 +670,7 @@ if mode == "remote":
     component = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
     if not component.fullmatch(owner) or not component.fullmatch(name):
         fail("repo must be <owner>/<name>")
-    if not store and not store_path_present:
+    if not store:
         fail("missing required key 'store'")
     if "path" in data:
         path_value = check_text("path", data["path"])
@@ -685,7 +684,7 @@ else:
     path_value = check_text("path", require("path"))
     if not path_value.startswith("/"):
         fail("local path must be absolute")
-    if not store and not store_path_present:
+    if not store:
         fail("missing required key 'store'")
     if "visibility" in data:
         visibility = check_text("visibility", data["visibility"])
