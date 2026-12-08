@@ -1304,26 +1304,18 @@ case_store_routing() {
     return 0
   fi
 
-  local base_config="$REPO/openspec/config.yaml"
-  local base_change="$REPO/openspec/changes/add-drafting-repository"
-  if [ ! -f "$base_config" ]; then
-    bad "store-routing: base openspec/config.yaml exists"
-    return 0
-  fi
-
-  # The base stays store-optional: no store line and no change routed into it.
-  if grep -q '^store:' "$base_config"; then
-    bad "store-routing: base openspec/config.yaml has no store line"
+  # The base is rootless: it has no local OpenSpec root or config, so the
+  # disposable store below is the only place the change can land.
+  if [ ! -d "$REPO/openspec" ]; then
+    pass "store-routing: base has no openspec root"
   else
-    pass "store-routing: base openspec/config.yaml has no store line"
+    bad "store-routing: base has no openspec root"
   fi
-  if [ -d "$base_change" ]; then
-    pass "store-routing: base openspec/ remains the control-plane root"
+  if [ ! -e "$REPO/openspec/config.yaml" ]; then
+    pass "store-routing: base has no openspec/config.yaml"
   else
-    bad "store-routing: base openspec/ remains the control-plane root"
+    bad "store-routing: base has no openspec/config.yaml"
   fi
-  local base_before
-  base_before="$(sha256sum "$base_config" | awk '{print $1}')"
 
   # Record every routed invocation with argument boundaries.
   local shim="$ROOT/shim"
@@ -1442,10 +1434,11 @@ EOF
     bad "store-routing: all routed commands carry --store as one argument (got $total)"
   fi
 
-  if [ "$base_before" = "$(sha256sum "$base_config" | awk '{print $1}')" ]; then
-    pass "store-routing: routing leaves the base config read-only"
+  # Archiving leaves no change or archive directory in the rootless base.
+  if [ ! -e "$REPO/openspec/changes/archive" ]; then
+    pass "store-routing: archive is not created in the base root"
   else
-    bad "store-routing: routing leaves the base config read-only"
+    bad "store-routing: archive is not created in the base root"
   fi
 
   # The helper exposes the quoted flag and never evaluates shell text.
