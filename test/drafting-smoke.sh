@@ -2821,6 +2821,115 @@ JSON
   done
 }
 
+case_multi_store_metadata() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-metadata: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  local store_root="$config_root/stores/a"
+  mkdir -p "$store_root"
+  # The drafting root carries container metadata and the selected nested store
+  # carries different metadata. Only the nested metadata may name the store.
+  write_store_metadata "$config_root" "container-id"
+  write_store_metadata "$store_root" "nested-id"
+
+  # The config omits `store`; the committed metadata at stores/a is
+  # authoritative, so --store must print the nested ID, not the container ID.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/nested.out" "$ROOT/nested.err" "$helper" path --store
+  assert_exit "multi-store-metadata: nested metadata ID" 0
+  if [ "$RUN_STDOUT" = "nested-id" ]; then
+    pass "multi-store-metadata: --store prints the nested metadata ID"
+  else
+    bad "multi-store-metadata: --store prints the nested metadata ID (got '$RUN_STDOUT')"
+  fi
+
+  # A config ID that disagrees with the nested metadata is a config error that
+  # names both IDs and prints no path.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "other-id",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/mismatch.out" "$ROOT/mismatch.err" "$helper" path --store
+  assert_exit "multi-store-metadata: mismatched config ID" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-metadata: mismatch prints no path"
+  else
+    bad "multi-store-metadata: mismatch prints no path (got '$RUN_STDOUT')"
+  fi
+  assert_mentions "multi-store-metadata: mismatch names the config ID" \
+    "$RUN_STDERR" "other-id"
+  assert_mentions "multi-store-metadata: mismatch names the metadata ID" \
+    "$RUN_STDERR" "nested-id"
+
+  # The cross-check runs before any output, not only for --store.
+  run_capture "$ROOT/mismatch-docs.out" "$ROOT/mismatch-docs.err" \
+    "$helper" path --docs
+  assert_exit "multi-store-metadata: mismatch before --docs" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-metadata: mismatch before --docs prints no path"
+  else
+    bad "multi-store-metadata: mismatch before --docs prints no path (got '$RUN_STDOUT')"
+  fi
+
+  # A config ID that matches the nested metadata is accepted even though the
+  # drafting-root container metadata names a different store.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "nested-id",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/match.out" "$ROOT/match.err" "$helper" path --store
+  assert_exit "multi-store-metadata: matching config ID" 0
+  if [ "$RUN_STDOUT" = "nested-id" ]; then
+    pass "multi-store-metadata: matching config ID prints the nested ID"
+  else
+    bad "multi-store-metadata: matching config ID prints the nested ID (got '$RUN_STDOUT')"
+  fi
+
+  # A legacy config has no store_path: the drafting root is the store root, so
+  # the drafting-root metadata is read as before and the output is unchanged.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "container-id"
+}
+JSON
+  run_capture "$ROOT/legacy.out" "$ROOT/legacy.err" "$helper" path --store
+  assert_exit "multi-store-metadata: legacy config" 0
+  if [ "$RUN_STDOUT" = "container-id" ]; then
+    pass "multi-store-metadata: legacy config reads the drafting-root metadata"
+  else
+    bad "multi-store-metadata: legacy config reads the drafting-root metadata (got '$RUN_STDOUT')"
+  fi
+}
+
 case_local_mode() {
   new_isolated_root
   make_config_fixture
@@ -6795,7 +6904,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config multi-store-path multi-store-layout local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-path multi-store-layout multi-store-metadata local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -6818,6 +6927,7 @@ for requested in "$@"; do
     multi-store-config) case_multi_store_config ;;
     multi-store-path) case_multi_store_path ;;
     multi-store-layout) case_multi_store_layout ;;
+    multi-store-metadata) case_multi_store_metadata ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;

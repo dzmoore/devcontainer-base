@@ -241,6 +241,40 @@ print(value)
 PY
 }
 
+# Cross-check the resolved store ID against the committed metadata at the store
+# root. The metadata is the committed authority; a disagreement is exit 2
+# before any command emits output. A missing store root or metadata is left to
+# the caller's own missing-store handling, and this helper never writes. In soft
+# resolution (check, ensure) the failure is reported through D_CONFIG_ERROR and
+# a return status instead of exiting.
+crosscheck_store_metadata() {
+  local root="${1-}" id="${2-}" meta_id status=0
+  if [ -z "$root" ] || [ ! -f "$root/.openspec-store/store.yaml" ]; then
+    return 0
+  fi
+  if meta_id="$(store_metadata_id "$root" 2>/dev/null)"; then
+    :
+  else
+    status=$?
+    if [ "$status" -ne 2 ]; then
+      return 0
+    fi
+    if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
+      D_CONFIG_ERROR="store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+      return 2
+    fi
+    die_config "store metadata at $root/.openspec-store/store.yaml has an invalid ID"
+  fi
+  if [ -n "$id" ] && [ "$id" != "$meta_id" ]; then
+    if [ "${DRAFTING_RESOLVE_SOFT:-0}" -eq 1 ]; then
+      D_CONFIG_ERROR="config store '$id' does not match metadata store '$meta_id'"
+      return 2
+    fi
+    die_config "config store '$id' does not match metadata store '$meta_id'"
+  fi
+  return 0
+}
+
 store_list_json() {
   command -v openspec >/dev/null 2>&1 || return 1
   capture_redacted openspec store list --json || return $?
@@ -620,7 +654,8 @@ verified_at = ""
 if "openspec_root" in data:
     openspec_root = check_relative("openspec_root", data["openspec_root"])
 
-if "store_path" in data:
+store_path_present = "store_path" in data
+if store_path_present:
     store_path = check_store_path("store_path", data["store_path"])
 
 if "store" in data:
@@ -636,7 +671,7 @@ if mode == "remote":
     component = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
     if not component.fullmatch(owner) or not component.fullmatch(name):
         fail("repo must be <owner>/<name>")
-    if not store:
+    if not store and not store_path_present:
         fail("missing required key 'store'")
     if "path" in data:
         path_value = check_text("path", data["path"])
@@ -650,7 +685,7 @@ else:
     path_value = check_text("path", require("path"))
     if not path_value.startswith("/"):
         fail("local path must be absolute")
-    if not store:
+    if not store and not store_path_present:
         fail("missing required key 'store'")
     if "visibility" in data:
         visibility = check_text("visibility", data["visibility"])
@@ -900,14 +935,6 @@ resolve_drafting() {
     else
       visibility="unknown"
     fi
-    if [ -z "$store" ] && [ -f "$root/.openspec-store/store.yaml" ]; then
-      if ! store="$(store_metadata_id "$root" 2>/dev/null)"; then
-        store=""
-      fi
-    fi
-    if [ -z "$store" ] && [ -d "$root" ] && [ "$soft" -eq 0 ]; then
-      die_config "missing store ID for $selected_repo"
-    fi
   elif [ "$config_present" -eq 1 ]; then
     mode="$cfg_mode"
     source="config"
@@ -970,11 +997,6 @@ resolve_drafting() {
         exit 4
       fi
     fi
-    if [ -z "$store" ] && [ -f "$root/.openspec-store/store.yaml" ]; then
-      if ! store="$(store_metadata_id "$root" 2>/dev/null)"; then
-        store=""
-      fi
-    fi
   fi
 
   # The store root is the drafting root plus the optional relative store_path.
@@ -992,6 +1014,30 @@ resolve_drafting() {
       die_config "store_path escapes the drafting root: $store_path"
       ;;
   esac
+
+  # Committed metadata lives at the store root, never the drafting root: a
+  # container of stores can carry container metadata at the drafting root and a
+  # different ID under store_path. Derive a missing store ID from the store root.
+  if [ -z "$store" ] && [ -f "$store_root/.openspec-store/store.yaml" ]; then
+    if ! store="$(store_metadata_id "$store_root" 2>/dev/null)"; then
+      store=""
+    fi
+  fi
+
+  # A remote or local source with a live root and no ID is a config error. The
+  # fallback stays soft here; path and status report the missing ID themselves.
+  if [ -z "$store" ] && [ "$soft" -eq 0 ] && [ -d "$root" ] &&
+    { [ "$mode" = "remote" ] || [ "$mode" = "local" ]; }; then
+    if [ "$mode" = "remote" ]; then
+      die_config "missing store ID for $selected_repo"
+    fi
+    die_config "missing store ID for local path"
+  fi
+
+  # Cross-check the resolved store ID against the committed metadata at the
+  # store root before any command emits output. A mismatch is exit 2 even for a
+  # read-only command, and this never writes.
+  crosscheck_store_metadata "$store_root" "$store" || return $?
 
   D_SOURCE="$source"
   D_MODE="$mode"
