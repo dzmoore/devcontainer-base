@@ -3168,9 +3168,29 @@ case_multi_store_init() {
   local helper="$PROJECT/.devcontainer/bin/drafting"
   local cfg="$PROJECT/.devcontainer/drafting.json"
 
+  # Record every openspec invocation with argument boundaries so the literal
+  # store setup --path argument can be pinned.
+  local real_openspec
+  real_openspec="$(command -v openspec)"
+  if [ -z "$real_openspec" ]; then
+    bad "multi-store-init: openspec is installed"
+    return 0
+  fi
+  local shim="$ROOT/shim"
+  mkdir -p "$shim"
+  cat >"$shim/openspec" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do printf '<%s>' "\$arg"; done >>"$ROOT/openspec.log"
+printf '\n' >>"$ROOT/openspec.log"
+exec "$real_openspec" "\$@"
+EOF
+  chmod +x "$shim/openspec"
+  export PATH="$shim:$PATH"
+
   # A nested remote store with --init-store is created at the nested root, not
   # at the clone root, and registered by its absolute realpath.
   make_remote_plain_fixture acme/nested-repo
+  : >"$ROOT/openspec.log"
   run_capture "$ROOT/nested.out" "$ROOT/nested.err" \
     env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
     --store nested-id --store-path stores/a --init-store
@@ -3178,6 +3198,15 @@ case_multi_store_init() {
   local nested_clone nested_store
   nested_clone="$(realpath -m -- "$REPO_ROOT/acme/nested-repo")"
   nested_store="$(realpath -m -- "$nested_clone/stores/a")"
+  local setup_path
+  setup_path="$(sed -n 's/.*<--path><\([^>]*\)>.*/\1/p' "$ROOT/openspec.log" |
+    head -n 1)"
+  if [ "$setup_path" = "$nested_store" ] &&
+    [ "${setup_path#/}" != "$setup_path" ]; then
+    pass "multi-store-init: store setup --path is the absolute store root"
+  else
+    bad "multi-store-init: store setup --path is the absolute store root (got '$setup_path')"
+  fi
   if [ "$RUN_STDOUT" = "$nested_clone" ]; then
     pass "multi-store-init: nested remote prints the drafting root"
   else
@@ -3228,6 +3257,59 @@ case_multi_store_init() {
     bad "multi-store-init: missing nested creates no nested layout"
   fi
 
+  # An existing rootless nested directory without --init-store exits 1 and
+  # leaves its data, the config, and the registry alone.
+  local rootless_work
+  rootless_work="$(fixture_work_dir acme/init-rootless)"
+  mkdir -p "$rootless_work/stores/a"
+  printf 'keep\n' >"$rootless_work/stores/a/keep.txt"
+  printf 'fixture\n' >"$rootless_work/README.md"
+  publish_remote_fixture acme/init-rootless "$rootless_work"
+  rm -f -- "$cfg"
+  run_capture "$ROOT/rootless-existing.out" "$ROOT/rootless-existing.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/init-rootless \
+    --store rootless-id --store-path stores/a
+  assert_exit "multi-store-init: rootless existing nested without --init-store" 1
+  local rootless_clone
+  rootless_clone="$(realpath -m -- "$REPO_ROOT/acme/init-rootless")"
+  if [ ! -e "$cfg" ]; then
+    pass "multi-store-init: rootless existing nested writes no config"
+  else
+    bad "multi-store-init: rootless existing nested writes no config"
+  fi
+  if [ "$(cat "$rootless_clone/stores/a/keep.txt" 2>/dev/null)" = "keep" ] &&
+    [ ! -e "$rootless_clone/stores/a/docs" ] &&
+    [ ! -e "$rootless_clone/docs" ]; then
+    pass "multi-store-init: rootless existing nested keeps its data and writes no layout"
+  else
+    bad "multi-store-init: rootless existing nested keeps its data and writes no layout"
+  fi
+  assert_registration "multi-store-init: rootless existing nested is not registered" \
+    rootless-id unregistered
+
+  # An existing healthy nested store without --init-store is registered as-is
+  # and needs no store setup.
+  make_remote_nested_store_fixture acme/init-existing existing-id stores/a
+  rm -f -- "$cfg"
+  : >"$ROOT/openspec.log"
+  run_capture "$ROOT/existing-nested.out" "$ROOT/existing-nested.err" \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/init-existing \
+    --store-path stores/a
+  assert_exit "multi-store-init: existing healthy nested without --init-store" 0
+  local existing_clone existing_store
+  existing_clone="$(realpath -m -- "$REPO_ROOT/acme/init-existing")"
+  existing_store="$(realpath -m -- "$existing_clone/stores/a")"
+  assert_config_value "multi-store-init: existing nested store" "$cfg" store existing-id
+  assert_config_value "multi-store-init: existing nested store_path" \
+    "$cfg" store_path stores/a
+  assert_registered_root "multi-store-init: existing nested registration" \
+    existing-id "$existing_store"
+  if grep -qF '<setup>' "$ROOT/openspec.log"; then
+    bad "multi-store-init: existing nested runs no store setup"
+  else
+    pass "multi-store-init: existing nested runs no store setup"
+  fi
+
   # The default path is unchanged: a healthy root store is used directly and
   # the config has no store_path key.
   make_remote_store_fixture acme/default-repo default-id
@@ -3253,6 +3335,7 @@ case_multi_store_init() {
   else
     bad "multi-store-init: missing local nested writes no config or layout"
   fi
+  : >"$ROOT/openspec.log"
   run_capture "$ROOT/local-nested.out" "$ROOT/local-nested.err" \
     "$helper" init --local "$local_root" --store local-nested-id \
     --store-path stores/a --init-store
@@ -3260,6 +3343,14 @@ case_multi_store_init() {
   local local_store local_base
   local_base="$(realpath -m -- "$local_root")"
   local_store="$(realpath -m -- "$local_root/stores/a")"
+  setup_path="$(sed -n 's/.*<--path><\([^>]*\)>.*/\1/p' "$ROOT/openspec.log" |
+    head -n 1)"
+  if [ "$setup_path" = "$local_store" ] &&
+    [ "${setup_path#/}" != "$setup_path" ]; then
+    pass "multi-store-init: local store setup --path is the absolute store root"
+  else
+    bad "multi-store-init: local store setup --path is the absolute store root (got '$setup_path')"
+  fi
   if [ "$RUN_STDOUT" = "$local_base" ]; then
     pass "multi-store-init: local nested prints the drafting root"
   else
@@ -3284,21 +3375,41 @@ case_multi_store_init() {
   fi
 
   # --store-path is validated like the config value: an absolute path and a
-  # '..' escape are usage errors that write nothing.
+  # '..' escape are validation errors that write nothing. The diagnostics name
+  # store_path, so an older helper that only rejects the unknown option fails
+  # these assertions.
+  make_remote_plain_fixture acme/store-path-repo
+  local invalid_clone
+  invalid_clone="$(realpath -m -- "$REPO_ROOT/acme/store-path-repo")"
   rm -f -- "$cfg"
   run_capture "$ROOT/store-path-absolute.out" "$ROOT/store-path-absolute.err" \
-    env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/store-path-repo \
     --store nested-id --store-path /absolute/store
   assert_exit "multi-store-init: absolute --store-path" 2
-  if [ ! -e "$cfg" ]; then
-    pass "multi-store-init: absolute --store-path writes no config"
+  if printf '%s\n' "$RUN_STDERR" | grep -qF "store_path"; then
+    pass "multi-store-init: absolute --store-path names store_path"
   else
-    bad "multi-store-init: absolute --store-path writes no config"
+    bad "multi-store-init: absolute --store-path names store_path (got '$RUN_STDERR')"
+  fi
+  if [ ! -e "$cfg" ] && [ ! -e "$invalid_clone" ]; then
+    pass "multi-store-init: absolute --store-path writes no config or root"
+  else
+    bad "multi-store-init: absolute --store-path writes no config or root"
   fi
   run_capture "$ROOT/store-path-dotdot.out" "$ROOT/store-path-dotdot.err" \
-    env STUB_VISIBILITY=private "$helper" init --repo acme/nested-repo \
+    env STUB_VISIBILITY=private "$helper" init --repo acme/store-path-repo \
     --store nested-id --store-path stores/../escape
   assert_exit "multi-store-init: escaping --store-path" 2
+  if printf '%s\n' "$RUN_STDERR" | grep -qF "store_path"; then
+    pass "multi-store-init: escaping --store-path names store_path"
+  else
+    bad "multi-store-init: escaping --store-path names store_path (got '$RUN_STDERR')"
+  fi
+  if [ ! -e "$cfg" ] && [ ! -e "$invalid_clone" ]; then
+    pass "multi-store-init: escaping --store-path writes no config or root"
+  else
+    bad "multi-store-init: escaping --store-path writes no config or root"
+  fi
 
   # A symlinked store-path component is refused before any setup or config.
   local link_root="$ROOT/local-link"
@@ -3496,6 +3607,69 @@ JSON
   fi
   assert_registration "multi-store-ensure: mismatch is not registered" \
     other-ensure-id unregistered
+
+  # DRAFTING_REPO selecting the same repository must still refuse a config ID
+  # that disagrees with the nested metadata. The clone does not exist yet, so the
+  # mismatch only appears after the body clones and reads the metadata.
+  make_remote_nested_store_fixture acme/ensure-env-mismatch meta-env-id stores/a
+  local env_mismatch_root="$REPO_ROOT/acme/ensure-env-mismatch"
+  rm -rf -- "$env_mismatch_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/ensure-env-mismatch",
+  "path": "$env_mismatch_root",
+  "store": "cfg-env-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  config_before="$(sha256sum "$cfg" | awk '{print $1}')"
+  registry_before="$(sha256sum "$registry" | awk '{print $1}')"
+  run_capture "$ROOT/ensure-env-mismatch.out" \
+    "$ROOT/ensure-env-mismatch.err" \
+    env DRAFTING_REPO=acme/ensure-env-mismatch "$helper" ensure
+  assert_exit "multi-store-ensure: env-selected config and metadata disagree" 2
+  if [ "$config_before" = "$(sha256sum "$cfg" | awk '{print $1}')" ] &&
+    [ "$registry_before" = "$(sha256sum "$registry" | awk '{print $1}')" ]; then
+    pass "multi-store-ensure: env-selected mismatch leaves config and registry"
+  else
+    bad "multi-store-ensure: env-selected mismatch leaves config and registry"
+  fi
+  if [ ! -e "$env_mismatch_root/stores/a/docs" ] &&
+    [ ! -e "$env_mismatch_root/stores/a/issues" ] &&
+    [ ! -e "$env_mismatch_root/stores/a/ledger" ]; then
+    pass "multi-store-ensure: env-selected mismatch writes no layout"
+  else
+    bad "multi-store-ensure: env-selected mismatch writes no layout"
+  fi
+  assert_registration "multi-store-ensure: env-selected mismatch is not registered" \
+    meta-env-id unregistered
+
+  # DRAFTING_REPO selecting a different repository does not use the config store
+  # ID; the clone metadata derives it and the run succeeds.
+  make_remote_nested_store_fixture acme/ensure-env-ok env-ok-id stores/a
+  local env_ok_root="$REPO_ROOT/acme/ensure-env-ok"
+  rm -rf -- "$env_ok_root"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "acme/other-repo",
+  "path": "$env_ok_root",
+  "store": "stale-config-id",
+  "store_path": "stores/a",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/ensure-env-ok.out" "$ROOT/ensure-env-ok.err" \
+    env DRAFTING_REPO=acme/ensure-env-ok STUB_VISIBILITY=private "$helper" ensure
+  assert_exit "multi-store-ensure: env-selected different repo succeeds" 0
+  assert_registered_root "multi-store-ensure: env-selected different repo derives ID" \
+    env-ok-id "$env_ok_root/stores/a"
 
   # The legacy "." path is unchanged: the clone root itself is registered and
   # receives the layout.
@@ -5119,6 +5293,25 @@ JSON
     bad "multi-store-check: invalid store_path names the failure"
   fi
   assert_no_absolute_path "invalid store_path"
+
+  # Invalid store-root metadata is a store-root failure: exit 2 with a path-free
+  # FAIL store-root line and no absolute path in the report.
+  printf 'version: 1\nid: bad id\n' \
+    >"$store_root/.openspec-store/store.yaml"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "local",
+  "path": "$config_root",
+  "store": "check-nested",
+  "store_path": "stores/a"
+}
+JSON
+  run_capture "$ROOT/bad-metadata.out" "$ROOT/bad-metadata.err" "$helper" check
+  assert_exit "multi-store-check: invalid metadata" 2
+  check_has "FAIL store-root" "invalid metadata fails the store-root check"
+  check_lacks '^FAIL store:' "invalid metadata emits no generic store line"
+  assert_no_absolute_path "invalid metadata"
 }
 
 # Check reports health without writing. It resolves through the same precedence

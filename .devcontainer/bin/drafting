@@ -1750,7 +1750,7 @@ do_init() {
     validate_store_id "$cli_store" || die_config "invalid store ID '$cli_store'"
   fi
   validate_store_path_option "$store_path" ||
-    die_config "invalid store path '$store_path'"
+    die_config "invalid store_path '$store_path'"
   if [ "$have_repo" -eq 1 ]; then
     validate_remote_slug "$repo_arg" ||
       die_config "invalid repository '$repo_arg'; expected <owner>/<name>"
@@ -1919,10 +1919,9 @@ ensure_store_at() {
 }
 
 # Resolve the effective store ID for a materialized root. Committed metadata is
-# authoritative; a config ID that disagrees with it is refused unless an
-# environment-selected repository has already overridden the config ID.
+# authoritative; a config or environment ID that disagrees with it is refused.
 ensure_store_id() {
-  local root="$1" id="$2" source="$3" meta_id="" version
+  local root="$1" id="$2" meta_id="" version
   if [ -f "$root/.openspec-store/store.yaml" ]; then
     if ! version="$(store_metadata_version "$root")"; then
       die_operational "store metadata at $root/.openspec-store/store.yaml is unreadable"
@@ -1939,7 +1938,7 @@ ensure_store_id() {
       fi
       die_operational "store metadata at $root/.openspec-store/store.yaml is unreadable"
     fi
-    if [ -n "$id" ] && [ "$id" != "$meta_id" ] && [ "$source" != "env" ]; then
+    if [ -n "$id" ] && [ "$id" != "$meta_id" ]; then
       die_config "config store '$id' does not match metadata store '$meta_id' at $root"
     fi
     id="$meta_id"
@@ -1967,7 +1966,7 @@ require_healthy_store_root() {
   if [ ! -f "$root/.openspec-store/store.yaml" ]; then
     die_operational "store root $root has no store metadata"
   fi
-  ensure_store_id "$root" "$id" "$D_SOURCE"
+  ensure_store_id "$root" "$id"
 }
 
 _ensure_remote_body() {
@@ -2022,7 +2021,7 @@ _ensure_remote_body() {
   esac
 
   if [ "$D_STORE_PATH" = "." ]; then
-    id="$(ensure_store_id "$store_root" "$D_STORE" "$D_SOURCE")"
+    id="$(ensure_store_id "$store_root" "$D_STORE")"
   else
     # Preflight the nested store before any registration, config, or layout
     # write. A missing or rootless root exits 1 and never falls back to the
@@ -2051,7 +2050,7 @@ _ensure_local_body() {
     *) die_config "invalid store_path: $D_STORE_PATH" ;;
   esac
   if [ "$D_STORE_PATH" = "." ]; then
-    id="$(ensure_store_id "$store_root" "$D_STORE" "$D_SOURCE")"
+    id="$(ensure_store_id "$store_root" "$D_STORE")"
   else
     id="$(require_healthy_store_root "$store_root" "$D_STORE")"
   fi
@@ -2707,6 +2706,13 @@ do_check() {
     case "${D_CONFIG_ERROR:-}" in
       "invalid config "*)
         check_fail store-root "config is invalid"
+        exit 2
+        ;;
+      "store metadata at "*)
+        # Invalid or unreadable store-root metadata is a store-root failure. The
+        # raw message embeds the absolute metadata path, so report it by check
+        # name instead.
+        check_fail store-root "store root metadata is invalid"
         exit 2
         ;;
     esac
