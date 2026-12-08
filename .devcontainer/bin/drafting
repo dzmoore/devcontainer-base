@@ -19,7 +19,7 @@ Usage:
   drafting init [--repo <owner>/<name> | --local <path>] [--init-store] [--store <id>]
   drafting use-local
   drafting status [--json]
-  drafting path [--store | --docs | --specs | --changes | --issues | --ledger]
+  drafting path [--store-root | --store | --docs | --specs | --changes | --issues | --ledger]
   drafting ensure
   drafting check [--strict] [--verify]
 
@@ -2033,7 +2033,7 @@ do_path() {
   local selected=0 want="root"
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --docs|--specs|--changes|--issues|--ledger|--store)
+      --store-root|--docs|--specs|--changes|--issues|--ledger|--store)
         selected=$((selected + 1))
         want="${1#--}"
         shift
@@ -2047,7 +2047,7 @@ do_path() {
     esac
   done
   if [ "$selected" -gt 1 ]; then
-    die_usage "drafting path accepts exactly one of --docs --specs --changes --issues --ledger --store"
+    die_usage "drafting path accepts exactly one of --store-root --store --docs --specs --changes --issues --ledger"
   fi
 
   resolve_drafting
@@ -2080,6 +2080,18 @@ do_path() {
       die_config "no store ID is configured for the drafting source"
     fi
     printf '%s\n' "$D_STORE"
+    return 0
+  fi
+
+  # The store root is a directory under the drafting root; a missing one is a
+  # root-unavailable condition, not a usage error, and prints nothing.
+  if [ "$want" = "store-root" ]; then
+    if [ ! -d "$D_STORE_ROOT" ]; then
+      printf 'drafting: store root %s is unavailable\n' "$D_STORE_ROOT" |
+        redact_text >&2
+      exit 4
+    fi
+    printf '%s\n' "$D_STORE_ROOT"
     return 0
   fi
 

@@ -2578,6 +2578,73 @@ JSON
   assert_store_path_named "multi-store-config: empty store_path"
 }
 
+case_multi_store_path() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-path: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  local store_root="$config_root/stores/a"
+  mkdir -p "$store_root"
+
+  # Bare `path` keeps printing the drafting root, never the store root.
+  write_store_path_config "$cfg" "stores/a" "$config_root"
+  run_capture "$ROOT/root.out" "$ROOT/root.err" "$helper" path
+  assert_exit "multi-store-path: bare path" 0
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$config_root")" ]; then
+    pass "multi-store-path: bare path prints the drafting root"
+  else
+    bad "multi-store-path: bare path prints the drafting root (got '$RUN_STDOUT')"
+  fi
+
+  # --store-root prints the nested store root and nothing else.
+  run_capture "$ROOT/store-root.out" "$ROOT/store-root.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-path: --store-root" 0
+  if [ "$RUN_STDOUT" = "$(realpath -m -- "$store_root")" ]; then
+    pass "multi-store-path: --store-root prints the store root"
+  else
+    bad "multi-store-path: --store-root prints the store root (got '$RUN_STDOUT')"
+  fi
+
+  # A missing nested store exits 4 and writes nothing to stdout.
+  write_store_path_config "$cfg" "stores/missing" "$config_root"
+  run_capture "$ROOT/missing.out" "$ROOT/missing.err" \
+    "$helper" path --store-root
+  assert_exit "multi-store-path: missing store root" 4
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: missing store root writes nothing to stdout"
+  else
+    bad "multi-store-path: missing store root writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  # One selector only, and --store-path is not a path command option.
+  run_capture "$ROOT/multi.out" "$ROOT/multi.err" \
+    "$helper" path --store-root --docs
+  assert_exit "multi-store-path: --store-root with --docs" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: multiple selectors write nothing to stdout"
+  else
+    bad "multi-store-path: multiple selectors write nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  run_capture "$ROOT/store-path.out" "$ROOT/store-path.err" \
+    "$helper" path --store-path stores/a
+  assert_exit "multi-store-path: path --store-path" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-path: --store-path writes nothing to stdout"
+  else
+    bad "multi-store-path: --store-path writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+}
+
 case_local_mode() {
   new_isolated_root
   make_config_fixture
@@ -6552,7 +6619,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-path local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -6573,6 +6640,7 @@ for requested in "$@"; do
     invalid-config) case_invalid_config ;;
     store-config) case_store_config ;;
     multi-store-config) case_multi_store_config ;;
+    multi-store-path) case_multi_store_path ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;
