@@ -199,6 +199,48 @@ else
   bad "README.md path table names docs/migrations/2026-11-21-node-nvm.md"
 fi
 
+# 5d. The drafting-store migration note exists, documents the rootless base,
+#     the untracked store config, ensure/check, --store routing, the
+#     no-openspec rule, and a git-revert rollback. The marker assertions run
+#     even when the file is missing so RED names every gap.
+drafting_migration="docs/migrations/2026-12-07-drafting-store.md"
+if [ ! -f "$drafting_migration" ]; then
+  bad "migration note exists ($drafting_migration missing)"
+else
+  pass "migration note exists"
+fi
+for needle in \
+  'rootless' \
+  'drafting path --store-root' \
+  'drafting path --store' \
+  '.devcontainer/drafting.example.json' \
+  '.devcontainer/drafting.json' \
+  'untracked' \
+  '"store"' \
+  '"store_path"' \
+  'drafting ensure' \
+  'drafting check' \
+  'openspec new change' \
+  'openspec status' \
+  'openspec validate' \
+  'openspec archive' \
+  '--store' \
+  'never run `openspec init`' \
+  'no `openspec/` root' \
+  'git revert' \
+  '<owner>/<name>' \
+  '<store-id>'; do
+  contains "$drafting_migration" "$needle" \
+    "drafting migration note contains $needle"
+done
+if [ -f "$drafting_migration" ] &&
+   sed -n '/^## Rollback$/,$p' "$drafting_migration" |
+   grep -qF 'git revert'; then
+  pass "drafting migration rollback names git revert"
+else
+  bad "drafting migration rollback names git revert"
+fi
+
 # 6. Every README path-table entry that the static suite requires exists.
 #    research/ and repos/ are gitignored runtime directories created outside a
 #    fresh clone, so the table names them but the static suite does not require
@@ -317,6 +359,19 @@ if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$readme"; then
   bad "README.md carries no credential-bearing URL"
 else
   pass "README.md carries no credential-bearing URL"
+fi
+if [ -f "$drafting_migration" ]; then
+  if grep -qE -- "$token_re" "$drafting_migration"; then
+    bad "drafting migration note carries no token shape"
+  else
+    pass "drafting migration note carries no token shape"
+  fi
+  if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' \
+    "$drafting_migration"; then
+    bad "drafting migration note carries no credential-bearing URL"
+  else
+    pass "drafting migration note carries no credential-bearing URL"
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then
