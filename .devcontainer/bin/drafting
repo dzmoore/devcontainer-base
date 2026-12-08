@@ -1878,10 +1878,12 @@ layout_rel() {
   esac
 }
 
-# Resolve a layout value under the drafting root without requiring it to exist.
+# Resolve a layout value under the store root without requiring it to exist.
 # The value must stay relative, must not contain '..', and its realpath (which
-# follows an existing symlink) must remain under the root. A missing subpath is
-# still returned so the caller can warn; only an escape is a config error.
+# follows an existing symlink) must remain under the store root. A missing
+# subpath is still returned so the caller can warn; only an escape is a config
+# error. Absent and "." store_path values leave the store root equal to the
+# drafting root, so the default output is unchanged.
 layout_abs() {
   local name="$1" rel root abs
   rel="$(layout_rel "$name")" || return 2
@@ -1891,11 +1893,11 @@ layout_abs() {
   case "/$rel/" in
     */../*) die_config "layout.$name must not contain '..'" ;;
   esac
-  root="$(realpath -m -- "$D_ROOT")"
+  root="$(realpath -m -- "$D_STORE_ROOT")"
   abs="$(realpath -m -- "$root/$rel")"
   case "$abs" in
     "$root"|"$root"/*) ;;
-    *) die_config "layout.$name escapes the drafting root" ;;
+    *) die_config "layout.$name escapes the store root" ;;
   esac
   printf '%s\n' "$abs"
 }

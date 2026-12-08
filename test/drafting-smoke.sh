@@ -2645,6 +2645,182 @@ case_multi_store_path() {
   fi
 }
 
+case_multi_store_layout() {
+  new_isolated_root
+  make_config_fixture
+  local helper="$HELPER"
+  if [ ! -f "$helper" ]; then
+    bad "multi-store-layout: .devcontainer/bin/drafting exists"
+    return 0
+  fi
+
+  export REPO_ROOT="$ROOT/repos"
+  unset DRAFTING_REPO DRAFTING_CONFIG
+  local cfg="$PROJECT/.devcontainer/drafting.json"
+  local config_root="$ROOT/config-root"
+  local store_root="$config_root/stores/a"
+  mkdir -p "$store_root"
+
+  # Every layout path resolves under the nested store root, not the drafting
+  # root. Specs first: an older helper prints it under the drafting root.
+  write_store_path_config "$cfg" "stores/a" "$config_root"
+  local flag rel want
+  for flag in specs changes docs issues ledger; do
+    rel="$(default_layout_rel "$flag")"
+    want="$(realpath -m -- "$store_root/$rel")"
+    run_capture "$ROOT/nested-$flag.out" "$ROOT/nested-$flag.err" \
+      "$helper" path "--$flag"
+    assert_exit "multi-store-layout: nested --$flag" 0
+    if [ "$RUN_STDOUT" = "$want" ]; then
+      pass "multi-store-layout: nested --$flag prints $rel under the store root"
+    else
+      bad "multi-store-layout: nested --$flag prints $rel under the store root (got '$RUN_STDOUT', want '$want')"
+    fi
+  done
+
+  # A layout override resolves under the store root too.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "store_path": "stores/a",
+  "openspec_root": "openspec",
+  "layout": {
+    "docs": "doc",
+    "specs": "openspec/specs",
+    "changes": "openspec/changes",
+    "issues": "issues",
+    "ledger": "ledger"
+  },
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/override.out" "$ROOT/override.err" \
+    "$helper" path --docs
+  assert_exit "multi-store-layout: override --docs" 0
+  want="$(realpath -m -- "$store_root/doc")"
+  if [ "$RUN_STDOUT" = "$want" ]; then
+    pass "multi-store-layout: override resolves under the store root"
+  else
+    bad "multi-store-layout: override resolves under the store root (got '$RUN_STDOUT', want '$want')"
+  fi
+
+  # A '..' layout value and an absolute one are config errors.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "store_path": "stores/a",
+  "layout": {"docs": "../escape"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/dotdot.out" "$ROOT/dotdot.err" "$helper" path --docs
+  assert_exit "multi-store-layout: '..' layout" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-layout: '..' layout writes nothing to stdout"
+  else
+    bad "multi-store-layout: '..' layout writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "store_path": "stores/a",
+  "layout": {"docs": "/tmp/absolute-docs"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/absolute.out" "$ROOT/absolute.err" "$helper" path --docs
+  assert_exit "multi-store-layout: absolute layout" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-layout: absolute layout writes nothing to stdout"
+  else
+    bad "multi-store-layout: absolute layout writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+
+  # A symlink inside the store root that resolves outside it escapes even though
+  # it stays inside the drafting root.
+  mkdir -p "$config_root/outside"
+  ln -s -- "$config_root/outside" "$store_root/docslink"
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "store_path": "stores/a",
+  "layout": {"docs": "docslink"},
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  run_capture "$ROOT/symlink.out" "$ROOT/symlink.err" "$helper" path --docs
+  assert_exit "multi-store-layout: escaping symlink" 2
+  if [ -z "$RUN_STDOUT" ]; then
+    pass "multi-store-layout: escaping symlink writes nothing to stdout"
+  else
+    bad "multi-store-layout: escaping symlink writes nothing to stdout (got '$RUN_STDOUT')"
+  fi
+  rm -f -- "$store_root/docslink"
+
+  # No store_path leaves every layout path under the drafting root, matching the
+  # pre-change output.
+  write_config "$cfg" <<JSON
+{
+  "version": 1,
+  "mode": "remote",
+  "repo": "cfg-owner/cfg-repo",
+  "path": "$config_root",
+  "store": "cfg-store",
+  "openspec_root": "openspec",
+  "visibility": "private",
+  "verified_at": "2026-12-01T00:00:00Z"
+}
+JSON
+  for flag in docs specs changes issues ledger; do
+    rel="$(default_layout_rel "$flag")"
+    want="$(realpath -m -- "$config_root/$rel")"
+    run_capture "$ROOT/default-$flag.out" "$ROOT/default-$flag.err" \
+      "$helper" path "--$flag"
+    assert_exit "multi-store-layout: default --$flag" 0
+    if [ "$RUN_STDOUT" = "$want" ]; then
+      pass "multi-store-layout: default --$flag is unchanged"
+    else
+      bad "multi-store-layout: default --$flag is unchanged (got '$RUN_STDOUT', want '$want')"
+    fi
+  done
+
+  # An explicit "." is byte-identical to an absent store_path.
+  write_store_path_config "$cfg" "." "$config_root"
+  for flag in docs specs changes issues ledger; do
+    rel="$(default_layout_rel "$flag")"
+    want="$(realpath -m -- "$config_root/$rel")"
+    run_capture "$ROOT/dot-$flag.out" "$ROOT/dot-$flag.err" \
+      "$helper" path "--$flag"
+    assert_exit "multi-store-layout: dot --$flag" 0
+    if [ "$RUN_STDOUT" = "$want" ]; then
+      pass "multi-store-layout: dot --$flag is unchanged"
+    else
+      bad "multi-store-layout: dot --$flag is unchanged (got '$RUN_STDOUT', want '$want')"
+    fi
+  done
+}
+
 case_local_mode() {
   new_isolated_root
   make_config_fixture
@@ -6619,7 +6795,7 @@ case_static_privacy() {
 if [ "$#" -eq 0 ]; then
   set -- helper fallback-path fallback-ignore store-capability \
     store-registry store-routing repo-visibility example-config precedence \
-    invalid-config store-config multi-store-config multi-store-path local-mode local-register local-fallback \
+    invalid-config store-config multi-store-config multi-store-path multi-store-layout local-mode local-register local-fallback \
     path-readonly store-path status store-status check store-check \
     init-remote init-store ensure-layout ensure-store \
     redaction credential-origin store-failures \
@@ -6641,6 +6817,7 @@ for requested in "$@"; do
     store-config) case_store_config ;;
     multi-store-config) case_multi_store_config ;;
     multi-store-path) case_multi_store_path ;;
+    multi-store-layout) case_multi_store_layout ;;
     local-mode) case_local_mode ;;
     local-register) case_local_register ;;
     local-fallback) case_local_fallback ;;
