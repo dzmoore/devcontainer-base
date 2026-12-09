@@ -37,8 +37,27 @@ else
   fi
 fi
 
-# 2. Repository initialization artifacts.
-check_file "openspec/config.yaml" "openspec/config.yaml exists"
+# 2. The base is rootless. Planning artifacts live in the private drafting
+#    store, so this static test must never read or require that store.
+if [ -e openspec/config.yaml ]; then
+  bad "openspec/ is absent (found openspec/config.yaml)"
+elif [ -d openspec ]; then
+  bad "openspec/ is absent (found an openspec/ directory)"
+else
+  pass "openspec/ is absent"
+fi
+tracked_store_paths="$(git ls-files -- openspec .openspec-store 2>/dev/null || true)"
+if [ -z "$tracked_store_paths" ]; then
+  pass "git ls-files has no openspec/ or .openspec-store/ path"
+else
+  bad "git ls-files has no openspec/ or .openspec-store/ path (found: $tracked_store_paths)"
+fi
+if [ -f ".devcontainer/drafting.example.json" ] &&
+  grep -qF '"store_path"' .devcontainer/drafting.example.json; then
+  pass ".devcontainer/drafting.example.json carries store_path"
+else
+  bad ".devcontainer/drafting.example.json carries store_path"
+fi
 check_file ".agents/skills/openspec-propose/SKILL.md" \
   ".agents/skills/openspec-propose/SKILL.md exists"
 
@@ -96,119 +115,6 @@ check_inert_skill_tree() {
 }
 
 check_inert_skill_tree ".agents/skills" ".agents/skills"
-
-# 4. The approved change is either active or archived. After archive, its delta
-#    specs live on as the living specs.
-change_name="replace-superpowers-with-openspec"
-active_dir="openspec/changes/$change_name"
-archived_dir="$(find openspec/changes/archive -mindepth 1 -maxdepth 1 -type d \
-  -name "*-$change_name" -print -quit 2>/dev/null || true)"
-if [ -d "$active_dir" ]; then
-  change_dir="$active_dir"
-  change_location="active"
-elif [ -n "$archived_dir" ] && [ -d "$archived_dir" ]; then
-  change_dir="$archived_dir"
-  change_location="archived"
-else
-  change_dir=""
-  change_location="missing"
-fi
-
-if [ "$change_location" = "missing" ]; then
-  bad "approved change exists at $active_dir or openspec/changes/archive/*-$change_name"
-else
-  pass "approved change exists ($change_location)"
-  check_file "$change_dir/proposal.md" "approved change proposal.md exists"
-  check_file "$change_dir/design.md" "approved change design.md exists"
-  check_file "$change_dir/tasks.md" "approved change tasks.md exists"
-  for spec in control-plane-workflow spec-artifacts; do
-    if [ "$change_location" = "active" ]; then
-      check_file "$change_dir/specs/$spec/spec.md" \
-        "approved change spec $spec exists"
-    else
-      check_file "openspec/specs/$spec/spec.md" \
-        "living spec $spec exists after archive"
-    fi
-  done
-fi
-
-# 4b. The drafting change carries six artifacts while active (proposal, design,
-#     tasks, and three delta specs); after archive its three delta specs live on
-#     as living specs.
-drafting_change_name="add-drafting-repository"
-drafting_active_dir="openspec/changes/$drafting_change_name"
-drafting_archived_dir="$(find openspec/changes/archive -mindepth 1 -maxdepth 1 -type d \
-  -name "*-$drafting_change_name" -print -quit 2>/dev/null || true)"
-if [ -d "$drafting_active_dir" ]; then
-  drafting_change_dir="$drafting_active_dir"
-  drafting_change_location="active"
-elif [ -n "$drafting_archived_dir" ] && [ -d "$drafting_archived_dir" ]; then
-  drafting_change_dir="$drafting_archived_dir"
-  drafting_change_location="archived"
-else
-  drafting_change_dir=""
-  drafting_change_location="missing"
-fi
-
-if [ "$drafting_change_location" = "missing" ]; then
-  bad "drafting change exists at $drafting_active_dir or openspec/changes/archive/*-$drafting_change_name"
-else
-  pass "drafting change exists ($drafting_change_location)"
-  check_file "$drafting_change_dir/proposal.md" "drafting change proposal.md exists"
-  check_file "$drafting_change_dir/design.md" "drafting change design.md exists"
-  check_file "$drafting_change_dir/tasks.md" "drafting change tasks.md exists"
-  for spec in control-plane-workflow drafting-repository spec-artifacts; do
-    if [ "$drafting_change_location" = "active" ]; then
-      check_file "$drafting_change_dir/specs/$spec/spec.md" \
-        "drafting change spec $spec exists"
-    else
-      check_file "openspec/specs/$spec/spec.md" \
-        "living spec $spec exists after archive"
-    fi
-  done
-fi
-
-# 4c. The base OpenSpec root stays store-optional: no store: line.
-if [ ! -f "openspec/config.yaml" ]; then
-  bad "openspec/config.yaml exists for the store-optional check"
-elif grep -qE '^[[:space:]]*store:' openspec/config.yaml; then
-  bad "openspec/config.yaml has no store: line"
-else
-  pass "openspec/config.yaml has no store: line"
-fi
-
-# 5. The active change validates strictly; after archive the living specs do.
-if ! command -v openspec >/dev/null 2>&1; then
-  bad "openspec validate --strict (openspec not found on PATH)"
-elif [ "$change_location" = "active" ]; then
-  if validate_output="$(openspec validate "$change_name" --strict 2>&1)"; then
-    pass "openspec validate $change_name --strict"
-  else
-    printf '%s\n' "$validate_output" >&2
-    bad "openspec validate $change_name --strict"
-  fi
-elif [ "$change_location" = "archived" ]; then
-  if validate_output="$(openspec validate --specs --strict 2>&1)"; then
-    pass "openspec validate --specs --strict"
-  else
-    printf '%s\n' "$validate_output" >&2
-    bad "openspec validate --specs --strict"
-  fi
-else
-  bad "openspec validate --strict (approved change not found)"
-fi
-
-# 5b. The drafting change also validates strictly while it is active.
-if ! command -v openspec >/dev/null 2>&1; then
-  bad "openspec validate $drafting_change_name --strict (openspec not found on PATH)"
-elif [ "$drafting_change_location" = "active" ]; then
-  if validate_output="$(openspec validate "$drafting_change_name" --strict 2>&1)"; then
-    pass "openspec validate $drafting_change_name --strict"
-  else
-    printf '%s\n' "$validate_output" >&2
-    bad "openspec validate $drafting_change_name --strict"
-  fi
-fi
 
 # 6. post-create.sh does not install OpenSpec: the CLI comes from the image.
 post_create=".devcontainer/post-create.sh"

@@ -54,8 +54,9 @@ permissions:
 
 Load the `task-breakdown` skill before reading the design. Follow it exactly.
 
-Read the OpenSpec change under `openspec/changes/<change>/`: `proposal.md`,
-`design.md` when present, and `tasks.md`. Turn them into ordered,
+Read the OpenSpec change under `$store_root/openspec/changes/<change>/`, where
+the orchestrator resolves `$store_root` with `drafting path --store-root`:
+`proposal.md`, `design.md` when present, and `tasks.md`. Turn them into ordered,
 independently testable TDD tasks with files, interfaces, failing tests, RED and
 GREEN steps, and verification commands.
 

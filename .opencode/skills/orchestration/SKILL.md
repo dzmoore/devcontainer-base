@@ -31,15 +31,20 @@ say which stage you skipped and why.
    only if a material gap remains; otherwise accept the residual risk and
    record it.
 4. **Planning.** Dispatch `task-enumerator` for ordered, independently testable
-   TDD tasks. Confirm the repository has an `openspec/` root; if it does not,
-   stop and ask the user to run `openspec init` rather than creating the root as
-   a side effect. Capture the approved work as OpenSpec change artifacts with
-   the `/openspec-propose` skill (or the `openspec new change` and
+   TDD tasks. Resolve the planning root before planning:
+   `store_root="$(drafting path --store-root)"` and
+   `store_id="$(drafting path --store)"`. If `drafting path --store-root` exits
+   4, stop and report the missing store root; do not run `openspec init` and do
+   not create an `openspec/` root. In `devcontainer-base` the store root is the
+   planning root and `openspec init` is forbidden. Capture the approved work as
+   OpenSpec change artifacts with the `/openspec-propose` skill (or the
+   `openspec new change --store "$(drafting path --store)"` and
    `openspec instructions` CLI commands): `proposal.md`, the delta specs under
-   `openspec/changes/<change>/specs/<capability>/spec.md`, `design.md` when
-   the change is architectural or cross-cutting, and `tasks.md`. Every task in
-   `tasks.md` names its failing test and verification command. The proposal is
-   canonical for scope; do not start implementation from `/openspec-explore`.
+   `<resolved root>/openspec/changes/<change>/specs/<capability>/spec.md`,
+   `design.md` when the change is architectural or cross-cutting, and
+   `tasks.md`. Every task in `tasks.md` names its failing test and verification
+   command. The proposal is canonical for scope; do not start implementation
+   from `/openspec-explore`.
 5. **Execution.** Run your own one-implementer-per-task loop. Dispatch one
    `implementer` per task; the implementer loads `test-driven-development` and
    reports RED and GREEN evidence. Dispatch `validator` after each task. Never
@@ -61,9 +66,10 @@ say which stage you skipped and why.
 7. **Final gates.** Dispatch `validator` for the full suite on the final tree.
    Dispatch `security-reviewer` for the branch and host configuration. Both
    reports are evidence; a missing report is a failure, not an assumption.
-   OpenSpec verify is advisory: run `openspec validate <change> --strict` as
-   supporting evidence, but it never replaces `validator`. A passing OpenSpec
-   verify with a failing validator or test suite is still incomplete.
+   OpenSpec verify is advisory: run
+   `openspec validate <change> --strict --store <id>` as supporting evidence,
+   but it never replaces `validator`. A passing OpenSpec verify with a failing
+   validator or test suite is still incomplete.
 8. **Merge and push.** Only with explicit user approval. Report the exact
    commands and the result.
 
@@ -137,12 +143,17 @@ Markdown with no scripts.
   - `task-<N>-brief.md` — the brief handed to a worker
   - `task-<N>-report.md` — the worker's report
   - `fix-round-<N>.md` — review findings and the fix round, when needed
-- OpenSpec change artifacts: `<repo>/openspec/changes/<change>/`
+- OpenSpec change artifacts: `<resolved root>/openspec/changes/<change>/`
   - `proposal.md` — what and why
   - `specs/<capability>/spec.md` — the delta spec for each capability
   - `design.md` — how, when the change is architectural or cross-cutting
   - `tasks.md` — the ordered implementation tasks
-- Living specs: `<repo>/openspec/specs/`, updated when a change is archived.
+- Living specs: `<resolved root>/openspec/specs/`, updated when a change is
+  archived.
+- Resolve the planning root with `store_root="$(drafting path --store-root)"`.
+  In `devcontainer-base` it is the drafting store, every OpenSpec command
+  carries `--store "$store_id"` from `drafting path --store`, and
+  `openspec init` is forbidden in the base.
 - Research runs: `<repo>/research/<YYYY-MM-DD>-<slug>/`, when the project
   ignores `research/`.
 - The OpenSpec proposal and tasks are canonical for scope. The ledger is

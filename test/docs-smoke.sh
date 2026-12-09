@@ -105,6 +105,43 @@ else
   fi
 fi
 
+# 1f. The base is rootless: its planning root is the configured drafting store
+#     root, not a local openspec/ tree. The control-plane section resolves the
+#     store root and store ID and does not tell the base to run openspec init;
+#     the adopter section owns that instruction.
+control_plane_section="$(sed -n '/^### Control plane and agent workflow$/,/^### /p' "$readme")"
+for needle in 'drafting path --store-root' 'drafting path --store' '--store'; do
+  if printf '%s\n' "$control_plane_section" | grep -qF -- "$needle"; then
+    pass "README control-plane section contains $needle"
+  else
+    bad "README control-plane section contains $needle (missing in '### Control plane and agent workflow')"
+  fi
+done
+if printf '%s\n' "$control_plane_section" | grep -qF -- 'openspec init'; then
+  bad "README control-plane section does not run openspec init in the base"
+else
+  pass "README control-plane section does not run openspec init in the base"
+fi
+
+# 1g. The README names the drafting repository as a container of stores and
+#     documents store_path, the stores/<store-id>/ layout, and the migration
+#     note that moves a checkout off the base root.
+for needle in \
+  'rootless' \
+  'container of stores' \
+  'store_path' \
+  'stores/<store-id>/' \
+  'docs/migrations/2026-12-07-drafting-store.md'; do
+  contains "$readme" "$needle" "README.md contains $needle"
+done
+
+# 1h. The old store-optional base language is gone.
+for needle in \
+  'store-optional' \
+  'keeps its own `openspec/` root'; do
+  absent "$readme" "$needle" "README.md does not contain $needle"
+done
+
 # 2. The vendored Superpowers runtime is gone from the README.
 for needle in \
   'superpowers.lock' \
@@ -114,11 +151,12 @@ for needle in \
   absent "$readme" "$needle" "README.md does not contain $needle"
 done
 
-# 3. The README path table names the OpenSpec roots.
+# 3. The README path table is rootless: it has no base openspec/ row and still
+#    names the generated skills directory.
 if grep -qF '| `openspec/` |' "$readme"; then
-  pass "README.md path table names openspec/"
+  bad "README.md path table does not name openspec/"
 else
-  bad "README.md path table names openspec/"
+  pass "README.md path table does not name openspec/"
 fi
 if grep -qF '| `.agents/skills/` |' "$readme"; then
   pass "README.md path table names .agents/skills/"
@@ -199,6 +237,57 @@ else
   bad "README.md path table names docs/migrations/2026-11-21-node-nvm.md"
 fi
 
+# 5d. The drafting-store migration note exists, documents the rootless base,
+#     the untracked store config, ensure/check, --store routing, the
+#     no-openspec rule, and a git-revert rollback. The marker assertions run
+#     even when the file is missing so RED names every gap.
+drafting_migration="docs/migrations/2026-12-07-drafting-store.md"
+if [ ! -f "$drafting_migration" ]; then
+  bad "migration note exists ($drafting_migration missing)"
+else
+  pass "migration note exists"
+fi
+for needle in \
+  'rootless' \
+  'drafting path --store-root' \
+  'drafting path --store' \
+  '.devcontainer/drafting.example.json' \
+  '.devcontainer/drafting.json' \
+  'untracked' \
+  '"store"' \
+  '"store_path"' \
+  'drafting ensure' \
+  'drafting check' \
+  'openspec new change' \
+  'openspec status' \
+  'openspec validate' \
+  'openspec archive' \
+  '--store' \
+  'never run `openspec init`' \
+  'no `openspec/` root' \
+  'git revert' \
+  '<owner>/<name>' \
+  '<store-id>'; do
+  contains "$drafting_migration" "$needle" \
+    "drafting migration note contains $needle"
+done
+if [ -f "$drafting_migration" ] &&
+   sed -n '/^## Rollback$/,$p' "$drafting_migration" |
+   grep -qF 'git revert'; then
+  pass "drafting migration rollback names git revert"
+else
+  bad "drafting migration rollback names git revert"
+fi
+
+# 5e. The README path table links the drafting-store migration note. Scope the
+#     grep to the `### Files` section so a row elsewhere cannot satisfy it.
+if printf '%s\n' "$readme_files_section" |
+   grep -qF '| `docs/migrations/2026-12-07-drafting-store.md` |'; then
+  pass "README.md path table names docs/migrations/2026-12-07-drafting-store.md"
+else
+  bad "README.md path table names docs/migrations/2026-12-07-drafting-store.md"
+fi
+
 # 6. Every README path-table entry that the static suite requires exists.
 #    research/ and repos/ are gitignored runtime directories created outside a
 #    fresh clone, so the table names them but the static suite does not require
@@ -243,7 +332,6 @@ for needle in \
   'repo visibility <owner>/<name>' \
   'additive' \
   'private-visibility' \
-  'store-optional' \
   'no `store:` line' \
   'control-plane' \
   'openspec/' \
@@ -313,6 +401,19 @@ if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$readme"; then
   bad "README.md carries no credential-bearing URL"
 else
   pass "README.md carries no credential-bearing URL"
+fi
+if [ -f "$drafting_migration" ]; then
+  if grep -qE -- "$token_re" "$drafting_migration"; then
+    bad "drafting migration note carries no token shape"
+  else
+    pass "drafting migration note carries no token shape"
+  fi
+  if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' \
+    "$drafting_migration"; then
+    bad "drafting migration note carries no credential-bearing URL"
+  else
+    pass "drafting migration note carries no credential-bearing URL"
+  fi
 fi
 
 if [ "$fail" -ne 0 ]; then

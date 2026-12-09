@@ -4,6 +4,7 @@
   "repo": "<owner>/<name>",
   "path": "/workspace/repos/<owner>/<name>",
   "store": "<store-id>",
+  "store_path": "stores/<store-id>",
   "openspec_root": "openspec",
   "layout": {
     "docs": "docs",

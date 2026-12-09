@@ -419,7 +419,7 @@ for rel in (
     check(not (repo / rel).exists(), f'{rel} must be removed')
 check((repo / '.opencode' / 'AGENTS.md').is_file(), '.opencode/AGENTS.md missing')
 
-check((repo / 'openspec' / 'config.yaml').is_file(), 'openspec/config.yaml missing')
+check(not (repo / 'openspec').exists(), 'base must have no openspec root')
 check((repo / '.agents' / 'skills' / 'openspec-propose' / 'SKILL.md').is_file(),
       '.agents/skills/openspec-propose/SKILL.md missing')
 

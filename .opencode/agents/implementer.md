@@ -51,8 +51,11 @@ Load these skills before touching the repository:
 4. `receiving-code-review` when the orchestrator forwards review findings.
 
 Work from the task brief and the OpenSpec change's `tasks.md` under
-`openspec/changes/<change>/`. The task in `tasks.md` names the required behavior
-and verification command; the brief names the exact files and boundaries.
+`$store_root/openspec/changes/<change>/`, where the orchestrator resolves
+`$store_root` with `drafting path --store-root`. The task in `tasks.md` names
+the required behavior and verification command; the brief names the exact files
+and boundaries. Pass `--store "$store_id"` on any OpenSpec command; never run
+`openspec init` in the base.
 
 Work in red-green-refactor cycles: write the failing test, watch it fail for the
 intended reason, make it pass with the smallest change, then refactor without

@@ -121,7 +121,7 @@ rm -rf /tmp/devcontainer-base
 
 If the project already has a `.devcontainer/` or `.opencode/`, merge the files instead of overwriting them. Then update the `"name"` in `devcontainer.json` if you like, and reopen the project in the container. The rest of the configuration is self-contained.
 
-The project also needs an OpenSpec root. Run `openspec init --tools opencode --scope project --profile core` once inside the container after the copy. The command creates `openspec/config.yaml`, `openspec/changes/`, `openspec/specs/`, and the six `openspec-*` skills under `.agents/skills/`. The control plane stops when `openspec/` is missing instead of creating it. Existing checkouts need the steps in [`docs/migrations/2026-11-20-openspec.md`](docs/migrations/2026-11-20-openspec.md).
+This base is rootless: it has no `openspec/` root, and its own planning artifacts live in the configured drafting store (see [Drafting repository](#drafting-repository)). A project that copies `.devcontainer/` and wants a repository-local planning root needs its own OpenSpec root: run `openspec init --tools opencode --scope project --profile core` once inside the container after the copy. The command creates `openspec/config.yaml`, `openspec/changes/`, `openspec/specs/`, and the six `openspec-*` skills under `.agents/skills/`. The control plane stops when the resolved planning root is missing instead of creating one. Do not run `openspec init` in this base; the [drafting-store migration note](docs/migrations/2026-12-07-drafting-store.md) moves an existing base checkout off its local root. Existing adopter checkouts need the steps in [`docs/migrations/2026-11-20-openspec.md`](docs/migrations/2026-11-20-openspec.md).
 
 > [!TIP]
 > If you use [`degit`](https://github.com/Rich-Harris/degit), copy both configuration directories: `npx degit dzmoore/devcontainer-base/.devcontainer .devcontainer` and `npx degit dzmoore/devcontainer-base/.opencode .opencode`.
@@ -222,9 +222,9 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `.opencode/skills/elements-of-style/` | Vendored Elements of Style reference and local wrapper |
 | `.opencode/skills/diagramming-processes/` | Local Excalidraw-only diagramming skill, references, and templates |
 | `.opencode/skills/writing-commits-and-pull-requests/` | Local skill for commit messages, pull request text, and review comments |
-| `openspec/` | OpenSpec config, change proposals under `openspec/changes/`, and living specs under `openspec/specs/` |
 | `.agents/skills/` | Six generated `openspec-*` skills: propose, explore, apply-change, update-change, sync-specs, and archive-change |
 | `docs/migrations/2026-11-21-node-nvm.md` | Node.js, nvm, OpenSpec, and pnpm migration steps for an existing checkout |
+| `docs/migrations/2026-12-07-drafting-store.md` | Rootless base migration: resolve the store root, set `store_path`, and route OpenSpec commands |
 | `NOTICE` | Third-party writing skills and OpenSpec attribution |
 | `scripts/render-excalidraw.sh` | Render `.excalidraw` sources to PNG beside them |
 | `scripts/update-writing-skills.sh` | Refresh or verify the vendored writing skills |
@@ -321,9 +321,30 @@ Change the `containerEnv` and `remoteEnv` values in `devcontainer.json` if your 
 config, agents, and skills into `~/.config/opencode/`, so the workspace and every
 clone under `/workspace/repos` use the same agents and skills.
 
-`openspec/` is the spec layer. `.devcontainer/Dockerfile` installs the pinned OpenSpec 2.1.1 standalone binary at `/usr/local/bin/openspec`, so the CLI does not depend on the nvm-managed Node.js. `post-create.sh` verifies the exact `2.1.1` version instead of installing it. Each repository runs `openspec init --tools opencode --scope project --profile core` once. The command creates `openspec/config.yaml`, `openspec/changes/`, `openspec/specs/`, and the six `openspec-*` skills in `.agents/skills/`. The control plane stops when `openspec/` is missing instead of creating it.
+The base is rootless. It has no local `openspec/` root, and its control-plane
+specs and changes live in its source store at
+`<drafting root>/stores/<store-id>/`. `.devcontainer/Dockerfile` installs the
+pinned OpenSpec 2.1.1 standalone binary at `/usr/local/bin/openspec`, so the CLI
+does not depend on the nvm-managed Node.js. `post-create.sh` verifies the exact
+`2.1.1` version instead of installing it.
 
-Use `/openspec-propose` to create a change. The change holds `proposal.md` with the what and why, plus the delta specs under `openspec/changes/<change>/specs/<capability>/spec.md`. `design.md` records the approach when the change is architectural or cross-cutting, and `tasks.md` lists the ordered tasks. Each task names its failing test and verification command. Do not run `openspec propose` as a shell command.
+Resolve the planning root and store ID from the helper before planning:
+
+```bash
+store_root="$(drafting path --store-root)"
+store_id="$(drafting path --store)"
+```
+
+If the installed `drafting` symlink predates the drafting-store change, use the checkout copy (`./.devcontainer/bin/drafting path --store-root` and `./.devcontainer/bin/drafting path --store`) or rebuild and reopen the container so the installed command has the store layout and commands.
+
+Read changes under `<store_root>/openspec/changes/<change>/` and pass
+`--store "$store_id"` on every OpenSpec command. `drafting path --store-root`
+exits 4 when no store is configured; stop and fix the configuration instead of
+creating a root. The base never creates a local `openspec/` root and never adds
+a `store:` line to a local config. Existing checkouts need the steps in
+[`docs/migrations/2026-12-07-drafting-store.md`](docs/migrations/2026-12-07-drafting-store.md).
+
+Use `/openspec-propose` to create a change in the store. The change holds `proposal.md` with the what and why, plus the delta specs under `<store root>/openspec/changes/<change>/specs/<capability>/spec.md`. `design.md` records the approach when the change is architectural or cross-cutting, and `tasks.md` lists the ordered tasks. Each task names its failing test and verification command. Do not run `openspec propose` as a shell command.
 
 `orchestrator` is the only primary agent and the default. It owns the request,
 plan, task ledger, delegation, approvals, and final report. The other eight
@@ -363,10 +384,10 @@ The orchestrator delegates in this order:
    reviews the prose.
 6. Final gates: `validator` runs the full suite on the final tree,
    `security-reviewer` reviews the branch and host configuration, and
-   `openspec validate <change> --strict` runs as supporting evidence.
+   `openspec validate <change> --strict --store "$store_id"` runs as supporting evidence.
 7. Merge and push only with explicit user approval.
 
-`openspec archive` folds a completed change's delta specs into `openspec/specs/`. The CLI commands are `openspec init --tools opencode --scope project --profile core`, `openspec new change`, `openspec status`, `openspec instructions`, `openspec validate`, and `openspec archive`. OpenSpec verification (`openspec validate <change> --strict`) is advisory and never replaces `validator` or the test suite.
+`openspec archive <change> --store "$store_id"` folds a completed change's delta specs into `<store root>/openspec/specs/`. The base's CLI commands are `openspec new change`, `openspec status`, `openspec instructions`, `openspec validate`, and `openspec archive`, each carrying `--store "$store_id"`. An adopter project with its own `openspec/` root runs its own `openspec` commands without `--store`; the base never creates a local root. OpenSpec verification (`openspec validate <change> --strict --store "$store_id"`) is advisory and never replaces `validator` or the test suite.
 
 `build` and `plan` are disabled in `.opencode/opencode.global.json` so
 `orchestrator` is the only primary. Re-enable either one by removing its
@@ -377,31 +398,35 @@ change.
 One maintainer-only script verifies the vendored writing trees.
 `scripts/update-writing-skills.sh --check` compares the technical-writer and
 Elements of Style trees with their pinned commits. It needs network access and
-does not run in `post-create.sh` or the smoke suite. After an OpenSpec pin
-change, run `openspec update` to refresh the generated skills in
-`.agents/skills/`.
+does not run in `post-create.sh` or the smoke suite. The six `openspec-*` skills
+under `.agents/skills/` are tracked, inert prompt assets; the rootless base does
+not run `openspec update` and does not create a local `openspec/` root.
 
 ### Drafting repository
 
 A drafting repository holds docs, specs, changes, issues, and ledger evidence for work that stays private. `.devcontainer/bin/drafting` resolves the source, reports the OpenSpec store that holds the drafts, and creates or repairs the local fallback. Its six commands are `init`, `use-local`, `status`, `path`, `ensure`, and `check`.
 
-The base is store-optional. It keeps its own `openspec/` root for control-plane specs and changes, and carries no `store:` line in `openspec/config.yaml`. A drafting repository is a separate OpenSpec store: an `openspec/` root plus a committed `.openspec-store/store.yaml` with `version: 1` and the store ID. The machine registration that maps the ID to a path lives outside the repository, in the OpenSpec store registry, and is never committed. A fresh clone therefore carries the store metadata but no registration; `drafting status` reports it as unregistered and `drafting ensure` registers it.
+`devcontainer-base` is rootless: it has no local `openspec/` root or tracked `.openspec-store/` path. Its planning root is the store root that `drafting path --store-root` resolves, and its control-plane specs and changes live in its source store at `<drafting root>/stores/<store-id>/`. The base carries no `store:` line because it has no local OpenSpec config.
+
+A drafting repository is a container of stores. Each source repository gets one OpenSpec store at `<drafting root>/stores/<store-id>/`: an `openspec/` root plus a committed `.openspec-store/store.yaml` with `version: 1` and the store ID. `store_path` in the untracked config selects the store directory under the drafting root, for example `stores/<store-id>`. An absent or `.` `store_path` keeps the drafting root itself as the store root, and a path that escapes the drafting root or traverses a symlink is refused. The machine registration that maps the ID to a path lives outside the repository, in the OpenSpec store registry, and is never committed. A fresh clone therefore carries the store metadata but no registration; `drafting status` reports it as unregistered and `drafting ensure` registers it.
+
+Existing checkouts need the steps in [`docs/migrations/2026-12-07-drafting-store.md`](docs/migrations/2026-12-07-drafting-store.md).
 
 | Command | Purpose |
 | --- | --- |
 | `drafting init --repo <owner>/<name>` | Clone a private drafting repository, verify and register its store, and write the config |
-| `drafting init --local <path>` | Register an existing local OpenSpec store; add `--init-store` to create the root in an empty directory |
+| `drafting init --local <path>` | Register an existing local container; add `--store-path <rel>` to select a nested store root, or `--init-store` to create it |
 | `drafting use-local` | Create and register the `.drafting/` fallback store, then write the config |
 | `drafting status` | Report the source, mode, root, label, visibility, store ID, registration, doctor state, and layout; `--json` prints one object |
-| `drafting path` | Print one path or the store ID on stdout; warnings go to stderr |
+| `drafting path` | Print one layout path, the store root, or the store ID on stdout; warnings go to stderr |
 | `drafting ensure` | Clone a missing remote, register or repair the store, and create the layout directories |
 | `drafting check` | Print `OK`, `WARN`, and `FAIL` lines; `--strict` turns a warning into exit 1 and `--verify` rechecks remote visibility |
 
-The tracked example is `.devcontainer/drafting.example.json`, which names `<owner>/<name>` and a placeholder store ID only. Copy it to `.devcontainer/drafting.json`, replace the placeholders, and run `chmod 600 .devcontainer/drafting.json`; the real file is untracked and git-ignored. `drafting init` and `drafting use-local` write that file themselves with mode 600.
+`drafting init` accepts `--store-path <rel>` to set `store_path` under the drafting root; the default is `.`, and the writers omit the key in that case. The tracked example is `.devcontainer/drafting.example.json`, which names `<owner>/<name>` and a placeholder store ID only. Copy it to `.devcontainer/drafting.json`, replace the placeholders, and run `chmod 600 .devcontainer/drafting.json`; the real file is untracked and git-ignored. `drafting init` and `drafting use-local` write that file themselves with mode 600.
 
 #### Store routing and lifecycle
 
-`drafting path --store` prints the store ID. `drafting path --docs`, `--specs`, `--changes`, `--issues`, and `--ledger` print the layout paths under the drafting root. These reads never clone, register, or create anything. Together they are the read-only seam that agents call instead of hardcoding a private path.
+`drafting path --store-root` prints the store root, the planning root for every change; it exits 4 when the root is missing, has no OpenSpec root, or has no readable store metadata. `drafting path --store` prints the store ID. `drafting path --docs`, `--specs`, `--changes`, `--issues`, and `--ledger` print the layout paths under the store root. These reads never clone, register, or create anything. Together they are the read-only seam that agents call instead of hardcoding a private path.
 
 Drafting changes route through the store. Run `openspec new change <name> --store <id>`, then `openspec status --change <name> --store <id>`, `openspec validate <name> --store <id>`, and `openspec archive <name> --store <id>`. Read the ID from `drafting path --store` and pass it as `--store="$id"` so the ID stays one argument; the helper does not wrap the OpenSpec commands.
 
@@ -409,13 +434,13 @@ The store lifecycle commands are `openspec store setup <id> --path <path> --no-i
 
 #### Remote, local, and fallback modes
 
-`drafting init --repo <owner>/<name>` requires private visibility. It calls `repo visibility` before it clones and refuses a public or unknown repository with exit 3. It never silently creates an OpenSpec root: a clone without `openspec/` fails unless you pass `--init-store`, which runs `openspec init --tools none`.
+`drafting init --repo <owner>/<name>` requires private visibility. It calls `repo visibility` before it clones and refuses a public or unknown repository with exit 3. It never silently creates a store root: a clone without a store root fails unless you pass `--init-store`. With the default `.` `store_path` the helper creates the OpenSpec root with `openspec init --tools none`; with a nested `store_path` it creates the store with `openspec store setup <id> --path <store root> --no-init-git`.
 
-`drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--init-store` to create an OpenSpec root in an empty directory. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
+`drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--store-path <rel>` to select the store root under that directory, and `--init-store` to create a missing store root. With the default `.` `store_path` it runs `openspec init --tools none`; with a nested `store_path` it runs `openspec store setup <id> --path <store root> --no-init-git`. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
 
 When no source is configured, the helper uses `<project>/.drafting`. The helper derives the project root from its own resolved path, not the current directory, so `.drafting/` stays at the root of the checkout that owns the helper. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
 
-`references: [<id>]` in `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement.
+`references: [<id>]` in the store's `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement.
 
 Stores are beta in OpenSpec 2.1.1, the version the base pins. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
 
