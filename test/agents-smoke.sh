@@ -105,8 +105,7 @@ for needle in \
   'openspec store doctor' \
   'machine registry' \
   'never committed' \
-  'Beads' \
-  'out of scope'; do
+  'Beads'; do
   contains "$agents" "$needle" "AGENTS.md documents drafting marker: $needle"
 done
 
@@ -117,6 +116,24 @@ for removed in \
   'The base is store-optional' \
   'keeps its own `openspec/` root'; do
   absent "$agents" "$removed" "AGENTS.md drops base-root wording: $removed"
+done
+
+# 2e. The Beads ledger: run it through the checkout helper, refuse a store with
+#     base provenance, accept only the bd range, and leave the real pilot to the
+#     manual gate.
+for needle in \
+  '.devcontainer/bin/beads' \
+  'beads init' \
+  'beads sync' \
+  '1.3.4' \
+  '2.0' \
+  'never installs' \
+  'drafting path --store-root' \
+  '`.drafting` fallback' \
+  'provenance' \
+  'store root' \
+  'manual gate'; do
+  contains "$agents" "$needle" "AGENTS.md documents Beads marker: $needle"
 done
 
 # 3. The orchestrator prompt drops the plugin bootstrap and owns openspec/**.

@@ -1358,6 +1358,20 @@ if fallback_block is not None:
     check('>&2' in fallback_block.group('real_dir'),
           'post-create.sh must warn on stderr when the fallback chmod fails')
 
+# --- beads helper file, mode, and install ---
+beads_helper = repo / '.devcontainer' / 'bin' / 'beads'
+check(beads_helper.is_file(), '.devcontainer/bin/beads missing')
+check(os.access(beads_helper, os.X_OK), '.devcontainer/bin/beads must be executable')
+check(re.search(
+    r'if \[ -x "\$src" \]; then\n'
+    r'\s*ln -sfn "\$src" "\$HOME/\.local/bin/beads"\n'
+    r'fi', post) is not None,
+      'post-create.sh must symlink the beads helper only when executable')
+check(re.search(r'for c in [^\n]*gh-app-token gh-app drafting beads; do', smoke_body) is not None,
+      'run_smoke runtime PATH list must include beads')
+check('check "run: beads help" beads --help' in smoke_body,
+      'run_smoke must run beads --help')
+
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
 check(repo_helper.is_file(), '.devcontainer/bin/repo missing')
@@ -1731,6 +1745,8 @@ PY
   echo 'PASS: GitHub App helper syntax'
   bash -n "$REPO/.devcontainer/bin/repo"
   echo 'PASS: repo helper syntax'
+  bash -n "$REPO/.devcontainer/bin/beads"
+  echo 'PASS: beads helper syntax'
   bash -n "$REPO/scripts/render-excalidraw.sh"
   echo 'PASS: Excalidraw renderer syntax'
   say "T1d Agents smoke"
@@ -1900,11 +1916,12 @@ check_eq "env: STARSHIP_CONFIG" /workspace/.devcontainer/starship.toml "${STARSH
 check_eq "env: EDITOR" nvim "${EDITOR:-}"
 check_eq "env: KUBECONFIG" /home/developer/.kube/config "${KUBECONFIG:-}"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting; do
+for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
   check "command: $c" command -v "$c"
 done
 check "run: gh-app-token help" gh-app-token --help
 check "run: drafting help" drafting --help
+check "run: beads help" beads --help
 check "run: gh-app-token missing config" bash -c \
   'out=$(env -u GITHUB_APP_CLIENT_ID -u GITHUB_APP_ID -u GITHUB_APP_INSTALLATION_ID \
        -u GITHUB_APP_PRIVATE_KEY_FILE -u GITHUB_API_URL -u GITHUB_SERVER_URL \

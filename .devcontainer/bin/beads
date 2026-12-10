@@ -1,0 +1,1210 @@
+#!/usr/bin/env bash
+# Beads ledger helper. Runs Beads (`bd`) in the resolved drafting store so the
+# ledger and its Dolt database stay out of this public checkout. It validates
+# its prerequisites, resolves the store through the sibling `drafting` helper,
+# refuses a store in the base worktree or with its origin, and runs `bd` there;
+# most command behavior lands in later tasks.
+set -euo pipefail
+
+# Resolve the helper's real path so the sibling `drafting` is always the one in
+# this checkout, never a `drafting` found on PATH, even when the helper is
+# invoked through a ~/.local/bin symlink.
+helper_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+helper_dir="$(dirname -- "$helper_path")"
+drafting_sibling="$helper_dir/drafting"
+
+# The helper lives at <base>/.devcontainer/bin/beads, so the base checkout root
+# is two levels above its directory. `readlink -f` already resolved a symlinked
+# invocation, so this is the real checkout rather than a PATH guess.
+base_root="$(cd -- "$helper_dir/../.." && pwd -P)"
+
+# The pinned CLI range: the first `bd version` line must match
+# `^bd version v?X.Y.Z`, and X.Y.Z must satisfy `>=1.3.4,<2.0`.
+BD_RANGE='>=1.3.4,<2.0'
+
+usage() {
+  cat <<'EOF'
+Usage:
+  beads init [--prefix <prefix>]
+  beads status
+  beads ready
+  beads sync
+  beads bootstrap
+  beads doctor [--strict]
+
+Runs Beads (`bd`) in the resolved drafting store, keeping the ledger and its
+Dolt database out of this checkout. The helper resolves the store with the
+sibling `drafting` helper in its own directory; there is no path option.
+
+Exit codes: 0 success, 1 operational failure or missing prerequisite,
+2 usage error, 3 provenance or privacy refusal, 4 no store resolved.
+EOF
+}
+
+die_usage() {
+  local status=0
+  { printf 'beads: %s\n' "$*"; usage; } | redact_text >&2 || status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'beads: redaction failed; refusing to print a diagnostic\n' >&2
+    exit 1
+  fi
+  exit 2
+}
+
+die() {
+  local status=0
+  printf 'beads: %s\n' "$*" | redact_text >&2 || status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'beads: redaction failed; refusing to print a diagnostic\n' >&2
+  fi
+  exit 1
+}
+
+# Fail closed when the sibling resolver is absent or not executable.
+require_sibling() {
+  if [ ! -x "$drafting_sibling" ]; then
+    die "missing sibling helper $drafting_sibling"
+  fi
+}
+
+# Presence only; the range check runs after the sibling check so a missing
+# `bd` exits 1 even when no store resolves.
+require_bd() {
+  if ! command -v bd >/dev/null 2>&1; then
+    die "bd is required ($BD_RANGE) and was not found on PATH"
+  fi
+}
+
+# A prefix becomes part of bd's argv, so accept only the documented alphabet;
+# an empty, missing, leading-dash, or metacharacter value is a usage error
+# before any bd call.
+validate_prefix() {
+  local prefix="$1"
+  if [[ ! "$prefix" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    die_usage 'invalid --prefix value; use [A-Za-z0-9][A-Za-z0-9._-]*'
+  fi
+}
+
+# Compare a `X.Y.Z` triple against the pinned range. Numeric base 10 per field
+# so a leading zero is not read as octal.
+version_in_range() {
+  local version="$1" major minor patch
+  IFS=. read -r major minor patch <<<"$version"
+  major=$((10#$major))
+  minor=$((10#$minor))
+  patch=$((10#$patch))
+
+  if ((major < 1)); then
+    return 1
+  fi
+  if ((major == 1)); then
+    if ((minor < 3)); then
+      return 1
+    fi
+    if ((minor == 3 && patch < 4)); then
+      return 1
+    fi
+  fi
+  if ((major >= 2)); then
+    return 1
+  fi
+  return 0
+}
+
+# Enforce the pinned range from the first stdout line of `bd version`. An
+# anchored parse rejects a changed output format instead of reading the wrong
+# field, and the range rejects both an older and a newer major version. Nothing
+# is downloaded, installed, or upgraded.
+require_bd_version() {
+  local output line version
+  if ! output="$(bd version 2>/dev/null)"; then
+    die "bd is required ($BD_RANGE); 'bd version' failed"
+  fi
+  line="${output%%$'\n'*}"
+  if [[ ! "$line" =~ ^bd\ version\ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    die "bd version output is unparsable ('$line'); bd $BD_RANGE is required"
+  fi
+  version="${BASH_REMATCH[1]}"
+  if ! version_in_range "$version"; then
+    die "bd $version is out of range; bd $BD_RANGE is required"
+  fi
+}
+
+# Resolve the store root through the sibling `drafting` helper. A nonzero
+# resolver (exit 4 means no store) or an empty answer exits 4 and writes
+# nothing, so the caller never guesses a path or falls back to the cwd.
+resolve_store() {
+  local resolved status
+  if resolved="$("$drafting_sibling" path --store-root 2>/dev/null)"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$status" -ne 0 ] || [ -z "$resolved" ]; then
+    if ! printf 'beads: no drafting store resolved (sibling drafting exited %s)\n' \
+      "$status" | redact_text >&2; then
+      printf 'beads: redaction failed; refusing to print a diagnostic\n' >&2
+    fi
+    exit 4
+  fi
+  printf '%s\n' "$resolved"
+}
+
+# A resolved root must be a directory carrying readable store metadata;
+# otherwise exit 1 before any store command runs.
+require_store_metadata() {
+  local store_root="$1" metadata
+  metadata="$store_root/.openspec-store/store.yaml"
+  if [ ! -d "$store_root" ] || [ ! -f "$metadata" ] || [ ! -r "$metadata" ]; then
+    die "resolved store is missing readable .openspec-store/store.yaml"
+  fi
+}
+
+# Print the store ID the sibling resolver reports, or nothing when it fails.
+# `doctor` reports an ID mismatch instead of dying, so this never exits.
+resolve_store_id() {
+  local id status
+  if id="$("$drafting_sibling" path --store 2>/dev/null)"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$status" -ne 0 ] || [ -z "$id" ]; then
+    return 0
+  fi
+  printf '%s\n' "$id"
+}
+
+# Normalize a Git remote to a comparison key. A scheme URL and an scp-style
+# remote with the same host and path compare equal; userinfo, host case, a
+# trailing `.git`, and a trailing slash do not defeat the comparison. A local
+# absolute path or file:// URL resolves through realpath.
+normalize_origin() {
+  local url="$1" scheme rest authority host path
+  [ -n "$url" ] || return 0
+  case "$url" in
+    *://*)
+      scheme="${url%%://*}"
+      rest="${url#*://}"
+      if [ "$scheme" = "file" ]; then
+        if [ "${rest#/}" != "$rest" ]; then
+          realpath -m -- "$rest" 2>/dev/null || printf '%s\n' "$rest"
+        else
+          printf '%s\n' "$rest"
+        fi
+        return 0
+      fi
+      authority="${rest%%/*}"
+      if [ "$authority" = "$rest" ]; then
+        path=""
+      else
+        path="${rest#*/}"
+      fi
+      authority="${authority##*@}"
+      host="${authority%%:*}"
+      ;;
+    /*)
+      realpath -m -- "$url" 2>/dev/null || printf '%s\n' "$url"
+      return 0
+      ;;
+    *:*)
+      rest="${url##*@}"
+      host="${rest%%:*}"
+      path="${rest#*:}"
+      ;;
+    *)
+      realpath -m -- "$url" 2>/dev/null || printf '%s\n' "$url"
+      return 0
+      ;;
+  esac
+  host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  while [ "${path%/}" != "$path" ]; do
+    path="${path%/}"
+  done
+  case "$path" in
+    *.git) path="${path%.git}" ;;
+  esac
+  printf '%s/%s\n' "$host" "$path"
+}
+
+# Every fetch URL and every push URL configured for origin, one per line.
+collect_origin_values() {
+  local dir="$1"
+  {
+    git -C "$dir" config --get-all remote.origin.url 2>/dev/null || true
+    git -C "$dir" remote get-url --all --push origin 2>/dev/null || true
+  } | awk 'NF'
+}
+
+# Refuse a store that shares the base checkout's Git worktree or origin. The
+# comparison uses Git top levels, not path containment: a separate worktree
+# under the workspace clone root keeps its own top level and origin and passes.
+# A nested repository is refused unless it is the real layout under
+# <base>/repos. A store outside a Git worktree exits 1, and a store with no
+# origin passes (sync requires one later). No bd store command runs on a refusal.
+refuse_provenance() {
+  local status=0
+  printf 'beads: %s\n' "$*" | redact_text >&2 || status=$?
+  if [ "$status" -ne 0 ]; then
+    printf 'beads: redaction failed; refusing to print a refusal\n' >&2
+    exit 1
+  fi
+  exit 3
+}
+
+require_provenance() {
+  local store_root="$1" store_top base_value base_norm store_value drafting_root
+  if ! store_top="$(git -C "$store_root" rev-parse --show-toplevel 2>/dev/null)" ||
+    [ -z "$store_top" ]; then
+    die "store is not inside a Git worktree"
+  fi
+  store_top="$(cd -- "$store_top" && pwd -P)"
+  if [ "$store_top" = "$base_root" ]; then
+    refuse_provenance "refusing store inside the base checkout ([REDACTED])"
+  fi
+
+  # The canonical workspace clone root is <base>/repos, where the real drafting
+  # root and its stores live. Any other separate repository nested inside the
+  # base checkout is refused.
+  case "$store_root" in
+    "$base_root"/*)
+      drafting_root="$("$drafting_sibling" path 2>/dev/null || true)"
+      if [ -n "$drafting_root" ]; then
+        drafting_root="$(cd -- "$drafting_root" 2>/dev/null && pwd -P)" ||
+          drafting_root=""
+      fi
+      case "$drafting_root" in
+        "$base_root/repos" | "$base_root/repos/"*) ;;
+        *)
+          refuse_provenance \
+            "refusing a store nested inside the base checkout; the drafting root is not under the base workspace clone root"
+          ;;
+      esac
+      ;;
+  esac
+
+  while IFS= read -r base_value; do
+    [ -n "$base_value" ] || continue
+    base_norm="$(normalize_origin "$base_value")"
+    [ -n "$base_norm" ] || continue
+    while IFS= read -r store_value; do
+      [ -n "$store_value" ] || continue
+      if [ "$(normalize_origin "$store_value")" = "$base_norm" ]; then
+        refuse_provenance \
+          "refusing store whose origin equals the base origin ([REDACTED])"
+      fi
+    done < <(collect_origin_values "$store_root")
+  done < <(collect_origin_values "$base_root")
+}
+
+# A pre-existing ledger would be adopted or overwritten, so init refuses it with
+# exit 1 before any bd store command runs.
+refuse_existing_ledger() {
+  local store_root="$1"
+  if [ -e "$store_root/.beads" ]; then
+    die "refusing to initialize: .beads already exists ([REDACTED])"
+  fi
+}
+
+# bd init commits the whole index, so refuse a dirty index before bd runs. The
+# helper never resets or unstages the caller's work.
+require_clean_index() {
+  local store_root="$1"
+  if ! git -C "$store_root" diff --cached --quiet --; then
+    die "refusing to initialize: the store index has staged changes; commit or unstage them before bd init"
+  fi
+}
+
+# True when the shared redactor would change a non-empty value. Using the
+# redactor as the detector gives the origin check and the committed-blob scan
+# exactly the same credential coverage. A redactor failure is treated as
+# suspect rather than clean.
+carries_credential() {
+  local value="$1" redacted
+  [ -n "$value" ] || return 1
+  if redacted="$(printf '%s\n' "$value" | redact_text 2>/dev/null)"; then
+    [ "$redacted" != "$value" ]
+  else
+    return 0
+  fi
+}
+
+# A credential in the origin would be copied into the ledger and its commits, so
+# refuse it with the provenance exit code before bd runs. Every fetch and push
+# URL is checked and the origin is never echoed.
+require_credential_free_origin() {
+  local store_root="$1" origin
+  while IFS= read -r origin; do
+    [ -n "$origin" ] || continue
+    if carries_credential "$origin"; then
+      refuse_provenance \
+        "refusing a credential-bearing store origin; remove the userinfo or token before running init"
+    fi
+  done < <(collect_origin_values "$store_root")
+}
+
+# `sync` may only publish to the store's own credential-free, normalized origin:
+# a missing origin exits 1, a credential-bearing origin exits 3, and a store
+# origin or push URL that differs from a configured drafting.privateRemote
+# exits 3. No bd command runs on a refusal, and the origin is never echoed.
+require_sync_origin() {
+  local store_root="$1" origin private_remote private_norm push
+  origin="$(git -C "$store_root" remote get-url origin 2>/dev/null || true)"
+  if [ -z "$origin" ]; then
+    die "refusing to sync: the store ([REDACTED]) has no origin"
+  fi
+  while IFS= read -r push; do
+    [ -n "$push" ] || continue
+    if carries_credential "$push"; then
+      refuse_provenance \
+        "refusing to sync a credential-bearing store origin; remove the userinfo or token"
+    fi
+  done < <(collect_origin_values "$store_root")
+
+  private_remote="$(git -C "$store_root" config --get drafting.privateRemote \
+    2>/dev/null || true)"
+  if [ -n "$private_remote" ]; then
+    private_norm="$(normalize_origin "$private_remote")"
+    if [ "$(normalize_origin "$origin")" != "$private_norm" ]; then
+      refuse_provenance \
+        "refusing to sync: the store origin does not match drafting.privateRemote"
+    fi
+    while IFS= read -r push; do
+      [ -n "$push" ] || continue
+      if [ "$(normalize_origin "$push")" != "$private_norm" ]; then
+        refuse_provenance \
+          "refusing to sync: a store push URL does not match drafting.privateRemote"
+      fi
+    done < <(git -C "$store_root" remote get-url --all --push origin \
+      2>/dev/null || true)
+  fi
+}
+
+# Redact the full credential set from one stream. Bytes that are not valid
+# UTF-8 are carried through Python's surrogateescape so they are preserved
+# rather than dropped. A Python or pattern failure exits nonzero; callers treat
+# that as a fail-closed error.
+redact_text() {
+  python3 -c '
+import re
+import sys
+
+text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+text = re.sub(
+    r"-----BEGIN [^-]*PRIVATE KEY[^-]*-----.*?-----END [^-]*PRIVATE KEY[^-]*-----",
+    "[REDACTED PRIVATE KEY]",
+    text,
+    flags=re.S,
+)
+text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY[^-]*-----", "[REDACTED PRIVATE KEY]", text)
+text = re.sub(r"(?i)Authorization\s*:[^\n]*", "[REDACTED]", text)
+text = re.sub(r"(?i)Bearer\s+\S+", "[REDACTED]", text)
+text = re.sub(
+    r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@",
+    r"\1[REDACTED]@",
+    text,
+)
+text = re.sub(r"[^/@\s:]+:[^/@\s]+@", "[REDACTED]@", text)
+text = re.sub(r"gh[pousr]_[A-Za-z0-9]{20,}", "[REDACTED TOKEN]", text)
+text = re.sub(r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED TOKEN]", text)
+text = re.sub(r"glpat-[A-Za-z0-9_-]{20,}", "[REDACTED TOKEN]", text)
+text = re.sub(r"(?:AKIA|ASIA)[0-9A-Z]{16}", "[REDACTED CLOUD KEY]", text)
+text = re.sub(r"AIza[0-9A-Za-z_-]{35}", "[REDACTED CLOUD KEY]", text)
+text = re.sub(
+    r"(?i)([a-z_]*token|password|passwd|secret|api[_-]?key)(\s*[:=]\s*)[^\s&]+",
+    r"\1\2[REDACTED]",
+    text,
+)
+sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
+'
+}
+
+redact_stream() {
+  redact_text
+}
+
+# Run bd in the store root in a subshell, with every argument quoted, so neither
+# the helper's cwd nor the invocation cwd ever reaches bd. stdout and stderr are
+# each redacted while staying separate, and bd's exit status is preserved. The
+# redactors are explicit children so the caller never reads a partial stream.
+run_bd_redacted_in_store() {
+  local store_root="$1" status=0 redact_status=0 stdout_pid stderr_pid
+  shift
+
+  exec 3> >(redact_stream)
+  stdout_pid=$!
+  exec 4> >(redact_stream >&2)
+  stderr_pid=$!
+
+  if run_bd_in_store "$store_root" "$@" >&3 2>&4; then
+    status=0
+  else
+    status=$?
+  fi
+
+  exec 3>&-
+  exec 4>&-
+  if ! wait "$stdout_pid"; then
+    redact_status=1
+  fi
+  if ! wait "$stderr_pid"; then
+    redact_status=1
+  fi
+  if [ "$redact_status" -ne 0 ]; then
+    printf 'beads: redaction failed; refusing to print unredacted output\n' >&2
+    return 1
+  fi
+  return "$status"
+}
+
+# Run bd in the store root in a subshell, with every argument quoted, so neither
+# the helper's cwd nor the invocation cwd ever reaches bd.
+run_bd_in_store() {
+  local store_root="$1"
+  shift
+  (cd "$store_root" && bd "$@")
+}
+
+# Read the raw `core.hooksPath`, its resolved directory, and the porcelain status
+# of that directory. An unset hooks path resolves to Git's default hooks
+# directory. Sets hooks_raw, hooks_resolved, and hooks_status.
+read_hooks_state() {
+  local store_root="$1" top raw resolved status_path default_hooks
+  top="$(git -C "$store_root" rev-parse --show-toplevel 2>/dev/null || true)"
+  raw="$(git -C "$store_root" config --get core.hooksPath 2>/dev/null || true)"
+  hooks_raw="$raw"
+  case "$raw" in
+    '')
+      default_hooks="$(git -C "$store_root" rev-parse --git-path hooks 2>/dev/null || true)"
+      case "$default_hooks" in
+        /*) resolved="$default_hooks" ;;
+        '') resolved="" ;;
+        *) resolved="$top/$default_hooks" ;;
+      esac
+      ;;
+    /*) resolved="$raw" ;;
+    *) resolved="$top/$raw" ;;
+  esac
+  hooks_resolved="$resolved"
+
+  # `git status` pathspecs are relative to the worktree; keep a path under the
+  # top level relative so the capture does not pass an absolute pathspec.
+  status_path="$resolved"
+  case "$resolved" in
+    "$top"/*) status_path="${resolved#"$top"/}" ;;
+  esac
+  hooks_status="$(git -C "$store_root" status --porcelain --untracked-files=all \
+    -- "$status_path" 2>/dev/null || true)"
+}
+
+# Capture the store Git state `init` must prove it did not rewrite: HEAD, the
+# Git top level, and the hooks state. Runs before any `bd` command.
+capture_init_state() {
+  local store_root="$1"
+  init_head="$(git -C "$store_root" rev-parse --verify HEAD 2>/dev/null || true)"
+  init_store_top="$(git -C "$store_root" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -z "$init_store_top" ]; then
+    die "store is not inside a Git worktree"
+  fi
+  init_store_top="$(cd -- "$init_store_top" && pwd -P)"
+
+  read_hooks_state "$store_root"
+  init_hooks_raw="$hooks_raw"
+  init_hooks_resolved="$hooks_resolved"
+  init_hooks_status="$hooks_status"
+}
+
+# Fail closed when bd changed core.hooksPath, its resolved directory, or the
+# hooks working tree during init. The ledger is already initialized, so report
+# that and the changed value; never revert the hook change or rewrite the commit.
+verify_hooks_unchanged() {
+  local store_root="$1"
+  read_hooks_state "$store_root"
+  if [ "$hooks_raw" != "$init_hooks_raw" ]; then
+    die "beads init initialized the ledger but changed core.hooksPath from '$init_hooks_raw' to '$hooks_raw'; the ledger was initialized and the hook change was not reverted"
+  fi
+  if [ "$hooks_resolved" != "$init_hooks_resolved" ]; then
+    die "beads init initialized the ledger but changed the resolved hooks directory from '$init_hooks_resolved' to '$hooks_resolved'; the ledger was initialized and the hook change was not reverted"
+  fi
+  if [ "$hooks_status" != "$init_hooks_status" ]; then
+    die "beads init initialized the ledger but changed the hooks directory status; the ledger was initialized and the hook change was not reverted"
+  fi
+}
+
+# The four files bd 1.3.4 creates during init must exist after it returns.
+require_ledger_files() {
+  local store_root="$1" path
+  for path in .beads/config.yaml .beads/metadata.json .beads/.gitignore \
+    .beads/README.md; do
+    if [ ! -f "$store_root/$path" ]; then
+      die "bd init did not create $path"
+    fi
+  done
+}
+
+# Stage the expected `.beads` files only when bd left one untracked. `git add --`
+# is the helper's only index write; the helper never commits, resets, or amends.
+stage_untracked_ledger_files() {
+  local store_root="$1" path untracked=0
+  for path in .beads/config.yaml .beads/metadata.json .beads/.gitignore \
+    .beads/README.md; do
+    if ! git -C "$store_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+      untracked=1
+    fi
+  done
+  if [ "$untracked" -eq 1 ]; then
+    git -C "$store_root" add -- .beads/config.yaml .beads/metadata.json \
+      .beads/.gitignore .beads/README.md ||
+      die "failed to stage the .beads files after bd init"
+  fi
+}
+
+# Accept bd's tracked set: config.yaml, metadata.json, and .gitignore are
+# required, README.md is allowed, and no hooks or database path may be tracked.
+verify_tracked_ledger() {
+  local store_root="$1" tracked path
+  tracked="$(git -C "$store_root" ls-files -- .beads)"
+  for path in .beads/config.yaml .beads/metadata.json .beads/.gitignore; do
+    if ! printf '%s\n' "$tracked" | grep -qxF -- "$path"; then
+      die "bd init did not track $path"
+    fi
+  done
+  if printf '%s\n' "$tracked" | grep -q '^\.beads/hooks/'; then
+    die "bd init tracked .beads/hooks/ despite --skip-hooks"
+  fi
+  if printf '%s\n' "$tracked" |
+    grep -Eq '^\.beads/(embeddeddolt|dolt|proxieddb)(/|$)'; then
+    die "bd init tracked a Beads database path"
+  fi
+}
+
+# Verify bd left every database directory ignored: `git check-ignore` must match
+# embeddeddolt/, dolt/, and proxieddb/, and `git status --ignored` must not list
+# an unignored database. A committed database path is already refused by
+# verify_tracked_ledger.
+verify_ignored_database() {
+  local store_root="$1" db path status line
+  for db in embeddeddolt dolt proxieddb; do
+    path=".beads/$db/"
+    if ! git -C "$store_root" check-ignore -q -- "$path"; then
+      die "bd init left the database path $path unignored"
+    fi
+  done
+
+  status="$(git -C "$store_root" status --porcelain --ignored -- .beads 2>/dev/null || true)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      '!! '*) continue ;;
+    esac
+    case "$line" in
+      *'.beads/embeddeddolt/'* | *'.beads/dolt/'* | *'.beads/proxieddb/'*)
+        die "bd init left an unignored database path: $line"
+        ;;
+    esac
+  done <<<"$status"
+}
+
+# The committed ledger paths scanned for credentials: the four accepted .beads
+# files and the store-root .gitignore.
+ledger_scan_paths() {
+  printf '%s\n' .beads/config.yaml .beads/metadata.json .beads/.gitignore \
+    .beads/README.md .gitignore
+}
+
+# Return 0 when one accepted ledger file contains a credential, 1 when it is
+# clean or absent, and 2 when it cannot be read. The commit form reads bd's
+# blobs, not the working tree; the no-commit form reads the index, then the
+# working tree.
+scan_ledger_file_credential() {
+  local store_root="$1" commit="$2" path="$3" content prefix
+  if [ -n "$commit" ]; then
+    prefix="$(git -C "$store_root" rev-parse --show-prefix 2>/dev/null)" ||
+      return 2
+    if ! git -C "$store_root" cat-file -e "$commit:$prefix$path" 2>/dev/null; then
+      return 1
+    fi
+    content="$(git -C "$store_root" show "$commit:$prefix$path" 2>/dev/null)" ||
+      return 2
+  elif git -C "$store_root" ls-files --error-unmatch -- "$path" \
+    >/dev/null 2>&1; then
+    content="$(git -C "$store_root" show ":./$path" 2>/dev/null)" || return 2
+  else
+    [ -f "$store_root/$path" ] || return 1
+    content="$(cat -- "$store_root/$path")" || return 2
+  fi
+  carries_credential "$content"
+}
+
+# Scan the accepted ledger files bd committed for a credential shape. Report the
+# offending paths and leave the commit or index in place; the helper never
+# rewrites bd's commit.
+verify_committed_ledger_credentials() {
+  local store_root="$1" commit="$2" path matches="" status
+  while IFS= read -r path; do
+    if scan_ledger_file_credential "$store_root" "$commit" "$path"; then
+      matches="$matches $path"
+    else
+      status=$?
+      if [ "$status" -ne 1 ]; then
+        die "cannot scan the committed ledger files for credentials"
+      fi
+    fi
+  done < <(ledger_scan_paths)
+  if [ -n "$matches" ]; then
+    die "a committed ledger file carries a credential (paths:${matches}); the commit was left in place"
+  fi
+}
+
+# Verify bd's new commit without rewriting it: exactly one commit from the old
+# HEAD, parented by the old HEAD, and every changed path in the exact accepted
+# set: the four `.beads` files and the store-root `.gitignore`. diff-tree reports
+# paths relative to the Git top level and prints nothing for a root commit
+# without `--root`, so compare against the store's prefix inside that top level
+# and always inspect the commit's paths.
+verify_init_commit() {
+  local store_root="$1" before="$2" after="$3" count parent path paths prefix
+  if [ -n "$before" ]; then
+    count="$(git -C "$store_root" rev-list --count "$before..$after")" ||
+      die "cannot inspect the init commit $after"
+    if [ "$count" -ne 1 ]; then
+      die "bd init created $count commits, expected exactly one"
+    fi
+    parent="$(git -C "$store_root" rev-parse --verify "$after^" 2>/dev/null || true)"
+    if [ "$parent" != "$before" ]; then
+      die "bd init commit $after does not have the previous HEAD as its parent"
+    fi
+  else
+    count="$(git -C "$store_root" rev-list --count "$after")" ||
+      die "cannot inspect the init commit $after"
+    if [ "$count" -ne 1 ]; then
+      die "bd init created $count commits, expected exactly one"
+    fi
+  fi
+
+  prefix="$(git -C "$store_root" rev-parse --show-prefix)" ||
+    die "cannot locate the store root inside its Git worktree"
+  paths="$(git -C "$store_root" diff-tree --root --no-commit-id --name-only \
+    -r "$after")" ||
+    die "cannot inspect the paths of the init commit $after"
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      "${prefix}.beads/config.yaml" | "${prefix}.beads/metadata.json" | \
+        "${prefix}.beads/.gitignore" | "${prefix}.beads/README.md" | \
+        "${prefix}.gitignore") ;;
+      *)
+        die "bd init commit $after contains unexpected path '$path'; the commit was left in place"
+        ;;
+    esac
+  done <<<"$paths"
+}
+
+# `init`: capture the Git state, run bd init with the skip flags and optional
+# prefix, disable metrics, then verify the files, tracked set, and commit. A
+# future bd that stages without committing gets its files staged and a no-commit
+# report instead. Prints the store root and, when HEAD moved, the commit id.
+run_init() {
+  local store_root="$1" prefix="$2" has_prefix="$3" before_head after_head
+  local -a bd_init_args
+
+  # Refuse unsafe state before bd runs: an existing ledger, a dirty index bd
+  # would commit, and a credential-bearing origin bd would copy into the ledger.
+  refuse_existing_ledger "$store_root"
+  require_clean_index "$store_root"
+  require_credential_free_origin "$store_root"
+
+  capture_init_state "$store_root"
+  before_head="$init_head"
+
+  bd_init_args=(init --skip-agents --skip-hooks)
+  if [ "$has_prefix" -eq 1 ]; then
+    bd_init_args+=(--prefix "$prefix")
+  fi
+  if ! run_bd_redacted_in_store "$store_root" "${bd_init_args[@]}" >/dev/null; then
+    die "bd init failed"
+  fi
+  if ! run_bd_redacted_in_store "$store_root" metrics off >/dev/null; then
+    die "bd metrics off failed after the ledger was initialized; metrics may remain enabled"
+  fi
+
+  require_ledger_files "$store_root"
+  after_head="$(git -C "$store_root" rev-parse --verify HEAD 2>/dev/null || true)"
+  if [ "$after_head" = "$before_head" ]; then
+    stage_untracked_ledger_files "$store_root"
+  fi
+  verify_tracked_ledger "$store_root"
+  verify_ignored_database "$store_root"
+  if [ "$after_head" != "$before_head" ]; then
+    verify_committed_ledger_credentials "$store_root" "$after_head"
+  else
+    verify_committed_ledger_credentials "$store_root" ""
+  fi
+  if [ "$after_head" != "$before_head" ]; then
+    verify_init_commit "$store_root" "$before_head" "$after_head"
+  fi
+  verify_hooks_unchanged "$store_root"
+
+  if ! printf '%s\n' "$store_root" | redact_text; then
+    die "redaction failed after the ledger was initialized"
+  fi
+  if [ "$after_head" != "$before_head" ]; then
+    if ! printf '%s\n' "$after_head" | redact_text; then
+      die "redaction failed after the ledger was initialized"
+    fi
+  else
+    if ! printf 'beads: bd init made no commit; staged the .beads files\n' |
+      redact_text >&2; then
+      die "redaction failed after the ledger was initialized"
+    fi
+  fi
+}
+
+# Doctor outcomes. Each check prints one line; `doctor_line` records whether a
+# FAIL or WARN occurred so `run_doctor` can choose the exit code.
+doctor_failed=0
+doctor_warned=0
+doctor_metadata_id=""
+
+doctor_line() {
+  local outcome="$1"
+  shift
+  if ! printf '%s %s\n' "$outcome" "$*" | redact_text; then
+    printf 'FAIL redaction redaction failed\n'
+    doctor_failed=1
+    return 0
+  fi
+  case "$outcome" in
+    FAIL) doctor_failed=1 ;;
+    WARN) doctor_warned=1 ;;
+  esac
+}
+
+# Non-exiting version check: OK for the tested 1.3.4, WARN for a newer version
+# within the accepted range, and FAIL for a missing, old, newer, or unparsable
+# CLI. Unlike the global gate, this never exits the process.
+check_bd_version() {
+  local output line version
+  if ! command -v bd >/dev/null 2>&1; then
+    doctor_line FAIL "bd-version missing ($BD_RANGE required)"
+    return 0
+  fi
+  if ! output="$(bd version 2>/dev/null)"; then
+    doctor_line FAIL "bd-version 'bd version' failed ($BD_RANGE required)"
+    return 0
+  fi
+  line="${output%%$'\n'*}"
+  if [[ ! "$line" =~ ^bd\ version\ v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    doctor_line FAIL "bd-version unparsable '$line' ($BD_RANGE required)"
+    return 0
+  fi
+  version="${BASH_REMATCH[1]}"
+  if ! version_in_range "$version"; then
+    doctor_line FAIL "bd-version $version out of range ($BD_RANGE required)"
+    return 0
+  fi
+  if [ "$version" != "1.3.4" ]; then
+    doctor_line WARN "bd-version $version (tested 1.3.4)"
+    return 0
+  fi
+  doctor_line OK "bd-version $version"
+}
+
+# Non-exiting metadata check. Sets doctor_metadata_id so later checks can match
+# the resolver ID; a missing file prints FAIL instead of dying at the gate.
+check_store_metadata() {
+  local store_root="$1" metadata id
+  metadata="$store_root/.openspec-store/store.yaml"
+  doctor_metadata_id=""
+  if [ ! -d "$store_root" ] || [ ! -f "$metadata" ] || [ ! -r "$metadata" ]; then
+    doctor_line FAIL "metadata missing readable .openspec-store/store.yaml"
+    return 0
+  fi
+  id="$(awk '/^id:/{ sub(/^id:[[:space:]]*/, ""); print; exit }' "$metadata")"
+  if [ -z "$id" ]; then
+    doctor_line FAIL "metadata has no id in .openspec-store/store.yaml"
+    return 0
+  fi
+  doctor_metadata_id="$id"
+  doctor_line OK "metadata $id"
+}
+
+# Registration through `openspec store list --json`, parsed with python3. A
+# missing CLI, malformed JSON, an unknown ID, or a registered root that no
+# longer exists is a FAIL.
+check_registration() {
+  local id="$1" output state
+  if ! command -v openspec >/dev/null 2>&1; then
+    doctor_line FAIL "registration openspec is not on PATH"
+    return 0
+  fi
+  if ! output="$(openspec store list --json 2>/dev/null)"; then
+    doctor_line FAIL "registration 'openspec store list --json' failed"
+    return 0
+  fi
+  if state="$(printf '%s\n' "$output" | python3 -c '
+import json
+import os
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("malformed")
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("malformed")
+    raise SystemExit(0)
+stores = data.get("stores") or []
+if not isinstance(stores, list):
+    print("malformed")
+    raise SystemExit(0)
+for store in stores:
+    if not isinstance(store, dict):
+        continue
+    if store.get("id") != identifier:
+        continue
+    root = store.get("root") or ""
+    if not isinstance(root, str):
+        print("malformed")
+        raise SystemExit(0)
+    print("registered" if root and os.path.isdir(root) else "stale")
+    raise SystemExit(0)
+print("unregistered")
+' "$id")"; then
+    :
+  else
+    state="malformed"
+  fi
+  case "$state" in
+    registered) doctor_line OK "registration $id" ;;
+    stale) doctor_line FAIL "registration $id points at a missing root" ;;
+    malformed) doctor_line FAIL "registration openspec store list output is malformed" ;;
+    *) doctor_line FAIL "registration $id is not registered" ;;
+  esac
+}
+
+# Health through `openspec store doctor --json`. The store entry must exist, its
+# OpenSpec root must be healthy, its metadata valid, and it must carry no error
+# status.
+check_health() {
+  local id="$1" output state
+  if ! output="$(openspec store doctor --json 2>/dev/null)"; then
+    doctor_line FAIL "health 'openspec store doctor --json' failed"
+    return 0
+  fi
+  if state="$(printf '%s\n' "$output" | python3 -c '
+import json
+import sys
+
+identifier = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("malformed")
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    print("malformed")
+    raise SystemExit(0)
+stores = data.get("stores") or []
+if not isinstance(stores, list):
+    print("malformed")
+    raise SystemExit(0)
+for store in stores:
+    if not isinstance(store, dict):
+        continue
+    if store.get("id") != identifier:
+        continue
+    root = store.get("openspec_root") or {}
+    metadata = store.get("metadata") or {}
+    statuses = store.get("status") or []
+    if (
+        not isinstance(root, dict)
+        or not isinstance(metadata, dict)
+        or not isinstance(statuses, list)
+    ):
+        print("malformed")
+        raise SystemExit(0)
+    errors = [
+        item for item in statuses
+        if isinstance(item, dict) and item.get("severity") == "error"
+    ]
+    healthy = (
+        root.get("healthy") is True
+        and metadata.get("valid") is True
+        and not errors
+    )
+    print("healthy" if healthy else "unhealthy")
+    raise SystemExit(0)
+print("missing")
+' "$id")"; then
+    :
+  else
+    state="malformed"
+  fi
+  case "$state" in
+    healthy) doctor_line OK "health $id" ;;
+    missing) doctor_line FAIL "health $id is not reported" ;;
+    malformed) doctor_line FAIL "health openspec store doctor output is malformed" ;;
+    *) doctor_line FAIL "health $id is unhealthy" ;;
+  esac
+}
+
+# The tracked `.beads` set: an absent ledger warns, a missing required file or a
+# tracked database path fails, and a missing optional README warns.
+check_tracked_ledger() {
+  local store_root="$1" tracked missing="" path
+  if [ ! -d "$store_root/.beads" ]; then
+    doctor_line WARN "tracked-beads ledger not initialized"
+    return 0
+  fi
+  if ! tracked="$(git -C "$store_root" ls-files -- .beads 2>/dev/null)"; then
+    doctor_line FAIL "tracked-beads cannot read the store index"
+    return 0
+  fi
+  for path in .beads/config.yaml .beads/metadata.json .beads/.gitignore; do
+    if ! grep -qxF -- "$path" <<<"$tracked"; then
+      missing="$missing $path"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    doctor_line FAIL "tracked-beads required files are untracked:$missing"
+    return 0
+  fi
+  if grep -Eq '^\.beads/(embeddeddolt|dolt|proxieddb)(/|$)' <<<"$tracked"; then
+    doctor_line FAIL "tracked-beads a database path is tracked"
+    return 0
+  fi
+  if ! grep -qxF -- '.beads/README.md' <<<"$tracked"; then
+    doctor_line WARN "tracked-beads missing optional .beads/README.md"
+    return 0
+  fi
+  doctor_line OK "tracked-beads config.yaml metadata.json .gitignore"
+}
+
+# The database directories must stay ignored: an absent ledger warns, while a
+# path git does not ignore fails.
+check_ignored_database() {
+  local store_root="$1" db path status line
+  if [ ! -d "$store_root/.beads" ]; then
+    doctor_line WARN "ignored-database ledger not initialized"
+    return 0
+  fi
+  for db in embeddeddolt dolt proxieddb; do
+    path=".beads/$db/"
+    if ! git -C "$store_root" check-ignore -q -- "$path"; then
+      doctor_line FAIL "ignored-database $path is not ignored"
+      return 0
+    fi
+  done
+  status="$(git -C "$store_root" status --porcelain --ignored -- .beads \
+    2>/dev/null || true)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      '!! '*) continue ;;
+    esac
+    case "$line" in
+      *'.beads/embeddeddolt/'* | *'.beads/dolt/'* | *'.beads/proxieddb/'*)
+        doctor_line FAIL \
+          "ignored-database an unignored database path is present: $line"
+        return 0
+        ;;
+    esac
+  done <<<"$status"
+  doctor_line OK "ignored-database embeddeddolt dolt proxieddb"
+}
+
+# `core.hooksPath` is a warning when unset or dangling, and OK when it resolves
+# to an existing directory.
+check_hooks_path() {
+  local store_root="$1" display
+  read_hooks_state "$store_root"
+  if [ -z "$hooks_raw" ]; then
+    doctor_line WARN "hooks-path core.hooksPath is unset"
+    return 0
+  fi
+  display="$hooks_raw"
+  case "$hooks_raw" in
+    /*) display='[REDACTED]' ;;
+  esac
+  if [ -z "$hooks_resolved" ] || [ ! -d "$hooks_resolved" ]; then
+    doctor_line WARN "hooks-path $display is dangling"
+    return 0
+  fi
+  doctor_line OK "hooks-path $display"
+}
+
+# The resolver ID and the metadata ID must agree.
+check_store_id() {
+  local resolver_id="$1" metadata_id="$2"
+  if [ -z "$resolver_id" ] || [ -z "$metadata_id" ]; then
+    doctor_line FAIL \
+      "store-id cannot compare resolver '${resolver_id:-}' with metadata '${metadata_id:-}'"
+    return 0
+  fi
+  if [ "$resolver_id" = "$metadata_id" ]; then
+    doctor_line OK "store-id $metadata_id"
+    return 0
+  fi
+  doctor_line FAIL "store-id resolver $resolver_id differs from metadata $metadata_id"
+}
+
+# Run the fixed check set, print the store ID and a redacted path, and choose the
+# exit code: 1 on any FAIL, 1 on a WARN with --strict, otherwise 0. No check
+# prints the absolute store path.
+run_doctor() {
+  local store_root="$1" strict="$2" resolver_id
+  doctor_failed=0
+  doctor_warned=0
+  doctor_metadata_id=""
+
+  resolver_id="$(resolve_store_id)"
+  if ! printf 'beads doctor: store %s path [REDACTED]\n' \
+    "${resolver_id:-unknown}" | redact_text; then
+    printf 'FAIL redaction redaction failed\n'
+    doctor_failed=1
+  fi
+
+  check_bd_version
+  check_store_metadata "$store_root"
+  check_registration "${doctor_metadata_id:-$resolver_id}"
+  check_health "${doctor_metadata_id:-$resolver_id}"
+  check_tracked_ledger "$store_root"
+  check_ignored_database "$store_root"
+  check_hooks_path "$store_root"
+  check_store_id "$resolver_id" "$doctor_metadata_id"
+
+  if [ "$doctor_failed" -ne 0 ]; then
+    return 1
+  fi
+  if [ "$strict" -eq 1 ] && [ "$doctor_warned" -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+main() {
+  local cmd="${1:-}" store_root init_prefix="" init_has_prefix=0
+  local doctor_strict=0
+  case "$cmd" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    '')
+      die_usage 'missing command'
+      ;;
+    init|status|ready|sync|bootstrap|doctor)
+      ;;
+    *)
+      die_usage "unknown command '$cmd'"
+      ;;
+  esac
+
+  # Argument validation precedes every prerequisite, so `init --prefix -x`
+  # exits 2 even when `bd` or the sibling resolver is missing.
+  if [ "$cmd" = "init" ]; then
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --prefix)
+          if [ "$#" -lt 2 ]; then
+            die_usage '--prefix requires a value'
+          fi
+          init_prefix="$2"
+          validate_prefix "$init_prefix"
+          init_has_prefix=1
+          shift 2
+          ;;
+        *)
+          die_usage "unknown init option '$1'"
+          ;;
+      esac
+    done
+  elif [ "$cmd" = "doctor" ]; then
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --strict)
+          doctor_strict=1
+          shift
+          ;;
+        *)
+          die_usage "unknown doctor option '$1'"
+          ;;
+      esac
+    done
+  fi
+
+  # The sibling resolver is shared by every command, including `doctor`.
+  require_sibling
+
+  # `doctor` reports a missing, old, or unparsable bd and missing metadata as
+  # FAIL lines instead of dying at the global prerequisite gate. It still exits
+  # 4 when no store resolves.
+  if [ "$cmd" = "doctor" ]; then
+    store_root="$(resolve_store)"
+    # Refuse an unsafe store before any check, including `bd version`, with a
+    # redacted message so doctor never prints an absolute private path.
+    require_provenance "$store_root" 1
+    if ! run_doctor "$store_root" "$doctor_strict"; then
+      exit 1
+    fi
+    exit 0
+  fi
+
+  # Prerequisites precede store resolution, and the resolved store must carry
+  # readable metadata before any store command runs.
+  require_bd
+  require_bd_version
+  store_root="$(resolve_store)"
+  require_store_metadata "$store_root"
+  require_provenance "$store_root"
+
+  case "$cmd" in
+    init)
+      run_init "$store_root" "$init_prefix" "$init_has_prefix"
+      ;;
+    status)
+      shift
+      if ! run_bd_redacted_in_store "$store_root" list; then
+        exit 1
+      fi
+      ;;
+    ready)
+      shift
+      if ! run_bd_redacted_in_store "$store_root" ready; then
+        exit 1
+      fi
+      ;;
+    sync)
+      shift
+      # Publish only from the store: `bd` already runs with the store root as
+      # its cwd, so the base checkout is never the push source. The origin must
+      # exist, be credential-free, and match a configured drafting.privateRemote;
+      # any refusal exits before `bd dolt push`.
+      require_sync_origin "$store_root"
+      if ! run_bd_redacted_in_store "$store_root" dolt push; then
+        exit 1
+      fi
+      ;;
+    bootstrap)
+      shift
+      # Restore the cloned ledger in the store. The helper accepts no remote
+      # argument: `bd bootstrap` runs bare with the store as its cwd and its
+      # restored output is relayed with the same redaction as `status`.
+      if [ "$#" -gt 0 ]; then
+        die_usage "bootstrap accepts no remote argument (got '$1')"
+      fi
+      if ! run_bd_redacted_in_store "$store_root" bootstrap; then
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

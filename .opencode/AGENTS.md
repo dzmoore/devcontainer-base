@@ -153,8 +153,20 @@ or path. Start every planning flow with
   never committed.
 - Public files carry no private repository name, token, or credential-bearing
   URL.
-- The Beads pilot is out of scope for this base: no `bd`, `.beads/`, or Dolt
-  configuration.
+- The Beads ledger runs through `.devcontainer/bin/beads`: `beads init`,
+  `beads status`, `beads ready`, `beads sync`, `beads bootstrap`, and
+  `beads doctor`. The helper uses the checkout's own `drafting` helper and
+  resolves the store root with `drafting path --store-root`; never run `bd`
+  directly in the base.
+- Store provenance decides whether the ledger may run. Refuse a store that is
+  the base repository's worktree or that shares the base origin, and refuse the
+  `.drafting` fallback: it is local-only, unbacked, and unsynced. A Dolt push
+  from any of them would publish the ledger to the public base remote.
+- The helper requires `bd` in the range `>=1.3.4,<2.0` and never installs or
+  upgrades it; a missing or out-of-range binary exits 1. The fake-`bd` smoke
+  test proves the helper contract only; the real-`bd` pilot (init, sync, and
+  bootstrap in a fresh clone) is a separate manual gate recorded in the store's
+  change folder.
 
 ## Copy-writer boundaries
 
