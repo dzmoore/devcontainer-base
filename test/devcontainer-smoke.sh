@@ -1367,6 +1367,8 @@ check(re.search(
     r'\s*ln -sfn "\$src" "\$HOME/\.local/bin/beads"\n'
     r'fi', post) is not None,
       'post-create.sh must symlink the beads helper only when executable')
+check('src="/workspace/.devcontainer/bin/beads"' in post,
+      'post-create.sh must set src to the beads helper path')
 check(re.search(r'for c in [^\n]*gh-app-token gh-app drafting beads; do', smoke_body) is not None,
       'run_smoke runtime PATH list must include beads')
 check('check "run: beads help" beads --help' in smoke_body,

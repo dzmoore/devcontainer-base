@@ -159,14 +159,18 @@ or path. Start every planning flow with
   resolves the store root with `drafting path --store-root`; never run `bd`
   directly in the base.
 - Store provenance decides whether the ledger may run. Refuse a store that is
-  the base repository's worktree or that shares the base origin, and refuse the
-  `.drafting` fallback: it is local-only, unbacked, and unsynced. A Dolt push
-  from any of them would publish the ledger to the public base remote.
+  the base repository's worktree or that shares the base origin; the origin
+  comparison covers every fetch and push URL and normalizes ssh, https, scp,
+  and local-path forms, host case, a `.git` suffix, and a trailing slash. Refuse
+  a repository under the base checkout unless its drafting root is under the
+  base workspace clone root (`repos/`), and refuse the `.drafting` fallback: it
+  is local-only, unbacked, and unsynced. A Dolt push from any of them would
+  publish the ledger to the public base remote.
 - The helper requires `bd` in the range `>=1.3.4,<2.0` and never installs or
   upgrades it; a missing or out-of-range binary exits 1. The fake-`bd` smoke
-  test proves the helper contract only; the real-`bd` pilot (init, sync, and
-  bootstrap in a fresh clone) is a separate manual gate recorded in the store's
-  change folder.
+  test proves the helper contract only; the real-`bd` pilot (init, a blocked
+  issue under `beads ready`, and sync plus bootstrap in a fresh clone) is a
+  separate manual gate recorded in the store's change folder.
 
 ## Copy-writer boundaries
 
