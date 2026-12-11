@@ -205,6 +205,7 @@ If `/worktrees` is still an old volume mountpoint or a non-empty directory, `pos
 | `.devcontainer/bin/gh-app` | Wrapper that runs `gh` with a freshly minted installation token |
 | `.devcontainer/bin/repo` | Multi-repo helper: clone, fork, list, switch, pr, worktree, and visibility |
 | `.devcontainer/bin/drafting` | Drafting store helper: `init`, `use-local`, `status`, `path`, `ensure`, and `check` |
+| `.devcontainer/bin/beads` | Beads ledger helper for the drafting store: `init`, `status`, `ready`, `sync`, `bootstrap`, and `doctor` |
 | `.devcontainer/drafting.example.json` | Tracked placeholder example for the drafting config |
 | `.devcontainer/drafting.json` | Untracked mode 600 drafting config (git-ignored) |
 | `.devcontainer/bin/git-safe-directory` | Conditional Git `safe.directory` fallback for `/workspace` |
@@ -444,9 +445,38 @@ When no source is configured, the helper uses `<project>/.drafting`. The helper 
 
 Stores are beta in OpenSpec 2.1.1, the version the base pins. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
 
-The Beads pilot is out of scope for this base, which provides no `bd` command, `.beads/` directory, or Dolt configuration.
+The Beads ledger runs through `.devcontainer/bin/beads`; the base itself still carries no `bd` binary, no `.beads/` directory, and no Dolt configuration. See [Beads ledger](#beads-ledger).
 
 Public files carry no private repository name, token, or credential-bearing URL. Use `<owner>/<name>` placeholders in examples.
+
+### Beads ledger
+
+`.devcontainer/bin/beads` runs Beads (`bd`) against the resolved drafting store. `post-create.sh` symlinks it into `~/.local/bin` beside `drafting`.
+
+| Command | Purpose |
+| --- | --- |
+| `beads init [--prefix <prefix>]` | Create `.beads/` in the store, disable metrics, verify the commit, the tracked set, and the ignored database, and print the store root and commit id |
+| `beads status` | Print `bd list` from the store, with token and userinfo shapes redacted |
+| `beads ready` | Print `bd ready` from the store, with the same redaction |
+| `beads sync` | Push the Dolt ledger to the store origin |
+| `beads bootstrap` | Restore the ledger in a fresh clone of the store |
+| `beads doctor [--strict]` | Print `OK`, `WARN`, and `FAIL` lines for the version, store registration and health, tracked set, ignored database, hooks, and store ID; `--strict` turns a warning into exit 1 |
+
+The helper resolves the store with the checkout's own `drafting` helper, not the `drafting` found on `PATH`, and runs every `bd` command with the store root as the working directory. It accepts no path option. The store must be a separate Git worktree, not the base repository's worktree; the workspace clones under `repos/` qualify. If the store has an origin, it must differ from this repository's origin. The origin comparison covers the fetch and push URLs and normalizes ssh, https, scp, and local-path forms. A repository under the base checkout is refused unless it sits under the `repos/` workspace clone root. A store in the base repository's worktree, a store that shares the base origin, and the `.drafting` fallback all exit 3 before any `bd` store command. A Dolt push from any of them would publish the ledger to the public base remote.
+
+`beads init` refuses a pre-existing `.beads/` directory and a dirty Git index, because `bd init` commits by default. It runs `bd init --skip-agents --skip-hooks`, then `bd metrics off`, and accepts the commit bd 1.3.4 makes: `.beads/config.yaml`, `.beads/metadata.json`, `.beads/.gitignore`, `.beads/README.md`, and the store-root `.gitignore`. The helper checks that commit, the tracked set, and the ignored `.beads/embeddeddolt/`, `.beads/dolt/`, and `.beads/proxieddb/` directories. It compares `core.hooksPath` before and after, prints the store root and commit id, and never amends or resets. A failure after the commit reports the partial state and the initialized ledger.
+
+`beads status` and `beads ready` write nothing. `bd` may also write ignored runtime state, such as `.beads/.local_version`, during a read.
+
+`beads sync` requires a store origin, refuses an origin that carries userinfo or a token, and requires the origin to equal `drafting.privateRemote` when that Git config key is set. It runs `bd dolt push` in the store, so invoking it from this checkout is safe. Dolt push is independent of Git hooks, and the helper does not verify Dolt authentication: a rejected push is reported as the `bd` error.
+
+`beads bootstrap` restores a clone that is already configured as the drafting source. It takes no remote argument, because `bd` reads `sync.remote` from the committed configuration or detects `refs/dolt/data` on the origin.
+
+`beads doctor` exits 4 when no store resolves, reports an uninitialized ledger as `WARN`, and prints the store ID with a relative or redacted path instead of the absolute private path.
+
+The helper requires `bd` in the range `>=1.3.4,<2.0`, parsed from the first `bd version` line, and never installs or upgrades it. Install bd yourself; a missing or out-of-range binary exits 1 with the required range.
+
+`test/beads-smoke.sh` exercises the helper against a fake `bd`, which proves the helper contract only. The real-`bd` pilot (init, a blocked issue under `beads ready`, and sync plus bootstrap in a fresh clone) is a separate manual gate recorded in `tasks.md` under the store's change folder.
 
 ### OpenSpec telemetry
 
