@@ -1,6 +1,6 @@
 ---
 name: writing-readmes
-description: Use when an explicit request asks to create, rewrite, shorten, restructure, or audit a README, project landing page, or onboarding document, or when a README has become a reference manual that buries the first five minutes. Encodes the user-first landing order, length budgets, fact-preserving cut-and-relocate procedure, and source rules. Do not load it for an unrelated task that merely touches a README.
+description: Use when an explicit request asks to create, rewrite, shorten, restructure, or audit a README, project landing page, or onboarding document, including one that has become a reference manual that buries the first five minutes. Encodes the user-first landing order, length budgets, fact-preserving cut-and-relocate procedure, and source rules. Do not load it for an unrelated task that merely touches a README.
 license: Apache-2.0
 metadata:
   author: devcontainer-base
@@ -15,18 +15,18 @@ rules, style) and a `reviewing-technical-prose` pass before delivery.
 
 ## Overview
 
-A README is a landing page, not a manual. Core principle: **a newcomer decides
-in 30 seconds whether this project is for them, so the first screen answers
-what this is, why care, and how to use it; reference detail lives in `docs/`
-and is linked.** The measure of a README is the time from first open to a
+A README is a landing page; the manual lives in `docs/`. Core principle: **a
+newcomer decides in 30 seconds whether this project is for them, so the first
+screen answers what this is, why it matters, and how to use it; reference
+detail is linked.** The measure of a README is the time from first open to a
 working result.
 
 ## When to invoke, and not
 
 Invoke only on an explicit request to create, rewrite, shorten, restructure, or
-audit a README, project landing page, or onboarding document. Rewrite is the
-default mode when a README already exists. Do not restyle a README during an
-unrelated task, and do not add one where the request did not name it.
+audit a README, project landing page, or onboarding document. Do not restyle a
+README during an unrelated task, and do not add one where the request did not
+name it.
 
 ## The 30-second test
 
@@ -34,7 +34,7 @@ A reader who opens the repository cold must be able to answer, before
 scrolling past the first screen:
 
 - What is this?
-- Why care?
+- Why it matters?
 - How do I use it?
 
 If the answer to any one needs a section below the fold, the landing order is
@@ -48,9 +48,9 @@ wrong.
    by the expected result.
 4. Optional next links: documentation, examples, support.
 
-Nothing comes before the quick start output: no diagram, feature table, table
-of contents, screenshot, or "Why" section. Badges may sit beside the title;
-they do not open a section.
+No diagram, feature table, table of contents, screenshot, or rationale section
+precedes the quick start and its expected output. Badges may sit beside the
+title; they do not open a section.
 
 ## Modes
 
@@ -64,12 +64,12 @@ State the chosen mode in one line before drafting.
 
 ## Budgets
 
-- At most 30 non-blank lines before the first deep section. Badges and
-  navigation markup do not count.
-- The quick start starts before line 100.
+- At most 30 non-blank lines before the first `##` section that is not part of
+  the landing. Badges and navigation markup do not count.
+- The quick start begins before line 100.
 - The house split rule applies: past roughly 800 lines of prose, split the
-  document and link its parts (`technical-writing`). A tighter brief overrides
-  this.
+  document and link its parts (`technical-writing`). A brief that sets a line
+  cap overrides this rule; name the cap in the hand-off.
 - Link, do not duplicate. Reference detail belongs in `docs/`; the README keeps
   a summary and the link.
 
@@ -77,10 +77,12 @@ State the chosen mode in one line before drafting.
 
 - Every fact, number, name, date, command, flag, default, path, and link is
   kept, moved to a named document, or deleted with a one-line reason.
-- A missing fact becomes `[source wanted: ...]`; never invent or infer one.
-- Read the previous version with `git show <base>:README.md`. Do not create a
-  backup file and do not write with the shell; Git already holds the previous
-  version.
+- A missing fact becomes `[source wanted: <what and from whom>]`; never invent
+  or infer one.
+- Read the previous version with `git show <base>:README.md`, where `<base>` is
+  the ref the brief names; when the brief names none, return the blocker
+  instead of guessing. Do not create a backup file and do not write with the
+  shell; Git already holds the previous version.
 - An added fact is an error like a dropped one.
 
 ## Cut and relocate
@@ -89,7 +91,7 @@ When the README carries reference material:
 
 1. Enumerate every `##` section and every table row in the current README.
 2. Route each one to `README.md` or a named `docs/` file, and record the route
-   in your working notes.
+   in the hand-off.
 3. Move the text without rewriting its claims. A move is not a license to
    restyle.
 4. Retarget every anchor and link that pointed at a moved section, in the
@@ -127,5 +129,7 @@ Before delivery:
 ## Hand-off
 
 Report the mode, the files you wrote, and the `docs/` files that must be
-created or updated. List every `[source wanted: ...]` gap. For a landing-only
-change, list the untouched sections so the scope is visible.
+created or updated. List every moved section and its destination, and every
+deletion with its reason. List every `[source wanted: <what and from whom>]`
+gap. For a landing-only change, list the untouched sections so the scope is
+visible.
