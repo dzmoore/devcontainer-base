@@ -517,7 +517,7 @@ done
 # 7d. The testing and troubleshooting references carry their operating detail.
 for needle in \
   'devcontainer-smoke.sh static' \
-  '--remove-existing-container' \
+  'smoke-real' \
   'Full suite' \
   'Test modes'; do
   contains "$testing" "$needle" "docs/testing.md contains $needle"

@@ -687,15 +687,33 @@ check(troubleshooting_path.is_file(), 'docs/troubleshooting.md missing')
 readme_text = readme_path.read_text() if readme_path.is_file() else ''
 configuration_text = (
     configuration_path.read_text() if configuration_path.is_file() else '')
+
+def find_heading(text, title):
+    return re.search(r'(?m)^(#{2,4}) ' + re.escape(title) + r'$', text)
+
+def heading_exists(text, title):
+    return find_heading(text, title) is not None
+
+def section_text(text, title):
+    match = find_heading(text, title)
+    if match is None:
+        return None
+    level = len(match.group(1))
+    rest = text[match.end():]
+    following = re.search(r'(?m)^#{1,%d} ' % level, rest)
+    return rest[:following.start()] if following else rest
+
 for doc in ('docs/configuration.md', 'docs/testing.md', 'docs/troubleshooting.md'):
     check(doc in readme_text, f'README.md must link {doc}')
 if readme_path.is_file():
-    for marker in ('### Copy writer subagent', 'riekelt/technical-writer',
-                   'obra/the-elements-of-style', '#### Diagrams',
+    for marker in ('riekelt/technical-writer', 'obra/the-elements-of-style',
                    'render-excalidraw.sh', 'diagramming-processes'):
         check(marker in configuration_text,
               f'docs/configuration.md missing {marker}')
-    check('### Host MCP and agent overrides' in configuration_text,
+    for heading in ('Copy writer subagent', 'Diagrams'):
+        check(heading_exists(configuration_text, heading),
+              f'docs/configuration.md missing the {heading} heading')
+    check(heading_exists(configuration_text, 'Host MCP and agent overrides'),
           'docs/configuration.md missing the Host MCP and agent overrides section')
     check('~/.devcontainer/opencode/opencode.json' in configuration_text,
           'docs/configuration.md must show the host overlay config path')
@@ -731,16 +749,8 @@ if readme_path.is_file():
     check('`/etc/opencode` to be mounted and read-only' in configuration_text,
           'docs/configuration.md smoke-real note must mention the /etc/opencode overlay')
 
-    def section_text(text, heading, level):
-        start = text.find(heading)
-        if start == -1:
-            return None
-        rest = text[start + len(heading):]
-        following = re.search(r'(?m)^#{1,%d} ' % level, rest)
-        return rest[:following.start()] if following else rest
-
     control_section = section_text(
-        readme_text, '### Control plane and agent workflow', 3)
+        readme_text, 'Control plane and agent workflow')
     check(control_section is not None,
           'README.md missing the Control plane and agent workflow section')
     if control_section is not None:
@@ -751,7 +761,7 @@ if readme_path.is_file():
                   f'README.md control plane section must name {role}')
 
     model_section = section_text(
-        configuration_text, '### Change an agent model', 3)
+        configuration_text, 'Change an agent model')
     check(model_section is not None,
           'docs/configuration.md missing the Change an agent model section')
     if model_section is not None:
@@ -760,7 +770,7 @@ if readme_path.is_file():
                   f'docs/configuration.md model section missing {marker!r}')
 
     tdd_section = section_text(
-        readme_text, '### Test-driven development', 3)
+        readme_text, 'Test-driven development')
     check(tdd_section is not None,
           'README.md missing the Test-driven development section')
     if tdd_section is not None:
