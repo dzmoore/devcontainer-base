@@ -124,17 +124,20 @@ contains "$readme" \
   "README.md contains the full openspec init command"
 
 # 1b. The README attributes the Node toolchain to the image: pinned nvm and
-#     Node, the per-user nvm directory, the no-source-fallback guard, the
-#     standalone OpenSpec binary, and the pnpm replacement.
+#     Node and the standalone OpenSpec binary. The deep nvm/pnpm detail lives
+#     in Configuration.
 for needle in \
   '0.41.0' \
   'nvm' \
+  'standalone' \
+  '/usr/local/bin/openspec'; do
+  contains "$readme" "$needle" "README.md contains $needle"
+done
+for needle in \
   '/home/developer/.nvm' \
   'NVM_NO_SOURCE_FALLBACK' \
-  'standalone' \
-  '/usr/local/bin/openspec' \
   'npm install -g pnpm'; do
-  contains "$readme" "$needle" "README.md contains $needle"
+  contains "$configuration" "$needle" "docs/configuration.md contains $needle"
 done
 
 # 1c. The README still lists the nine remaining Dev Container Features.
