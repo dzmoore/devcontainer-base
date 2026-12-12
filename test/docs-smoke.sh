@@ -30,13 +30,90 @@ absent() {
   fi
 }
 
+# Extract the contiguous path-table rows that immediately follow `### Files`.
+# The section ends at the next `##` or `###` heading, and the scan stops at the
+# first non-row line after the rows, so a table in a later section cannot leak
+# into the path-existence check.
+files_section_paths() {
+  awk '
+    $0 == "### Files" { in_files = 1; next }
+    in_files && (/^## / || /^### /) { exit }
+    in_files && started == 0 && /^[[:space:]]*$/ { next }
+    in_files && started == 0 && /^\|/ {
+      if ($0 ~ /^\| `[^`]+` \|/) { started = 1; print }
+      next
+    }
+    in_files && started == 0 { exit }
+    in_files && $0 ~ /^\| `[^`]+` \|/ { print; next }
+    in_files { exit }
+  ' "$1" | sed -n 's/^| `\([^`]*\)` |.*$/\1/p'
+}
+
+# GitHub-style heading anchors: lowercase, drop punctuation, spaces to hyphens.
+heading_anchors() {
+  local heading
+  while IFS= read -r heading; do
+    printf '%s\n' "$heading" | tr '[:upper:]' '[:lower:]' |
+      sed -E 's/[^a-z0-9 _-]//g; s/ +/-/g; s/^-+//; s/-+$//'
+  done < <(sed -nE 's/^#{1,6}[[:space:]]+(.*)$/\1/p' "$1")
+}
+
+# Every in-page link in the README, and every README link into an anchored
+# heading of a docs file, must resolve.
+check_anchor_links() {
+  local md="$1" link file anchor anchors
+  anchors="$(heading_anchors "$md")"
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    anchor="${link#*#}"
+    if printf '%s\n' "$anchors" | grep -xF -- "$anchor" >/dev/null; then
+      pass "$md anchor #$anchor resolves"
+    else
+      bad "$md anchor #$anchor does not resolve"
+    fi
+  done < <(grep -oE '\]\(#[^)]+\)' "$md" |
+    sed -e 's/^](#//' -e 's/)$//' || true)
+
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    file="${link%%#*}"
+    anchor="${link#*#}"
+    if [ ! -f "$file" ]; then
+      bad "README.md anchor target exists ($file missing)"
+      continue
+    fi
+    if heading_anchors "$file" | grep -xF -- "$anchor" >/dev/null; then
+      pass "README.md anchor $file#$anchor resolves"
+    else
+      bad "README.md anchor $file#$anchor does not resolve"
+    fi
+  done < <(grep -oE '\]\(docs/[^)#]*#[^)]+\)' "$md" |
+    sed -e 's/^](//' -e 's/)$//' || true)
+}
+
 readme="README.md"
+configuration="docs/configuration.md"
+testing="docs/testing.md"
+troubleshooting="docs/troubleshooting.md"
 if [ ! -f "$readme" ]; then
   bad "README.md exists"
   echo "DOCS SMOKE FAILED" >&2
   exit 1
 fi
 pass "README.md exists"
+
+for doc in "$configuration" "$testing" "$troubleshooting"; do
+  if [ -f "$doc" ]; then
+    pass "$doc exists"
+  else
+    bad "$doc exists ($doc missing)"
+  fi
+done
+
+# The README is the landing page; it links the three reference documents.
+for doc in "$configuration" "$testing" "$troubleshooting"; do
+  contains "$readme" "$doc" "README.md links $doc"
+done
 
 # 1. The README describes the OpenSpec flow and the pinned version.
 for needle in 'openspec init' 'OpenSpec 2.1.1' 'openspec archive' '26.13.1'; do
@@ -47,17 +124,20 @@ contains "$readme" \
   "README.md contains the full openspec init command"
 
 # 1b. The README attributes the Node toolchain to the image: pinned nvm and
-#     Node, the per-user nvm directory, the no-source-fallback guard, the
-#     standalone OpenSpec binary, and the pnpm replacement.
+#     Node and the standalone OpenSpec binary. The deep nvm/pnpm detail lives
+#     in Configuration.
 for needle in \
   '0.41.0' \
   'nvm' \
+  'standalone' \
+  '/usr/local/bin/openspec'; do
+  contains "$readme" "$needle" "README.md contains $needle"
+done
+for needle in \
   '/home/developer/.nvm' \
   'NVM_NO_SOURCE_FALLBACK' \
-  'standalone' \
-  '/usr/local/bin/openspec' \
   'npm install -g pnpm'; do
-  contains "$readme" "$needle" "README.md contains $needle"
+  contains "$configuration" "$needle" "docs/configuration.md contains $needle"
 done
 
 # 1c. The README still lists the nine remaining Dev Container Features.
@@ -229,9 +309,9 @@ fi
 
 # 5c. The README path table links the Node/nvm migration note. Scope the grep
 #     to the `### Files` section so a row elsewhere cannot satisfy it.
-readme_files_section="$(sed -n '/^### Files$/,/^### /p' "$readme")"
+readme_files_section="$(files_section_paths "$readme")"
 if printf '%s\n' "$readme_files_section" |
-   grep -qF '| `docs/migrations/2026-11-21-node-nvm.md` |'; then
+   grep -xF 'docs/migrations/2026-11-21-node-nvm.md' >/dev/null; then
   pass "README.md path table names docs/migrations/2026-11-21-node-nvm.md"
 else
   bad "README.md path table names docs/migrations/2026-11-21-node-nvm.md"
@@ -282,7 +362,7 @@ fi
 # 5e. The README path table links the drafting-store migration note. Scope the
 #     grep to the `### Files` section so a row elsewhere cannot satisfy it.
 if printf '%s\n' "$readme_files_section" |
-   grep -qF '| `docs/migrations/2026-12-07-drafting-store.md` |'; then
+   grep -xF 'docs/migrations/2026-12-07-drafting-store.md' >/dev/null; then
   pass "README.md path table names docs/migrations/2026-12-07-drafting-store.md"
 else
   bad "README.md path table names docs/migrations/2026-12-07-drafting-store.md"
@@ -303,11 +383,33 @@ while IFS= read -r path; do
     bad "README path-table entry exists ($path missing)"
     missing=1
   fi
-done < <(sed -n '/^### Files$/,/^### /p' "$readme" |
-  sed -n 's/^| `\([^`]*\)` |.*$/\1/p')
+done < <(files_section_paths "$readme")
 if [ "$missing" -eq 0 ]; then
   pass "README path-table entries required by the static suite exist"
 fi
+
+# 6a. Regression: a table row in a later section must not be extracted. Insert
+#     a scratch `##` section with a row before the heading that follows Files,
+#     so the section-boundary stop is exercised.
+files_regression="$(mktemp)"
+awk '
+  $0 == "### Files" { in_files = 1; print; next }
+  in_files && /^### / && !inserted {
+    print "## Regression scratch"
+    print ""
+    print "| `docs-smoke/scratch-missing.md` | regression row |"
+    print ""
+    inserted = 1
+  }
+  { print }
+' "$readme" >"$files_regression"
+if files_section_paths "$files_regression" |
+   grep -xF 'docs-smoke/scratch-missing.md' >/dev/null; then
+  bad "README path-table extraction ignores a later table row"
+else
+  pass "README path-table extraction ignores a later table row"
+fi
+rm -f "$files_regression"
 
 # 7. The drafting repository contract: the helper and its commands, the tracked
 #    example and untracked config, the store model and routing, the local
@@ -329,9 +431,6 @@ for needle in \
   'untracked' \
   'mode 600' \
   'git-ignored' \
-  'repo visibility <owner>/<name>' \
-  'additive' \
-  'private-visibility' \
   'no `store:` line' \
   'control-plane' \
   'openspec/' \
@@ -382,26 +481,76 @@ for needle in \
   'beta' \
   'fails closed' \
   'Beads' \
-  'Dolt' \
-  'out of scope'; do
-  contains "$readme" "$needle" "README.md documents drafting marker: $needle"
+  'Dolt'; do
+  contains "$configuration" "$needle" \
+    "docs/configuration.md documents drafting marker: $needle"
 done
 
-# 7b. Public documentation carries no real token shape or credential-bearing
+# 7b. The multi-repository detail stays in the README with the repo helper.
+for needle in \
+  'repo visibility <owner>/<name>' \
+  'additive' \
+  'private-visibility'; do
+  contains "$readme" "$needle" "README.md documents repo marker: $needle"
+done
+
+# 7c. The Beads ledger contract: the helper and its commands, the store
+#     provenance rule, the version range, and the manual pilot. The copy-writer
+#     owns the prose, so each missing marker is a normal FAIL.
+for needle in \
+  '.devcontainer/bin/beads' \
+  'beads init' \
+  'beads status' \
+  'beads ready' \
+  'beads sync' \
+  'beads bootstrap' \
+  'beads doctor' \
+  '1.3.4' \
+  '2.0' \
+  'never installs' \
+  '.beads/' \
+  'Dolt' \
+  'drafting.privateRemote' \
+  'fallback' \
+  'manual gate'; do
+  contains "$configuration" "$needle" \
+    "docs/configuration.md documents Beads marker: $needle"
+done
+
+# 7d. The testing and troubleshooting references carry their operating detail.
+for needle in \
+  'devcontainer-smoke.sh static' \
+  'smoke-real' \
+  'Full suite' \
+  'Test modes'; do
+  contains "$testing" "$needle" "docs/testing.md contains $needle"
+done
+for needle in \
+  'config.lock' \
+  'gh-app-token' \
+  'dubious ownership' \
+  '--frozen-lockfile'; do
+  contains "$troubleshooting" "$needle" "docs/troubleshooting.md contains $needle"
+done
+
+# 7e. Public documentation carries no real token shape or credential-bearing
 #     URL. The existing GITHUB_TOKEN example value is a placeholder, not a
 #     token. Private repository-name scanning is the static-privacy gate
 #     (task 11.2).
 token_re='gh[p]_[A-Za-z0-9]{36}|github_''pat_[A-Za-z0-9_]{60,}|AK[I]A[0-9A-Z]{16}'
-if grep -qE -- "$token_re" "$readme"; then
-  bad "README.md carries no token shape"
-else
-  pass "README.md carries no token shape"
-fi
-if grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$readme"; then
-  bad "README.md carries no credential-bearing URL"
-else
-  pass "README.md carries no credential-bearing URL"
-fi
+for doc in "$readme" "$configuration" "$testing" "$troubleshooting"; do
+  if [ -f "$doc" ] && grep -qE -- "$token_re" "$doc"; then
+    bad "$doc carries no token shape"
+  else
+    pass "$doc carries no token shape"
+  fi
+  if [ -f "$doc" ] &&
+     grep -qE 'https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$doc"; then
+    bad "$doc carries no credential-bearing URL"
+  else
+    pass "$doc carries no credential-bearing URL"
+  fi
+done
 if [ -f "$drafting_migration" ]; then
   if grep -qE -- "$token_re" "$drafting_migration"; then
     bad "drafting migration note carries no token shape"
@@ -415,6 +564,12 @@ if [ -f "$drafting_migration" ]; then
     pass "drafting migration note carries no credential-bearing URL"
   fi
 fi
+
+# 8. Every in-page README anchor and every README link to a docs heading
+#    resolves. This covers the top navigation, the moved configuration anchors
+#    (#drafting-repository, #host-mcp-and-agent-overrides, #github-app-tokens),
+#    #optional-host-secrets, and the troubleshooting entries.
+check_anchor_links "$readme"
 
 if [ "$fail" -ne 0 ]; then
   echo "DOCS SMOKE FAILED" >&2

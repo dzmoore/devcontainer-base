@@ -487,7 +487,7 @@ expected_skills = {
     'writing-postmortems', 'documenting-legacy-codebases',
     'diagramming-processes', 'documenting-contracts',
     'reviewing-technical-prose', 'writing-clearly-and-concisely',
-    'writing-commits-and-pull-requests',
+    'writing-commits-and-pull-requests', 'writing-readmes',
 }
 
 copy_agent = repo / '.opencode' / 'agents' / 'copy-writer.md'
@@ -658,6 +658,9 @@ for upstream, pin in upstream_pins.items():
     if upstream.is_file():
         check(pin in upstream.read_text(), f'{upstream}: missing pinned commit')
 
+check((repo / '.opencode' / 'skills' / 'writing-readmes' / 'UPSTREAM.md').is_file(),
+      'writing-readmes UPSTREAM.md missing')
+
 eos_ref = (repo / '.opencode' / 'skills' / 'elements-of-style' /
            'writing-clearly-and-concisely' / 'elements-of-style.md')
 check(eos_ref.is_file() and eos_ref.stat().st_size > 50000,
@@ -675,54 +678,79 @@ if notice_path.is_file():
 
 readme_path = repo / 'README.md'
 check(readme_path.is_file(), 'README.md missing')
+configuration_path = repo / 'docs' / 'configuration.md'
+check(configuration_path.is_file(), 'docs/configuration.md missing')
+testing_path = repo / 'docs' / 'testing.md'
+check(testing_path.is_file(), 'docs/testing.md missing')
+troubleshooting_path = repo / 'docs' / 'troubleshooting.md'
+check(troubleshooting_path.is_file(), 'docs/troubleshooting.md missing')
+readme_text = readme_path.read_text() if readme_path.is_file() else ''
+configuration_text = (
+    configuration_path.read_text() if configuration_path.is_file() else '')
+
+def find_heading(text, title):
+    return re.search(r'(?m)^(#{2,4}) ' + re.escape(title) + r'$', text)
+
+def heading_exists(text, title):
+    return find_heading(text, title) is not None
+
+def section_text(text, title):
+    match = find_heading(text, title)
+    if match is None:
+        return None
+    level = len(match.group(1))
+    rest = text[match.end():]
+    following = re.search(r'(?m)^#{1,%d} ' % level, rest)
+    return rest[:following.start()] if following else rest
+
+for doc in ('docs/configuration.md', 'docs/testing.md', 'docs/troubleshooting.md'):
+    check(doc in readme_text, f'README.md must link {doc}')
 if readme_path.is_file():
-    readme_text = readme_path.read_text()
-    for marker in ('### Copy writer subagent', 'riekelt/technical-writer',
-                   'obra/the-elements-of-style', '#### Diagrams',
+    for marker in ('riekelt/technical-writer', 'obra/the-elements-of-style',
                    'render-excalidraw.sh', 'diagramming-processes'):
-        check(marker in readme_text, f'README.md missing {marker}')
-    check('### Host MCP and agent overrides' in readme_text,
-          'README.md missing the Host MCP and agent overrides section')
-    check('~/.devcontainer/opencode/opencode.json' in readme_text,
-          'README.md must show the host overlay config path')
-    check('search-parallel' in readme_text and 'search-brave' in readme_text,
-          'README.md must document the search-parallel and search-brave example servers')
-    check('mcp.use search-*' in readme_text,
-          'README.md must document the mcp.use search-* policy')
-    check('~/.devcontainer/opencode/secrets/brave_api_key' in readme_text,
-          'README.md must point MCP secrets at the overlay secret file')
+        check(marker in configuration_text,
+              f'docs/configuration.md missing {marker}')
+    for heading in ('Copy writer subagent', 'Diagrams'):
+        check(heading_exists(configuration_text, heading),
+              f'docs/configuration.md missing the {heading} heading')
+    check(heading_exists(configuration_text, 'Host MCP and agent overrides'),
+          'docs/configuration.md missing the Host MCP and agent overrides section')
+    check('~/.devcontainer/opencode/opencode.json' in configuration_text,
+          'docs/configuration.md must show the host overlay config path')
+    check('search-parallel' in configuration_text and
+          'search-brave' in configuration_text,
+          'docs/configuration.md must document the search-parallel and search-brave example servers')
+    check('mcp.use search-*' in configuration_text,
+          'docs/configuration.md must document the mcp.use search-* policy')
+    check('~/.devcontainer/opencode/secrets/brave_api_key' in configuration_text,
+          'docs/configuration.md must point MCP secrets at the overlay secret file')
     check('~/.devcontainer/brave/.env` is no longer mounted' in readme_text,
           'README.md must document the legacy Brave .env migration')
     check('mkdir -p ~/.devcontainer/github ~/.devcontainer/brave' not in readme_text,
           'README.md must not tell users to create the legacy Brave .env directory')
-    check('/etc/opencode' in readme_text,
-          'README.md must document the host-only MCP overlay at /etc/opencode')
-    check('enforced by policy' in readme_text,
-          'README.md must say host-only MCP is enforced by policy')
-    check('trusted input' in readme_text,
-          'README.md must say clone agent/skill definitions are trusted input')
-    check('@brave/brave-search-mcp-server@2.1.5' in readme_text,
-          'README.md must pin the Brave MCP package')
+    check('/etc/opencode' in configuration_text,
+          'docs/configuration.md must document the host-only MCP overlay at /etc/opencode')
+    check('enforced by policy' in configuration_text,
+          'docs/configuration.md must say host-only MCP is enforced by policy')
+    check('trusted input' in configuration_text,
+          'docs/configuration.md must say clone agent/skill definitions are trusted input')
+    check('@brave/brave-search-mcp-server@2.1.5' in configuration_text,
+          'docs/configuration.md must pin the Brave MCP package')
     check('a guardrail, not a sandbox' in readme_text,
           'README.md must say read-only is a guardrail, not a sandbox')
-    check('new host search server' in readme_text and 'search-` prefix' in readme_text,
-          'README.md must say every new host search server uses the search- prefix')
-    check('non-search host MCP server' in readme_text and 'non-research agent' in readme_text,
-          'README.md must say a non-search host MCP needs a deny in every non-research agent')
+    check('new host search server' in configuration_text and
+          'search-` prefix' in configuration_text,
+          'docs/configuration.md must say every new host search server uses the search- prefix')
+    check('non-search host MCP server' in configuration_text and
+          'non-research agent' in configuration_text,
+          'docs/configuration.md must say a non-search host MCP needs a deny in every non-research agent')
     check('Two read-only bind mounts' in readme_text,
           'README.md must say two read-only bind mounts remain after Brave removal')
-    check('`/etc/opencode` to be mounted and read-only' in readme_text,
-          'README.md smoke-real note must mention the /etc/opencode overlay')
+    check('`/etc/opencode` to be mounted and read-only' in configuration_text,
+          'docs/configuration.md smoke-real note must mention the /etc/opencode overlay')
 
-    def readme_section(heading):
-        start = readme_text.find(heading)
-        if start == -1:
-            return None
-        rest = readme_text[start + len(heading):]
-        following = re.search(r'(?m)^#{3} ', rest)
-        return rest[:following.start()] if following else rest
-
-    control_section = readme_section('### Control plane and agent workflow')
+    control_section = section_text(
+        readme_text, 'Control plane and agent workflow')
     check(control_section is not None,
           'README.md missing the Control plane and agent workflow section')
     if control_section is not None:
@@ -732,15 +760,17 @@ if readme_path.is_file():
             check(role in control_section,
                   f'README.md control plane section must name {role}')
 
-    model_section = readme_section('### Change an agent model')
+    model_section = section_text(
+        configuration_text, 'Change an agent model')
     check(model_section is not None,
-          'README.md missing the Change an agent model section')
+          'docs/configuration.md missing the Change an agent model section')
     if model_section is not None:
         for marker in ('model:', 'test/devcontainer-smoke.sh', 'same change'):
             check(marker in model_section,
-                  f'README.md model section missing {marker!r}')
+                  f'docs/configuration.md model section missing {marker!r}')
 
-    tdd_section = readme_section('### Test-driven development')
+    tdd_section = section_text(
+        readme_text, 'Test-driven development')
     check(tdd_section is not None,
           'README.md missing the Test-driven development section')
     if tdd_section is not None:
@@ -1358,6 +1388,22 @@ if fallback_block is not None:
     check('>&2' in fallback_block.group('real_dir'),
           'post-create.sh must warn on stderr when the fallback chmod fails')
 
+# --- beads helper file, mode, and install ---
+beads_helper = repo / '.devcontainer' / 'bin' / 'beads'
+check(beads_helper.is_file(), '.devcontainer/bin/beads missing')
+check(os.access(beads_helper, os.X_OK), '.devcontainer/bin/beads must be executable')
+check(re.search(
+    r'if \[ -x "\$src" \]; then\n'
+    r'\s*ln -sfn "\$src" "\$HOME/\.local/bin/beads"\n'
+    r'fi', post) is not None,
+      'post-create.sh must symlink the beads helper only when executable')
+check('src="/workspace/.devcontainer/bin/beads"' in post,
+      'post-create.sh must set src to the beads helper path')
+check(re.search(r'for c in [^\n]*gh-app-token gh-app drafting beads; do', smoke_body) is not None,
+      'run_smoke runtime PATH list must include beads')
+check('check "run: beads help" beads --help' in smoke_body,
+      'run_smoke must run beads --help')
+
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
 check(repo_helper.is_file(), '.devcontainer/bin/repo missing')
@@ -1712,7 +1758,7 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
               'writing-postmortems', 'documenting-legacy-codebases',
               'diagramming-processes', 'documenting-contracts',
               'reviewing-technical-prose', 'writing-clearly-and-concisely',
-              'writing-commits-and-pull-requests'):
+              'writing-commits-and-pull-requests', 'writing-readmes'):
     check(skill in found_skills, f'writing skill {skill} missing')
 
 if errors:
@@ -1731,6 +1777,8 @@ PY
   echo 'PASS: GitHub App helper syntax'
   bash -n "$REPO/.devcontainer/bin/repo"
   echo 'PASS: repo helper syntax'
+  bash -n "$REPO/.devcontainer/bin/beads"
+  echo 'PASS: beads helper syntax'
   bash -n "$REPO/scripts/render-excalidraw.sh"
   echo 'PASS: Excalidraw renderer syntax'
   say "T1d Agents smoke"
@@ -1900,11 +1948,12 @@ check_eq "env: STARSHIP_CONFIG" /workspace/.devcontainer/starship.toml "${STARSH
 check_eq "env: EDITOR" nvim "${EDITOR:-}"
 check_eq "env: KUBECONFIG" /home/developer/.kube/config "${KUBECONFIG:-}"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting; do
+for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
   check "command: $c" command -v "$c"
 done
 check "run: gh-app-token help" gh-app-token --help
 check "run: drafting help" drafting --help
+check "run: beads help" beads --help
 check "run: gh-app-token missing config" bash -c \
   'out=$(env -u GITHUB_APP_CLIENT_ID -u GITHUB_APP_ID -u GITHUB_APP_INSTALLATION_ID \
        -u GITHUB_APP_PRIVATE_KEY_FILE -u GITHUB_API_URL -u GITHUB_SERVER_URL \
