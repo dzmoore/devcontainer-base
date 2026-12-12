@@ -678,54 +678,69 @@ if notice_path.is_file():
 
 readme_path = repo / 'README.md'
 check(readme_path.is_file(), 'README.md missing')
+configuration_path = repo / 'docs' / 'configuration.md'
+check(configuration_path.is_file(), 'docs/configuration.md missing')
+testing_path = repo / 'docs' / 'testing.md'
+check(testing_path.is_file(), 'docs/testing.md missing')
+troubleshooting_path = repo / 'docs' / 'troubleshooting.md'
+check(troubleshooting_path.is_file(), 'docs/troubleshooting.md missing')
+readme_text = readme_path.read_text() if readme_path.is_file() else ''
+configuration_text = (
+    configuration_path.read_text() if configuration_path.is_file() else '')
+for doc in ('docs/configuration.md', 'docs/testing.md', 'docs/troubleshooting.md'):
+    check(doc in readme_text, f'README.md must link {doc}')
 if readme_path.is_file():
-    readme_text = readme_path.read_text()
     for marker in ('### Copy writer subagent', 'riekelt/technical-writer',
                    'obra/the-elements-of-style', '#### Diagrams',
                    'render-excalidraw.sh', 'diagramming-processes'):
-        check(marker in readme_text, f'README.md missing {marker}')
-    check('### Host MCP and agent overrides' in readme_text,
-          'README.md missing the Host MCP and agent overrides section')
-    check('~/.devcontainer/opencode/opencode.json' in readme_text,
-          'README.md must show the host overlay config path')
-    check('search-parallel' in readme_text and 'search-brave' in readme_text,
-          'README.md must document the search-parallel and search-brave example servers')
-    check('mcp.use search-*' in readme_text,
-          'README.md must document the mcp.use search-* policy')
-    check('~/.devcontainer/opencode/secrets/brave_api_key' in readme_text,
-          'README.md must point MCP secrets at the overlay secret file')
+        check(marker in configuration_text,
+              f'docs/configuration.md missing {marker}')
+    check('### Host MCP and agent overrides' in configuration_text,
+          'docs/configuration.md missing the Host MCP and agent overrides section')
+    check('~/.devcontainer/opencode/opencode.json' in configuration_text,
+          'docs/configuration.md must show the host overlay config path')
+    check('search-parallel' in configuration_text and
+          'search-brave' in configuration_text,
+          'docs/configuration.md must document the search-parallel and search-brave example servers')
+    check('mcp.use search-*' in configuration_text,
+          'docs/configuration.md must document the mcp.use search-* policy')
+    check('~/.devcontainer/opencode/secrets/brave_api_key' in configuration_text,
+          'docs/configuration.md must point MCP secrets at the overlay secret file')
     check('~/.devcontainer/brave/.env` is no longer mounted' in readme_text,
           'README.md must document the legacy Brave .env migration')
     check('mkdir -p ~/.devcontainer/github ~/.devcontainer/brave' not in readme_text,
           'README.md must not tell users to create the legacy Brave .env directory')
-    check('/etc/opencode' in readme_text,
-          'README.md must document the host-only MCP overlay at /etc/opencode')
-    check('enforced by policy' in readme_text,
-          'README.md must say host-only MCP is enforced by policy')
-    check('trusted input' in readme_text,
-          'README.md must say clone agent/skill definitions are trusted input')
-    check('@brave/brave-search-mcp-server@2.1.5' in readme_text,
-          'README.md must pin the Brave MCP package')
+    check('/etc/opencode' in configuration_text,
+          'docs/configuration.md must document the host-only MCP overlay at /etc/opencode')
+    check('enforced by policy' in configuration_text,
+          'docs/configuration.md must say host-only MCP is enforced by policy')
+    check('trusted input' in configuration_text,
+          'docs/configuration.md must say clone agent/skill definitions are trusted input')
+    check('@brave/brave-search-mcp-server@2.1.5' in configuration_text,
+          'docs/configuration.md must pin the Brave MCP package')
     check('a guardrail, not a sandbox' in readme_text,
           'README.md must say read-only is a guardrail, not a sandbox')
-    check('new host search server' in readme_text and 'search-` prefix' in readme_text,
-          'README.md must say every new host search server uses the search- prefix')
-    check('non-search host MCP server' in readme_text and 'non-research agent' in readme_text,
-          'README.md must say a non-search host MCP needs a deny in every non-research agent')
+    check('new host search server' in configuration_text and
+          'search-` prefix' in configuration_text,
+          'docs/configuration.md must say every new host search server uses the search- prefix')
+    check('non-search host MCP server' in configuration_text and
+          'non-research agent' in configuration_text,
+          'docs/configuration.md must say a non-search host MCP needs a deny in every non-research agent')
     check('Two read-only bind mounts' in readme_text,
           'README.md must say two read-only bind mounts remain after Brave removal')
-    check('`/etc/opencode` to be mounted and read-only' in readme_text,
-          'README.md smoke-real note must mention the /etc/opencode overlay')
+    check('`/etc/opencode` to be mounted and read-only' in configuration_text,
+          'docs/configuration.md smoke-real note must mention the /etc/opencode overlay')
 
-    def readme_section(heading):
-        start = readme_text.find(heading)
+    def section_text(text, heading, level):
+        start = text.find(heading)
         if start == -1:
             return None
-        rest = readme_text[start + len(heading):]
-        following = re.search(r'(?m)^#{3} ', rest)
+        rest = text[start + len(heading):]
+        following = re.search(r'(?m)^#{1,%d} ' % level, rest)
         return rest[:following.start()] if following else rest
 
-    control_section = readme_section('### Control plane and agent workflow')
+    control_section = section_text(
+        readme_text, '### Control plane and agent workflow', 3)
     check(control_section is not None,
           'README.md missing the Control plane and agent workflow section')
     if control_section is not None:
@@ -735,15 +750,17 @@ if readme_path.is_file():
             check(role in control_section,
                   f'README.md control plane section must name {role}')
 
-    model_section = readme_section('### Change an agent model')
+    model_section = section_text(
+        configuration_text, '### Change an agent model', 3)
     check(model_section is not None,
-          'README.md missing the Change an agent model section')
+          'docs/configuration.md missing the Change an agent model section')
     if model_section is not None:
         for marker in ('model:', 'test/devcontainer-smoke.sh', 'same change'):
             check(marker in model_section,
-                  f'README.md model section missing {marker!r}')
+                  f'docs/configuration.md model section missing {marker!r}')
 
-    tdd_section = readme_section('### Test-driven development')
+    tdd_section = section_text(
+        readme_text, '### Test-driven development', 3)
     check(tdd_section is not None,
           'README.md missing the Test-driven development section')
     if tdd_section is not None:
