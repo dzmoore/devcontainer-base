@@ -104,8 +104,8 @@ Prefer one destination per topic, named plainly: `docs/configuration.md`,
 
 ## Source rules
 
-- Trace every command, flag, path, default, and output to a file and line, a
-  test, or command output you were given.
+- Trace every command, flag, path, default, and output to `path:line` or a test
+  path. Command output supplied in the brief is marked unverified.
 - Do not run project code, install anything, or fetch a link. The README
   describes behavior the sources show.
 - Preserve external URLs as given, and mark any link you could not verify.
