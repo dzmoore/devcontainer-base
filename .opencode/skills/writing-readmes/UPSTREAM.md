@@ -1,7 +1,8 @@
 # Local writing-readmes skill
 
-This skill is repository-owned. It adapts patterns only; no upstream text was
-copied. The body is written in house style for this repository.
+This skill is repository-owned. The skill body adapts patterns only; no upstream
+text was copied into the body, which is written in house style for this
+repository.
 
 ## Sources
 
@@ -26,4 +27,5 @@ for adewale/good-readme and 2026-12-09 for luongnv89/skills.
 - The upstream 500-line rule is replaced by the house `technical-writing`
   split rule of roughly 800 lines of prose, and by an explicit
   cut-and-relocate procedure for moving reference detail into `docs/`.
-- No `NOTICE` entry is added because no third-party text is copied.
+- No `NOTICE` entry is added because no third-party text is reproduced in the
+  skill body; the provenance quote is attributed.
