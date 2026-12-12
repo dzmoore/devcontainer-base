@@ -487,7 +487,7 @@ expected_skills = {
     'writing-postmortems', 'documenting-legacy-codebases',
     'diagramming-processes', 'documenting-contracts',
     'reviewing-technical-prose', 'writing-clearly-and-concisely',
-    'writing-commits-and-pull-requests',
+    'writing-commits-and-pull-requests', 'writing-readmes',
 }
 
 copy_agent = repo / '.opencode' / 'agents' / 'copy-writer.md'
@@ -657,6 +657,9 @@ for upstream, pin in upstream_pins.items():
     check(upstream.is_file(), f'{upstream}: missing')
     if upstream.is_file():
         check(pin in upstream.read_text(), f'{upstream}: missing pinned commit')
+
+check((repo / '.opencode' / 'skills' / 'writing-readmes' / 'UPSTREAM.md').is_file(),
+      'writing-readmes UPSTREAM.md missing')
 
 eos_ref = (repo / '.opencode' / 'skills' / 'elements-of-style' /
            'writing-clearly-and-concisely' / 'elements-of-style.md')
@@ -1728,7 +1731,7 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
               'writing-postmortems', 'documenting-legacy-codebases',
               'diagramming-processes', 'documenting-contracts',
               'reviewing-technical-prose', 'writing-clearly-and-concisely',
-              'writing-commits-and-pull-requests'):
+              'writing-commits-and-pull-requests', 'writing-readmes'):
     check(skill in found_skills, f'writing skill {skill} missing')
 
 if errors:
