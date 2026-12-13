@@ -382,9 +382,30 @@ for needle in \
   'beta' \
   'fails closed' \
   'Beads' \
-  'Dolt' \
-  'out of scope'; do
+  'Dolt'; do
   contains "$readme" "$needle" "README.md documents drafting marker: $needle"
+done
+
+# 7a. The Beads ledger contract: the helper and its commands, the store
+#     provenance rule, the version range, and the manual pilot. The copy-writer
+#     owns the prose, so each missing marker is a normal FAIL.
+for needle in \
+  '.devcontainer/bin/beads' \
+  'beads init' \
+  'beads status' \
+  'beads ready' \
+  'beads sync' \
+  'beads bootstrap' \
+  'beads doctor' \
+  '1.3.4' \
+  '2.0' \
+  'never installs' \
+  '.beads/' \
+  'Dolt' \
+  'drafting.privateRemote' \
+  'fallback' \
+  'manual gate'; do
+  contains "$readme" "$needle" "README.md documents Beads marker: $needle"
 done
 
 # 7b. Public documentation carries no real token shape or credential-bearing

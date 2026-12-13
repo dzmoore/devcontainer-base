@@ -200,6 +200,12 @@ if [ -x "$src" ]; then
   ln -sfn "$src" "$HOME/.local/bin/drafting"
 fi
 
+echo "Installing beads helper command..."
+src="/workspace/.devcontainer/bin/beads"
+if [ -x "$src" ]; then
+  ln -sfn "$src" "$HOME/.local/bin/beads"
+fi
+
 # host-init.sh creates the local drafting fallback as an empty directory. Repair
 # an existing directory to mode 700, but never follow a symlink: chmod would
 # change the target, which may be a user file or a separate store. The repair is

@@ -7671,6 +7671,25 @@ static_privacy_scan() {
     printf 'SKIP real-name check (DRAFTING_REAL_NAME and DRAFTING_REAL_NAME_FILE not set)\n'
   fi
 
+  # A tracked `.beads/` path or a `.beads` directory in the base worktree is a
+  # ledger leak. Exclude Git metadata and the ignored workspace clone root so a
+  # separate clone's ledger does not count as base data.
+  while IFS= read -r -d '' rel; do
+    case "$rel" in
+      .beads/* | */.beads/*)
+        printf 'PRIVACY tracked-beads: %s\n' "$rel" >&2
+        findings=1
+        ;;
+    esac
+  done < <(git -C "$root" ls-files -z)
+
+  while IFS= read -r -d '' path; do
+    rel="${path#"$root"/}"
+    printf 'PRIVACY beads-directory: %s\n' "$rel" >&2
+    findings=1
+  done < <(find "$root" \( -name .git -o -path "$root/repos" \) -prune -o \
+    -type d -name .beads -print0 2>/dev/null)
+
   while IFS= read -r -d '' rel; do
     path="$root/$rel"
     [ -f "$path" ] || continue
@@ -7819,7 +7838,10 @@ case_static_privacy() {
     fi
   done
 
-  # An untracked mode-600 out-of-band file lets the clean worktree pass.
+  # An untracked mode-600 out-of-band file lets the clean worktree pass. The
+  # file-source subcases run with only the file set, so drop an ambient direct
+  # name here; the operator value is restored for the final real-worktree scan.
+  unset DRAFTING_REAL_NAME
   real_value="drafting-$(printf 'outofband')-name"
   real_file="$ROOT/real-name.txt"
   printf '%s\n' "$real_value" >"$real_file"
@@ -7901,6 +7923,38 @@ case_static_privacy() {
     static_privacy_scan "$REPO"
   assert_exit "static-privacy: two real-name sources are refused" 2
   unset DRAFTING_REAL_NAME DRAFTING_REAL_NAME_FILE
+
+  # A tracked `.beads/` path and a `.beads` directory in the base worktree fail
+  # the scan. The `.git` metadata and a clone under the ignored `repos/` root do
+  # not count as base ledger paths.
+  fixture="$ROOT/beads-fixture"
+  mkdir -p "$fixture/.beads" "$fixture/repos/clone/.beads"
+  printf 'issue-prefix: fixture\n' >"$fixture/.beads/config.yaml"
+  printf 'ignored clone fixture\n' >"$fixture/repos/clone/.beads/marker"
+  printf '/repos/\n' >"$fixture/.gitignore"
+  git init -q "$fixture"
+  git -C "$fixture" add .beads/config.yaml .gitignore
+  run_capture "$ROOT/beads-fixture.out" "$ROOT/beads-fixture.err" \
+    static_privacy_scan "$fixture"
+  if [ "$RUN_STATUS" -ne 0 ]; then
+    pass "static-privacy: tracked .beads fixture fails the scan"
+  else
+    bad "static-privacy: tracked .beads fixture fails the scan"
+  fi
+  assert_mentions "static-privacy: tracked .beads path" "$RUN_STDERR" \
+    "PRIVACY tracked-beads: .beads/config.yaml"
+  assert_mentions "static-privacy: base .beads directory" "$RUN_STDERR" \
+    "PRIVACY beads-directory: .beads"
+  if printf '%s\n' "$RUN_STDERR" | grep -qF 'repos/clone/.beads'; then
+    bad "static-privacy: ignored clone .beads directory is excluded"
+  else
+    pass "static-privacy: ignored clone .beads directory is excluded"
+  fi
+  if printf '%s\n' "$RUN_STDERR" | grep -qF 'PRIVACY beads-directory: .git'; then
+    bad "static-privacy: .git metadata is not a ledger directory"
+  else
+    pass "static-privacy: .git metadata is not a ledger directory"
+  fi
 
   # The documented invocation supplies the real name out of band
   # (DRAFTING_REAL_NAME or DRAFTING_REAL_NAME_FILE). After the fixture cases, the
