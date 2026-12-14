@@ -80,6 +80,20 @@ if printf '%s\n' "$safe_section" | grep -qF -- '/workspace'; then
 else
   bad "post-create.sh calls the helper for /workspace"
 fi
+if printf '%s\n' "$safe_section" | grep -qF -- '--always /workspace'; then
+  pass "post-create.sh calls the helper with --always for /workspace"
+else
+  bad "post-create.sh calls the helper with --always for /workspace"
+fi
+safe_pos="$(grep -nF -- '# --- git safe.directory ---' "$POST_CREATE" 2>/dev/null | head -n1 | cut -d: -f1)"
+chown_pos="$(grep -nF -- 'chown -R --no-dereference' "$POST_CREATE" 2>/dev/null | head -n1 | cut -d: -f1)"
+workspace_pos="$(grep -nF -- '# --- multi-repo workspace ---' "$POST_CREATE" 2>/dev/null | head -n1 | cut -d: -f1)"
+if [ -n "$safe_pos" ] && [ -n "$chown_pos" ] && [ -n "$workspace_pos" ] &&
+  [ "$chown_pos" -lt "$safe_pos" ] && [ "$safe_pos" -lt "$workspace_pos" ]; then
+  pass "post-create.sh runs safe.directory after ownership repair and before the workspace block"
+else
+  bad "post-create.sh runs safe.directory after ownership repair and before the workspace block"
+fi
 if grep -qF -- 'T1i Git safe.directory' "$SMOKE"; then
   pass "static suite runs the focused test as T1i Git safe.directory"
 else

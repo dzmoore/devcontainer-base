@@ -87,6 +87,20 @@ done
 # the per-user nvm tree that a narrower home chown can miss after a UID remap.
 sudo chown -R --no-dereference "$DEV_USER:$DEV_USER" "$HOME/.nvm" "$HOME/.local" "$HOME/.config" "$HOME/.kube"
 
+# --- git safe.directory ---
+# updateRemoteUserUID only runs on Linux hosts, so a macOS/Colima bind mount can
+# look owned by the host UID (for example 501) instead of the container user
+# (1000). Git then refuses commands with "detected dubious ownership". Trust the
+# exact /workspace path unconditionally, before any git-dependent setup step, so
+# even a checkout too old to contain this fix can be pulled. This is a
+# best-effort compatibility fallback, not an ownership fix; the image also writes
+# the system-level entry. Without --always the helper keeps its conditional probe
+# for other callers.
+git_safe_directory="/workspace/.devcontainer/bin/git-safe-directory"
+if [ -x "$git_safe_directory" ]; then
+  "$git_safe_directory" --always /workspace
+fi
+
 # --- multi-repo workspace ---
 # Clones live in the bind-mounted workspace so they persist without a named
 # volume. /worktrees is a compatibility symlink.
@@ -112,18 +126,6 @@ elif [ -d /worktrees ]; then
   fi
 else
   sudo -n ln -s /workspace/repos /worktrees
-fi
-
-# --- git safe.directory ---
-# updateRemoteUserUID only runs on Linux hosts, so a macOS/Colima bind mount can
-# look owned by the host UID (for example 501) instead of the container user
-# (1000). Git then refuses commands with "detected dubious ownership". Add only
-# /workspace to the developer's global safe.directory, and only when Git reports
-# that exact error. This is a best-effort compatibility fallback, not an
-# ownership fix.
-git_safe_directory="/workspace/.devcontainer/bin/git-safe-directory"
-if [ -x "$git_safe_directory" ]; then
-  "$git_safe_directory" /workspace
 fi
 
 # --- opencode host secrets ---
