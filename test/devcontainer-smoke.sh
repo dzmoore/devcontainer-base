@@ -938,6 +938,11 @@ run_smoke_pos = smoke_text.find('\nrun_smoke() {')
 run_smoke_end = smoke_text.find('\nrun_paste() {', run_smoke_pos)
 smoke_body = (smoke_text[run_smoke_pos:run_smoke_end]
               if run_smoke_pos != -1 and run_smoke_end != -1 else '')
+run_pre_pos = smoke_text.find('\nrun_pre_smoke() {')
+run_pre_end = smoke_text.find('\nrun_smoke() {', run_pre_pos)
+pre_body = (smoke_text[run_pre_pos:run_pre_end]
+            if run_pre_pos != -1 and run_pre_end != -1 else '')
+check(pre_body != '', 'run_pre_smoke function missing')
 marker_pos = smoke_body.find('/workspace/.dc-smoke-prefix')
 guard_pos = smoke_body.find('if [ "$hermetic" -eq 1 ]')
 desc_pos = smoke_body.find('Host test research override')
@@ -1576,6 +1581,23 @@ check(re.search(r'for c in [^\n]*gh-app-token gh-app drafting beads; do', smoke_
 check('check "run: beads help" beads --help' in smoke_body,
       'run_smoke must run beads --help')
 
+# --- bd (Beads) runtime checks ---
+bd_cmd_list = re.compile(r'for c in [^\n]*\bbd\b[^\n]*; do')
+check(bd_cmd_list.search(pre_body) is not None,
+      'run_pre_smoke must check bd')
+check(bd_cmd_list.search(smoke_body) is not None,
+      'run_smoke must check bd')
+check('bd_expected="$(arg BD_VERSION)"' in pre_body,
+      'run_pre_smoke must parse BD_VERSION')
+check("bd version | grep -qF '${bd_expected#v}'" in pre_body,
+      'run_pre_smoke must check the bd version')
+check('check "run: sudo bd version" sudo -n bd version' in pre_body,
+      'run_pre_smoke must run sudo bd version')
+check('bd_expected="$(arg BD_VERSION)"' in smoke_body,
+      'run_smoke must parse BD_VERSION')
+check("bd version | grep -qF '${bd_expected#v}'" in smoke_body,
+      'run_smoke must check the bd version')
+
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
 check(repo_helper.is_file(), '.devcontainer/bin/repo missing')
@@ -2019,7 +2041,7 @@ check_eq "git system safe.directory" /workspace \
 check "git system safe.directory: no wildcard" bash -c \
   '! git config --system --get-all safe.directory | grep -qF "*"'
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip; do
+for c in git curl yq glow bd opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip; do
   check "command: $c" command -v "$c"
 done
 
@@ -2027,13 +2049,18 @@ arg() { sed -n "s/^ARG $1=//p" /workspace/.devcontainer/Dockerfile | head -1 | t
 glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
+bd_expected="$(arg BD_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
+check "dockerfile: BD_VERSION" test -n "$bd_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check "run: bd" bd version
+check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
+check "run: sudo bd version" sudo -n bd version
 check "minikube absent" bash -c '! command -v minikube'
 check "package: bash-completion" dpkg -s bash-completion
 check "package: less" dpkg -s less
@@ -2138,7 +2165,7 @@ check_eq "env: STARSHIP_CONFIG" /workspace/.devcontainer/starship.toml "${STARSH
 check_eq "env: EDITOR" nvim "${EDITOR:-}"
 check_eq "env: KUBECONFIG" /home/developer/.kube/config "${KUBECONFIG:-}"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
+for c in git curl yq glow bd opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
   check "command: $c" command -v "$c"
 done
 check "run: gh-app-token help" gh-app-token --help
@@ -2154,13 +2181,16 @@ arg() { sed -n "s/^ARG $1=//p" /workspace/.devcontainer/Dockerfile | head -1 | t
 glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
+bd_expected="$(arg BD_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
+check "dockerfile: BD_VERSION" test -n "$bd_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
 check "minikube absent" bash -c '! command -v minikube'
 
 tz_expected="${TZ:-}"
