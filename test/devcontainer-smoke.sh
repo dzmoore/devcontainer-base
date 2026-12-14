@@ -1123,7 +1123,8 @@ check(system_safe_pos != -1 and first_user_switch is not None
       'Dockerfile must add the system safe.directory as root')
 check("safe.directory '*'" not in dockerfile
       and re.search(r'--add\s+safe\.directory\s+\*', dockerfile) is None
-      and re.search(r'--add\s+safe\.directory\s+"?\*"?', dockerfile) is None,
+      and re.search(r'--add\s+safe\.directory\s+"?\*"?', dockerfile) is None
+      and re.search(r'safe\.directory\s+"?\*"', dockerfile) is None,
       'Dockerfile must not wildcard the system safe.directory')
 check(re.search(r'safe\.directory\s+"?\$\(', dockerfile) is None,
       'Dockerfile must not shell-expand the system safe.directory')
