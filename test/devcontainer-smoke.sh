@@ -1036,6 +1036,29 @@ check(rewritten_volumes == {target: rewrite_probe + source
       == rewrite_probe + 'opencode-config',
       'prepare_copy must rewrite every declared type=volume source')
 
+# run_recreate must prove persistence across a real recreate: write a sentinel
+# between two `devcontainer up` runs, then assert it and the control-plane links
+# survived the second up.
+recreate_start = smoke_text.find('\nrun_recreate() {')
+recreate_end = smoke_text.find('\n}\n\nrun_fresh() {', recreate_start)
+recreate_body = (smoke_text[recreate_start:recreate_end]
+                 if recreate_start != -1 and recreate_end != -1 else '')
+check(recreate_body != '', 'run_recreate function missing')
+if recreate_body:
+    first_up = recreate_body.find('run_up')
+    sentinel_pos = recreate_body.find('smoke-sentinel')
+    second_up = recreate_body.find('run_up', first_up + 1)
+    check('cli.json' in recreate_body and sentinel_pos != -1,
+          'run_recreate must write and reassert the cli.json sentinel')
+    check(first_up != -1 and sentinel_pos > first_up and second_up > sentinel_pos,
+          'run_recreate must write the sentinel between two devcontainer up runs')
+    check('agents/orchestrator.md' in recreate_body
+          and 'skills/orchestration' in recreate_body
+          and '/workspace/.opencode' in recreate_body,
+          'run_recreate must re-check the control-plane symlinks after recreation')
+    check('run_smoke' in recreate_body,
+          'run_recreate must run the runtime smoke after the recreate')
+
 dockerfile = dockerfile_path.read_text()
 check(re.search(r'useradd\b[^\n]*--shell\s+/bin/bash', dockerfile) is not None,
       'Dockerfile useradd must set --shell /bin/bash')
@@ -2359,8 +2382,40 @@ run_idempotent() {
 }
 
 run_recreate() {
+  local cid
   say "T5b container recreate with persistent volumes"
   run_up
+  cid="$(container_id)"
+  # Write a sentinel into the persisted settings volume; the second up keeps
+  # named volumes, so it must survive.
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+mkdir -p "$HOME/.config/opencode"
+printf '%s\n' '{"theme":{"name":"smoke-sentinel"}}' > "$HOME/.config/opencode/cli.json"
+EOS
+  run_up
+  cid="$(container_id)"
+  say "T5b recreate persistence assertions"
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+set -uo pipefail
+fail=0
+pass() { printf 'PASS %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+cli="$HOME/.config/opencode/cli.json"
+if grep -qF 'smoke-sentinel' "$cli" 2>/dev/null; then
+  pass "recreate: cli.json sentinel survived"
+else
+  bad "recreate: cli.json sentinel lost"
+fi
+for link in agents/orchestrator.md skills/orchestration; do
+  target="$(readlink "$HOME/.config/opencode/$link" 2>/dev/null || true)"
+  case "$target" in
+    /workspace/.opencode/*) pass "recreate: $link link" ;;
+    *) bad "recreate: $link is not a control-plane symlink (got '${target:-missing}')" ;;
+  esac
+done
+if [ "$fail" -ne 0 ]; then echo "RECREATE FAILED"; exit 1; fi
+echo "RECREATE PASSED"
+EOS
   run_smoke
 }
 
