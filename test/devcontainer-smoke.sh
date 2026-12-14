@@ -417,6 +417,18 @@ for rel in (
     'scripts/update-superpowers.sh',
 ):
     check(not (repo / rel).exists(), f'{rel} must be removed')
+
+# The retired local process trees moved into the drafting store's ledger. The
+# base carries neither path and tracks nothing under them.
+for rel in ('.superpowers', 'docs/superpowers'):
+    check(not (repo / rel).exists(), f'the base must have no {rel} directory')
+    tracked = subprocess.run(['git', '-C', str(repo), 'ls-files', '--', rel],
+                             capture_output=True, text=True)
+    check(tracked.returncode == 0 and tracked.stdout.strip() == '',
+          f'git must not track {rel}')
+agents_md = repo / '.opencode' / 'AGENTS.md'
+check(agents_md.is_file() and '.superpowers' not in agents_md.read_text(),
+      '.opencode/AGENTS.md must not reference .superpowers')
 check((repo / '.opencode' / 'AGENTS.md').is_file(), '.opencode/AGENTS.md missing')
 
 check(not (repo / 'openspec').exists(), 'base must have no openspec root')
