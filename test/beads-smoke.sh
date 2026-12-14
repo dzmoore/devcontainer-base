@@ -61,6 +61,7 @@ new_isolated_root() {
   mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$TMPDIR"
 
   export FAKE_BD_LOG="$ROOT/fake-bd.log"
+  export FAKE_BD_STDIN="$ROOT/fake-bd.stdin"
   export FAKE_DRAFTING_LOG="$ROOT/fake-drafting.log"
   export FAKE_OPENSPEC_LOG="$ROOT/fake-openspec.log"
 }
@@ -194,6 +195,39 @@ if [ -n "${FAKE_BD_LOG:-}" ]; then
     printf 'TMPDIR: %s\n' "${TMPDIR:-}"
   } >>"$FAKE_BD_LOG"
 fi
+# Emit one issue verb's controllable result. FAKE_BD_<VERB>_OUT, _ERR, and
+# _STATUS override the default success line, stderr, and exit status so a case
+# can model credential-bearing output or a failure without a new branch.
+fake_emit() {
+  local prefix="$1" default_line="$2"
+  local out_var="FAKE_BD_${prefix}_OUT"
+  local err_var="FAKE_BD_${prefix}_ERR"
+  local status_var="FAKE_BD_${prefix}_STATUS"
+  if [[ -v $out_var ]]; then
+    printf '%s\n' "${!out_var}"
+  else
+    printf 'fake bd: %s\n' "$default_line"
+  fi
+  if [[ -v $err_var ]]; then
+    printf '%s\n' "${!err_var}" >&2
+  fi
+  if [[ -v $status_var ]]; then
+    exit "${!status_var}"
+  fi
+}
+
+# Capture an issue body the helper routed through stdin. The helper must put
+# `--body-file -` on argv, so the fake reads stdin only when a branch saw it.
+capture_stdin_body() {
+  if [ "${1:-0}" = "1" ]; then
+    if [ -n "${FAKE_BD_STDIN:-}" ]; then
+      cat >"$FAKE_BD_STDIN"
+    else
+      cat >/dev/null
+    fi
+  fi
+}
+
 case "${1:-}" in
   version)
     # FAKE_BD_VERSION sets the reported version; FAKE_BD_VERSION_LINE replaces
@@ -310,7 +344,219 @@ case "${1:-}" in
       exit "$FAKE_BD_METRICS_STATUS"
     fi
     ;;
+  create)
+    # `beads issue create` maps to `bd create <title> [--body-file -]
+    # [--deps V] [--labels V]`. Reject any other argv so the harness proves the
+    # helper's exact mapping, and read stdin only for the body flag.
+    shift
+    create_title=""
+    create_body=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --body-file)
+          if [ "$#" -lt 2 ] || [ "$2" != "-" ]; then
+            printf 'fake bd: create --body-file must be -\n' >&2
+            exit 2
+          fi
+          create_body=1
+          shift 2
+          ;;
+        --deps)
+          if [ "$#" -lt 2 ]; then
+            printf 'fake bd: create --deps requires a value\n' >&2
+            exit 2
+          fi
+          shift 2
+          ;;
+        --deps=*) shift ;;
+        --labels)
+          if [ "$#" -lt 2 ]; then
+            printf 'fake bd: create --labels requires a value\n' >&2
+            exit 2
+          fi
+          shift 2
+          ;;
+        --labels=*) shift ;;
+        -*)
+          printf 'fake bd: unexpected create option %s\n' "$1" >&2
+          exit 2
+          ;;
+        *)
+          if [ -n "$create_title" ]; then
+            printf 'fake bd: create takes exactly one title\n' >&2
+            exit 2
+          fi
+          create_title="$1"
+          shift
+          ;;
+      esac
+    done
+    if [ -z "$create_title" ]; then
+      printf 'fake bd: create requires a title\n' >&2
+      exit 2
+    fi
+    capture_stdin_body "$create_body"
+    fake_emit CREATE create
+    ;;
+  show)
+    # `beads issue show` maps to `bd show <id> [--json]` with exactly one id.
+    shift
+    show_count=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --json) shift ;;
+        -*)
+          printf 'fake bd: unexpected show option %s\n' "$1" >&2
+          exit 2
+          ;;
+        *)
+          show_count=$((show_count + 1))
+          shift
+          ;;
+      esac
+    done
+    if [ "$show_count" -ne 1 ]; then
+      printf 'fake bd: show takes exactly one id\n' >&2
+      exit 2
+    fi
+    fake_emit SHOW show
+    ;;
+  update)
+    # `beads issue update` maps to `bd update <ids...> [--body-file -]
+    # [--append-notes TEXT] [--add-label LABEL]...`.
+    shift
+    update_ids=0
+    update_body=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --body-file)
+          if [ "$#" -lt 2 ] || [ "$2" != "-" ]; then
+            printf 'fake bd: update --body-file must be -\n' >&2
+            exit 2
+          fi
+          update_body=1
+          shift 2
+          ;;
+        --append-notes)
+          if [ "$#" -lt 2 ]; then
+            printf 'fake bd: update --append-notes requires a value\n' >&2
+            exit 2
+          fi
+          shift 2
+          ;;
+        --append-notes=*) shift ;;
+        --add-label)
+          if [ "$#" -lt 2 ]; then
+            printf 'fake bd: update --add-label requires a value\n' >&2
+            exit 2
+          fi
+          shift 2
+          ;;
+        --add-label=*) shift ;;
+        -*)
+          printf 'fake bd: unexpected update option %s\n' "$1" >&2
+          exit 2
+          ;;
+        *)
+          update_ids=$((update_ids + 1))
+          shift
+          ;;
+      esac
+    done
+    if [ "$update_ids" -lt 1 ]; then
+      printf 'fake bd: update requires at least one id\n' >&2
+      exit 2
+    fi
+    capture_stdin_body "$update_body"
+    fake_emit UPDATE update
+    ;;
+  close)
+    # `beads issue close` maps to `bd close <ids...> [--reason TEXT]...`.
+    shift
+    close_ids=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --reason)
+          if [ "$#" -lt 2 ]; then
+            printf 'fake bd: close --reason requires a value\n' >&2
+            exit 2
+          fi
+          shift 2
+          ;;
+        --reason=*) shift ;;
+        -*)
+          printf 'fake bd: unexpected close option %s\n' "$1" >&2
+          exit 2
+          ;;
+        *)
+          close_ids=$((close_ids + 1))
+          shift
+          ;;
+      esac
+    done
+    if [ "$close_ids" -lt 1 ]; then
+      printf 'fake bd: close requires at least one id\n' >&2
+      exit 2
+    fi
+    fake_emit CLOSE close
+    ;;
+  dep)
+    # `beads issue dep <add|remove|list|tree>` maps to bd's dep subcommands with
+    # positional operands only: add/remove take a child and a parent, list/tree
+    # take one id.
+    shift
+    dep_sub="${1:-}"
+    [ "$#" -eq 0 ] || shift
+    dep_count=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -*)
+          printf 'fake bd: unexpected dep option %s\n' "$1" >&2
+          exit 2
+          ;;
+        *)
+          dep_count=$((dep_count + 1))
+          shift
+          ;;
+      esac
+    done
+    case "$dep_sub" in
+      add | remove)
+        if [ "$dep_count" -ne 2 ]; then
+          printf 'fake bd: dep %s takes two ids\n' "$dep_sub" >&2
+          exit 2
+        fi
+        ;;
+      list | tree)
+        if [ "$dep_count" -ne 1 ]; then
+          printf 'fake bd: dep %s takes one id\n' "$dep_sub" >&2
+          exit 2
+        fi
+        ;;
+      '')
+        printf 'fake bd: dep requires a subcommand\n' >&2
+        exit 2
+        ;;
+      *)
+        printf 'fake bd: unknown dep command %s\n' "$dep_sub" >&2
+        exit 2
+        ;;
+    esac
+    fake_emit DEP dep
+    ;;
   list)
+    # `beads issue list` maps to `bd list [--json] [--all]`; `status` calls bare
+    # list. Reject any other argv so the mapping is exact.
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --json | --all) shift ;;
+        *)
+          printf 'fake bd: unexpected list option %s\n' "$1" >&2
+          exit 2
+          ;;
+      esac
+    done
     # A case supplies credential-bearing stdout/stderr through FAKE_BD_LIST_OUT
     # and FAKE_BD_LIST_ERR, a failure through FAKE_BD_LIST_STATUS, or exact
     # stdout bytes through FAKE_BD_LIST_RAW_FILE. Without them list keeps the
@@ -783,7 +1029,7 @@ case_helper() {
   else
     bad "helper: --help exits 0 (got $status)"
   fi
-  for cmd in init status ready sync bootstrap doctor; do
+  for cmd in init status ready sync bootstrap doctor issue; do
     if printf '%s\n' "$out" |
       grep -qE "^[[:space:]]*beads $cmd([[:space:]]|$)"; then
       pass "helper: --help lists $cmd"
@@ -875,7 +1121,7 @@ case_helper() {
   else
     bad "helper: help exits 0 with no bd and no sibling (got $status)"
   fi
-  for cmd in init status ready sync bootstrap doctor; do
+  for cmd in init status ready sync bootstrap doctor issue; do
     if printf '%s\n' "$out" |
       grep -qE "^[[:space:]]*beads $cmd([[:space:]]|$)"; then
       pass "helper: help lists $cmd with no prerequisites"
@@ -4300,11 +4546,285 @@ case_static_privacy() {
   fi
 }
 
+# `beads issue` read/create verbs (task 6.1): the constrained `issue`
+# dispatcher maps create/list/show to bd's top-level verbs, validates ids and
+# titles, reads issue bodies from stdin via `--body-file -` only, rejects
+# redirect and unknown flags with exit 2 before any bd call, reuses the
+# store/version/provenance gates, and relays output through the redactor.
+case_issue_create() {
+  new_isolated_root
+  make_base_fixture
+  make_store_fixture
+  make_fake_bin
+
+  local source="$REPO/.devcontainer/bin/beads"
+  local helper="$BASE/.devcontainer/bin/beads"
+  if [ ! -f "$source" ]; then
+    bad "issue-create: .devcontainer/bin/beads exists"
+    return 0
+  fi
+  cp -- "$source" "$helper"
+  chmod 700 "$helper"
+  pass "issue-create: .devcontainer/bin/beads exists"
+
+  local out_file="$ROOT/issue-create.out" err_file="$ROOT/issue-create.err"
+  local out="" err="" status=0 issue_input=/dev/null
+  run_issue() {
+    : >"$out_file"
+    : >"$err_file"
+    if (cd "$BASE" && "$@") <"$issue_input" >"$out_file" 2>"$err_file"; then
+      status=0
+    else
+      status=$?
+    fi
+    out="$(cat "$out_file")"
+    err="$(cat "$err_file")"
+  }
+
+  # A PATH with the ordinary tools but no bd proves where the flag guard and the
+  # bd prerequisite each run.
+  local no_bd="$ROOT/no-bd-bin" tool tool_path
+  mkdir -p "$no_bd"
+  for tool in bash env readlink dirname python3 git sed grep awk cat; do
+    tool_path="$(command -v "$tool" 2>/dev/null || true)"
+    [ -n "$tool_path" ] || continue
+    ln -sf -- "$tool_path" "$no_bd/$tool"
+  done
+
+  # --help lists the issue dispatcher even with no bd on PATH.
+  run_issue env PATH="$no_bd" "$helper" --help
+  if [ "$status" -eq 0 ]; then
+    pass "issue-create: --help exits 0"
+  else
+    bad "issue-create: --help exits 0 (got $status)"
+  fi
+  if printf '%s\n' "$out" |
+    grep -qE "^[[:space:]]*beads issue([[:space:]]|$)"; then
+    pass "issue-create: --help lists issue"
+  else
+    bad "issue-create: --help lists issue (got '$out')"
+  fi
+
+  # create: exactly one title maps to `bd create <title>` at the store root.
+  : >"$FAKE_BD_LOG"
+  rm -f -- "$FAKE_BD_STDIN"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue create issue-title
+  if [ "$status" -eq 0 ]; then
+    pass "issue-create: create exits 0"
+  else
+    bad "issue-create: create exits 0 (got $status: $err)"
+  fi
+  if grep -qxF 'argv: create issue-title' "$FAKE_BD_LOG"; then
+    pass "issue-create: create maps to bd create with the title"
+  else
+    bad "issue-create: create maps to bd create with the title (got '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ "$(bd_cwd_for 'create issue-title')" = "cwd: $STORE" ]; then
+    pass "issue-create: create runs at the store root"
+  else
+    bad "issue-create: create runs at the store root (got '$(bd_cwd_for 'create issue-title')')"
+  fi
+  if printf '%s\n' "$out" | grep -qxF 'fake bd: create'; then
+    pass "issue-create: create relays bd output"
+  else
+    bad "issue-create: create relays bd output (got '$out')"
+  fi
+
+  # create with a body, deps, and labels: the body arrives on stdin only and
+  # the flags map in a fixed order.
+  local body='issue body for bd-6.1 via stdin'
+  printf '%s' "$body" >"$ROOT/issue-body"
+  issue_input="$ROOT/issue-body"
+  : >"$FAKE_BD_LOG"
+  rm -f -- "$FAKE_BD_STDIN"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue create second-title \
+    --body-file - --deps bd-1 --labels area:smoke
+  if [ "$status" -eq 0 ]; then
+    pass "issue-create: create with a body, deps, and labels exits 0"
+  else
+    bad "issue-create: create with a body, deps, and labels exits 0 (got $status: $err)"
+  fi
+  local expected_create='argv: create second-title --body-file - --deps bd-1 --labels area:smoke'
+  if grep -qxF "$expected_create" "$FAKE_BD_LOG"; then
+    pass "issue-create: create maps body, deps, and labels"
+  else
+    bad "issue-create: create maps body, deps, and labels (got '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ -f "$FAKE_BD_STDIN" ] && [ "$(cat "$FAKE_BD_STDIN")" = "$body" ]; then
+    pass "issue-create: create delivers the body on stdin"
+  else
+    bad "issue-create: create delivers the body on stdin (got '$(cat "$FAKE_BD_STDIN" 2>/dev/null)')"
+  fi
+  if ! grep '^argv:' "$FAKE_BD_LOG" | grep -qF -- "$body"; then
+    pass "issue-create: create never puts the body on argv"
+  else
+    bad "issue-create: create never puts the body on argv"
+  fi
+  issue_input=/dev/null
+
+  # list: no positionals, optional --json and --all.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue list --json --all
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: list --json --all' "$FAKE_BD_LOG"; then
+    pass "issue-create: list maps --json and --all"
+  else
+    bad "issue-create: list maps --json and --all (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ "$(bd_cwd_for 'list --json --all')" = "cwd: $STORE" ]; then
+    pass "issue-create: list runs at the store root"
+  else
+    bad "issue-create: list runs at the store root (got '$(bd_cwd_for 'list --json --all')')"
+  fi
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue list
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: list' "$FAKE_BD_LOG"; then
+    pass "issue-create: list without flags maps to bare bd list"
+  else
+    bad "issue-create: list without flags maps to bare bd list (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+
+  # show: exactly one id, optional --json.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue show bd-7 --json
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: show bd-7 --json' "$FAKE_BD_LOG"; then
+    pass "issue-create: show maps the id and --json"
+  else
+    bad "issue-create: show maps the id and --json (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ "$(bd_cwd_for 'show bd-7 --json')" = "cwd: $STORE" ]; then
+    pass "issue-create: show runs at the store root"
+  else
+    bad "issue-create: show runs at the store root (got '$(bd_cwd_for 'show bd-7 --json')')"
+  fi
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue show bd-7
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: show bd-7' "$FAKE_BD_LOG"; then
+    pass "issue-create: show without --json maps to bare bd show"
+  else
+    bad "issue-create: show without --json maps to bare bd show (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+
+  # Rejection matrix: redirect flags in both forms, unknown flags, bad arity,
+  # empty ids, and leading-dash ids all exit 2 before any bd call.
+  assert_usage_error() {
+    local label="$1"
+    shift
+    : >"$FAKE_BD_LOG"
+    run_issue env PATH="$FAKE_BIN:$PATH" "$helper" "$@"
+    if [ "$status" -eq 2 ]; then
+      pass "issue-create: $label exits 2"
+    else
+      bad "issue-create: $label exits 2 (got $status: $err)"
+    fi
+    if ! grep -q '^argv:' "$FAKE_BD_LOG"; then
+      pass "issue-create: $label runs no bd command"
+    else
+      bad "issue-create: $label runs no bd command ($(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' '))"
+    fi
+  }
+  assert_usage_error 'a missing issue command' issue
+  assert_usage_error 'an unknown issue command' issue frobnicate
+  assert_usage_error 'create with no title' issue create
+  assert_usage_error 'create with an empty title' issue create ''
+  assert_usage_error 'create with a leading-dash title' issue create -x
+  assert_usage_error 'create with two titles' issue create one two
+  assert_usage_error 'create with a body path' issue create t --body-file body.txt
+  assert_usage_error 'create with an unknown flag' issue create t --bogus
+  assert_usage_error 'show with no id' issue show
+  assert_usage_error 'show with an empty id' issue show ''
+  assert_usage_error 'show with a leading-dash id' issue show -x
+  assert_usage_error 'show with two ids' issue show bd-1 bd-2
+  assert_usage_error 'show with an unknown flag' issue show bd-1 --bogus
+  assert_usage_error 'list with a positional' issue list extra
+  assert_usage_error 'list with an unknown flag' issue list --bogus
+  assert_usage_error 'list --db (space form)' issue list --db ledger.db
+  assert_usage_error 'list --db= (equals form)' issue list --db=ledger.db
+  assert_usage_error 'list --config (space form)' issue list --config cfg.yaml
+  assert_usage_error 'list --config= (equals form)' issue list --config=cfg.yaml
+  assert_usage_error 'list --remote (space form)' issue list --remote upstream
+  assert_usage_error 'list --remote= (equals form)' issue list --remote=upstream
+
+  # The flag guard runs before the bd prerequisite: a bad flag exits 2 even with
+  # no bd on PATH, while a valid verb then exits 1 and names the pinned range.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$no_bd" "$helper" issue list --db ledger.db
+  if [ "$status" -eq 2 ]; then
+    pass "issue-create: a bad flag exits 2 before the bd prerequisite"
+  else
+    bad "issue-create: a bad flag exits 2 before the bd prerequisite (got $status: $err)"
+  fi
+  if [ ! -s "$FAKE_BD_LOG" ]; then
+    pass "issue-create: a bad flag with no bd runs nothing"
+  else
+    bad "issue-create: a bad flag with no bd runs nothing ($(cat "$FAKE_BD_LOG"))"
+  fi
+  run_issue env PATH="$no_bd" "$helper" issue list
+  if [ "$status" -eq 1 ] && printf '%s\n' "$err" | grep -qF '>=1.3.4,<2.0'; then
+    pass "issue-create: a valid verb reuses the bd prerequisite"
+  else
+    bad "issue-create: a valid verb reuses the bd prerequisite (got $status: $err)"
+  fi
+
+  # Provenance is reused: a store that is the base checkout exits 3 and runs no
+  # issue verb (the version gate may log `version` first).
+  mkdir -p "$BASE/.openspec-store"
+  printf 'version: 1\nid: base-issue\n' >"$BASE/.openspec-store/store.yaml"
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" FAKE_STORE_ROOT="$BASE" \
+    "$helper" issue list
+  if [ "$status" -eq 3 ]; then
+    pass "issue-create: a base-root store exits 3"
+  else
+    bad "issue-create: a base-root store exits 3 (got $status: $err)"
+  fi
+  if ! grep -q '^argv: list' "$FAKE_BD_LOG"; then
+    pass "issue-create: a provenance refusal runs no issue verb"
+  else
+    bad "issue-create: a provenance refusal runs no issue verb ($(cat "$FAKE_BD_LOG"))"
+  fi
+
+  # Output goes through the shared redactor on both streams.
+  local secret='issue-create-secret-1a2b'
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" \
+    FAKE_BD_CREATE_OUT="$(credential_url user "$secret" example.invalid private/issue)" \
+    FAKE_BD_CREATE_ERR="token=${secret}" \
+    "$helper" issue create redacted-title
+  if [ "$status" -eq 0 ]; then
+    pass "issue-create: credential-bearing output still exits 0"
+  else
+    bad "issue-create: credential-bearing output still exits 0 (got $status: $err)"
+  fi
+  if ! grep -qF -- "$secret" "$out_file" "$err_file" &&
+    grep -qF -- '[REDACTED]' "$err_file"; then
+    pass "issue-create: create redacts stdout and stderr"
+  else
+    bad "issue-create: create redacts stdout and stderr (got '$out' / '$err')"
+  fi
+
+  # A nonzero bd exit becomes helper exit 1 with its stderr still redacted.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" FAKE_BD_SHOW_STATUS=1 \
+    FAKE_BD_SHOW_ERR='show failed: token=fail-secret-show' \
+    "$helper" issue show bd-1
+  if [ "$status" -eq 1 ]; then
+    pass "issue-create: a bd failure becomes exit 1"
+  else
+    bad "issue-create: a bd failure becomes exit 1 (got $status)"
+  fi
+  if ! grep -qF -- 'fail-secret-show' "$out_file" "$err_file" &&
+    grep -qF -- '[REDACTED]' "$err_file"; then
+    pass "issue-create: a bd failure stderr is redacted"
+  else
+    bad "issue-create: a bd failure stderr is redacted (got '$err')"
+  fi
+}
+
 # With no arguments run every authored case; named arguments select cases.
 if [ "$#" -eq 0 ]; then
   set -- harness helper version-gate store-resolve no-base-data provenance status ready \
     init init-commit init-failures sync sync-refusals bootstrap doctor safe-inputs \
-    static-privacy
+    static-privacy issue-create
 fi
 
 for requested in "$@"; do
@@ -4326,8 +4846,9 @@ for requested in "$@"; do
     doctor) case_doctor ;;
     safe-inputs) case_safe_inputs ;;
     static-privacy) case_static_privacy ;;
+    issue-create) case_issue_create ;;
     *)
-      printf 'usage: %s [harness|helper|version-gate|store-resolve|no-base-data|provenance|status|ready|init|init-commit|init-failures|sync|sync-refusals|bootstrap|doctor|safe-inputs|static-privacy]\n' "${0##*/}" >&2
+      printf 'usage: %s [harness|helper|version-gate|store-resolve|no-base-data|provenance|status|ready|init|init-commit|init-failures|sync|sync-refusals|bootstrap|doctor|safe-inputs|static-privacy|issue-create]\n' "${0##*/}" >&2
       bad "unknown case '$requested'"
       exit 2
       ;;
