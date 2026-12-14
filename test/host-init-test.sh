@@ -265,6 +265,11 @@ if [ -z "$missing" ]; then
 else
   bad "755 + failing chmod: warning is missing:$missing"
 fi
+if [ "$RUN_RC" -eq 0 ]; then
+  pass "755 + failing chmod: host-init exited 0"
+else
+  bad "755 + failing chmod: host-init exited $RUN_RC"
+fi
 
 # --- stale 755 with a succeeding chmod: repaired to 700 ---------------------
 start_case stale-pass
@@ -382,6 +387,60 @@ if ! chmod_hit; then
   pass "regular file: chmod was not attempted"
 else
   bad "regular file: chmod was attempted"
+fi
+
+# --- store-backed + symlinked .drafting: note and warning, untouched --------
+start_case store-backed-symlink
+touch "$PROJ/.devcontainer/drafting.json"
+target="$CASE_ROOT/target"
+mkdir -p -- "$target"
+ln -s "$target" "$DRAFTING"
+run_host_init
+if [ -L "$DRAFTING" ] && [ -d "$target" ]; then
+  pass "store-backed symlink: .drafting and its target are untouched"
+else
+  bad "store-backed symlink: .drafting or its target was touched"
+fi
+if [ "$(note_count)" -eq 1 ]; then
+  pass "store-backed symlink: printed exactly one note line"
+else
+  bad "store-backed symlink: expected exactly one note line (got $(note_count))"
+fi
+if printf '%s\n' "$ERR" | grep -qF -- 'is a symlink; leaving it untouched'; then
+  pass "store-backed symlink: printed the symlink warning"
+else
+  bad "store-backed symlink: did not print the symlink warning"
+fi
+if ! chmod_hit; then
+  pass "store-backed symlink: chmod was not attempted"
+else
+  bad "store-backed symlink: chmod was attempted"
+fi
+
+# --- store-backed + regular-file .drafting: note and warning, untouched -----
+start_case store-backed-file
+touch "$PROJ/.devcontainer/drafting.json"
+printf 'keep\n' >"$DRAFTING"
+run_host_init
+if [ -f "$DRAFTING" ] && [ "$(cat "$DRAFTING")" = 'keep' ]; then
+  pass "store-backed regular file: .drafting is untouched"
+else
+  bad "store-backed regular file: .drafting was touched"
+fi
+if [ "$(note_count)" -eq 1 ]; then
+  pass "store-backed regular file: printed exactly one note line"
+else
+  bad "store-backed regular file: expected exactly one note line (got $(note_count))"
+fi
+if printf '%s\n' "$ERR" | grep -qF -- 'exists and is not a directory; leaving it untouched'; then
+  pass "store-backed regular file: printed the non-directory warning"
+else
+  bad "store-backed regular file: did not print the non-directory warning"
+fi
+if ! chmod_hit; then
+  pass "store-backed regular file: chmod was not attempted"
+else
+  bad "store-backed regular file: chmod was attempted"
 fi
 
 if [ "$fail" -ne 0 ]; then

@@ -16,19 +16,26 @@ chmod 700 "$HOST_CONFIG_DIR" "$HOST_CONFIG_DIR/secrets"
 # The local drafting fallback is an empty, private store root. A later
 # `drafting use-local` or `drafting ensure` materializes the store; host-init
 # only guarantees the directory exists with mode 700. A store-backed checkout
-# (`.devcontainer/drafting.json`) makes the fallback inactive, so host-init
-# leaves it entirely alone. Never follow a pre-existing symlink or replace a
-# non-directory entry: either would touch something outside the project or
-# destroy user data.
+# (`.devcontainer/drafting.json`) makes the fallback inactive: it prints the
+# note and never creates or repairs the entry. The symlink and non-directory
+# guards run first in every mode so a store-backed checkout with such an entry
+# gets both the guard warning and the note. Never follow a pre-existing symlink
+# or replace a non-directory entry: either would touch something outside the
+# project or destroy user data.
 drafting_fallback="$project_root/.drafting"
+store_backed=0
 if [ -f "$project_root/.devcontainer/drafting.json" ]; then
+  store_backed=1
   printf 'host-init: note: store-backed drafting config present; the .drafting fallback is inactive (local-only, unbacked, unsynced, unsupported for the Beads ledger)\n'
-elif [ -L "$drafting_fallback" ]; then
+fi
+if [ -L "$drafting_fallback" ]; then
   printf 'host-init: warning: %s is a symlink; leaving it untouched\n' \
     "$drafting_fallback" >&2
 elif [ -e "$drafting_fallback" ] && [ ! -d "$drafting_fallback" ]; then
   printf 'host-init: warning: %s exists and is not a directory; leaving it untouched\n' \
     "$drafting_fallback" >&2
+elif [ "$store_backed" -eq 1 ]; then
+  : # The note above already covers the store-backed case; keep the entry as-is.
 elif [ -d "$drafting_fallback" ]; then
   # Read the mode portably: GNU first, then BSD (no `--` on the BSD form).
   fallback_mode="$(stat -c '%a' -- "$drafting_fallback" 2>/dev/null ||
