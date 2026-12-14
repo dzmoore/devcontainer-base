@@ -1541,41 +1541,72 @@ check('registry.yaml' not in post and 'openspec/stores' not in post,
       'post-create.sh must not create or copy the machine store registry')
 check(re.search(r'(?m)^\s*mkdir[^\n]*/workspace/\.drafting\b', post) is None,
       'post-create.sh must not create /workspace/.drafting')
-store_block = re.search(
-    r'if \[ -f /workspace/\.devcontainer/drafting\.json \]; then\n'
-    r'(?P<store>.*?)'
-    r'\nelif \[ -L /workspace/\.drafting \]; then', post, re.S)
-check(store_block is not None and
-      'chmod' not in store_block.group('store') and
-      'mkdir' not in store_block.group('store') and
-      '>&2' not in store_block.group('store'),
-      'post-create.sh must skip the .drafting repair when a store-backed drafting config exists')
-fallback_block = re.search(
-    r'(?:if|elif) \[ -L /workspace/\.drafting \]; then\n'
-    r'(?P<symlink>.*?)'
-    r'\nelif \[ -d /workspace/\.drafting \]; then\n'
-    r'(?P<real_dir>.*?)'
-    r'\nfi\b', post, re.S)
-check(fallback_block is not None,
+# The symlink and non-directory guards run before the store-backed skip and the
+# directory repair, so a store-backed checkout with such an entry gets both the
+# guard warning and the skip. This mirrors host-init.sh.
+guard_order = [
+    'if [ -L /workspace/.drafting ]; then',
+    'elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then',
+    'elif [ -f /workspace/.devcontainer/drafting.json ]; then',
+    'elif [ -d /workspace/.drafting ]; then',
+]
+guard_positions = [post.find(marker) for marker in guard_order]
+check(-1 not in guard_positions and guard_positions == sorted(guard_positions),
+      'post-create.sh must order the .drafting guards: symlink, non-directory, '
+      'store-backed skip, directory repair')
+check(guard_positions[0] != -1 and guard_positions[2] != -1
+      and guard_positions[0] < guard_positions[2],
+      'post-create.sh must place the symlink guard before the store-backed skip')
+
+drafting_if = 'if [ -L /workspace/.drafting ]; then'
+drafting_fi = '\nfi\n'
+drafting_start = post.find(drafting_if)
+drafting_end = post.find(drafting_fi, drafting_start)
+check(drafting_start != -1 and drafting_end != -1,
       'post-create.sh must guard a symlinked /workspace/.drafting before chmod')
-if fallback_block is not None:
-    check('>&2' in fallback_block.group('symlink'),
-          'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
-    check('chmod' not in fallback_block.group('symlink'),
-          'post-create.sh must not chmod a symlinked /workspace/.drafting')
-    check("stat -c '%a'" in fallback_block.group('real_dir'),
-          'post-create.sh must read the fallback mode before chmod')
-    check('if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
-          'post-create.sh must treat the fallback chmod as best-effort')
-    check('!= "700"' in fallback_block.group('real_dir'),
-          'post-create.sh must skip the fallback chmod when the mode is already 700')
-    check('sudo chown -R' in fallback_block.group('real_dir'),
-          'post-create.sh must name the actionable chown fix when the fallback chmod fails')
-    check('${fallback_mode:-unknown}' in fallback_block.group('real_dir') and
-          '${fallback_owner:-unknown}' in fallback_block.group('real_dir'),
-          'post-create.sh must report the observed mode and owner when the fallback chmod fails')
-    check('>&2' in fallback_block.group('real_dir'),
-          'post-create.sh must warn on stderr when the fallback chmod fails')
+
+
+def drafting_branch(marker):
+    start = post.find(marker)
+    if start == -1:
+        return ''
+    end = post.find('\nelif ', start + len(marker))
+    block_end = post.find('\nfi\n', start + len(marker))
+    if end == -1 or (block_end != -1 and block_end < end):
+        end = block_end
+    return post[start:end] if end != -1 else ''
+
+
+symlink_branch = drafting_branch('if [ -L /workspace/.drafting ]; then')
+nondir_branch = drafting_branch(
+    'elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then')
+store_block = drafting_branch(
+    'elif [ -f /workspace/.devcontainer/drafting.json ]; then')
+real_dir_branch = drafting_branch('elif [ -d /workspace/.drafting ]; then')
+check('>&2' in symlink_branch,
+      'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
+check('chmod' not in symlink_branch,
+      'post-create.sh must not chmod a symlinked /workspace/.drafting')
+check('>&2' in nondir_branch and 'chmod' not in nondir_branch,
+      'post-create.sh must warn about and not chmod a non-directory /workspace/.drafting')
+check(store_block != '' and
+      'chmod' not in store_block and
+      'mkdir' not in store_block and
+      '>&2' not in store_block,
+      'post-create.sh must skip the .drafting repair when a store-backed drafting config exists')
+check("stat -c '%a'" in real_dir_branch,
+      'post-create.sh must read the fallback mode before chmod')
+check('if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then' in real_dir_branch,
+      'post-create.sh must treat the fallback chmod as best-effort')
+check('!= "700"' in real_dir_branch,
+      'post-create.sh must skip the fallback chmod when the mode is already 700')
+check('sudo chown -R' in real_dir_branch,
+      'post-create.sh must name the actionable chown fix when the fallback chmod fails')
+check('${fallback_mode:-unknown}' in real_dir_branch and
+      '${fallback_owner:-unknown}' in real_dir_branch,
+      'post-create.sh must report the observed mode and owner when the fallback chmod fails')
+check('>&2' in real_dir_branch,
+      'post-create.sh must warn on stderr when the fallback chmod fails')
 
 host_init_case = 'T1j ' + 'host-init'
 host_init_suite = 'host-init' + '-test.sh'

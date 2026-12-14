@@ -217,19 +217,24 @@ if [ -x "$src" ]; then
   ln -sfn "$src" "$HOME/.local/bin/beads"
 fi
 
-# host-init.sh creates the local drafting fallback as an empty directory. A
-# store-backed drafting config makes the fallback inactive, so nothing is
-# repaired. Otherwise repair an existing directory to mode 700, but never
-# follow a symlink: chmod would change the target, which may be a user file or
-# a separate store. The repair is best-effort so a host-owned bind mount cannot
-# abort container setup, and it skips chmod when the mode is already 700 because
-# a different owner makes even a same-mode chmod fail. Do not create .drafting
-# here; host-init.sh and `drafting use-local` own that.
-if [ -f /workspace/.devcontainer/drafting.json ]; then
+# host-init.sh creates the local drafting fallback as an empty directory. Never
+# follow a symlink or replace a non-directory entry: either would change
+# something outside the project or destroy user data. The symlink and
+# non-directory guards run first in every mode, so a store-backed checkout with
+# such an entry gets both the guard warning and the store-backed skip. A
+# store-backed drafting config makes the fallback inactive, so the store guard
+# precedes the repair. Otherwise repair an existing directory to mode 700. The
+# repair is best-effort so a host-owned bind mount cannot abort container setup,
+# and it skips chmod when the mode is already 700 because a different owner
+# makes even a same-mode chmod fail. Do not create .drafting here; host-init.sh
+# and `drafting use-local` own that.
+if [ -L /workspace/.drafting ]; then
+  echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
+elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then
+  echo "WARNING: /workspace/.drafting exists and is not a directory; leaving it untouched" >&2
+elif [ -f /workspace/.devcontainer/drafting.json ]; then
   # Store-backed drafting config: the .drafting fallback is inactive.
   :
-elif [ -L /workspace/.drafting ]; then
-  echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
 elif [ -d /workspace/.drafting ]; then
   fallback_mode="$(stat -c '%a' -- /workspace/.drafting 2>/dev/null || true)"
   if [ "$fallback_mode" != "700" ]; then
