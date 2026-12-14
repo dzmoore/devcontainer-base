@@ -150,17 +150,24 @@ done < <(
 )
 
 # --- opencode control plane ---
+# ~/.config/opencode is a named volume. Re-point the control-plane symlinks on
+# every create, but never overwrite a regular file or directory a user left in
+# the persisted volume; warn with the reset path instead.
 OC_SRC="/workspace/.opencode"
 if [ -d "$OC_SRC" ]; then
   mkdir -p "$HOME/.config/opencode/agents" "$HOME/.config/opencode/skills"
   if [ ! -e "$HOME/.config/opencode/opencode.json" ] || [ -L "$HOME/.config/opencode/opencode.json" ]; then
     ln -sfn "$OC_SRC/opencode.global.json" "$HOME/.config/opencode/opencode.json"
+  else
+    echo "WARNING: ~/.config/opencode/opencode.json shadows the control-plane config; reset with: docker volume rm opencode-config" >&2
   fi
   for src in "$OC_SRC"/agents/*.md; do
     [ -e "$src" ] || continue
     dest="$HOME/.config/opencode/agents/$(basename "$src")"
     if [ ! -e "$dest" ] || [ -L "$dest" ]; then
       ln -sfn "$src" "$dest"
+    else
+      echo "WARNING: persisted agents/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
     fi
   done
   for src in "$OC_SRC"/skills/*; do
@@ -168,6 +175,8 @@ if [ -d "$OC_SRC" ]; then
     dest="$HOME/.config/opencode/skills/$(basename "$src")"
     if [ ! -e "$dest" ] || [ -L "$dest" ]; then
       ln -sfn "$src" "$dest"
+    else
+      echo "WARNING: persisted skills/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
     fi
   done
   # Remove stale links that point into the control plane but whose source is gone.

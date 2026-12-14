@@ -292,7 +292,7 @@ PY
 run_static() {
   say "T1 static contract"
   python3 - "$REPO" <<'PY'
-import fnmatch, json, os, pathlib, re, sys
+import fnmatch, json, os, pathlib, re, subprocess, sys, tempfile
 repo = pathlib.Path(sys.argv[1])
 dc_path = repo / '.devcontainer' / 'devcontainer.json'
 lock_path = repo / '.devcontainer' / 'devcontainer-lock.json'
@@ -471,6 +471,17 @@ if security_skill.is_file():
           'security-review skill must use the search-* server-name convention')
 check('# --- opencode control plane ---' in (repo / '.devcontainer/post-create.sh').read_text(),
       'post-create must install the control plane')
+
+# A regular file that shadows a control-plane source persists in the
+# opencode-config volume, so the install warns instead of overwriting it.
+post_create_text = (repo / '.devcontainer' / 'post-create.sh').read_text()
+check('~/.config/opencode/opencode.json shadows the control-plane config' in post_create_text
+      and 'docker volume rm opencode-config' in post_create_text,
+      'post-create.sh must warn when a persisted opencode.json shadows the control-plane config')
+check('agents/$(basename "$src") shadows the control-plane source' in post_create_text
+      and 'skills/$(basename "$src") shadows the control-plane source' in post_create_text
+      and 'docker volume rm opencode-config' in post_create_text,
+      'post-create.sh must warn when a persisted agents/ or skills/ entry shadows the control plane')
 
 # Copy writer agent and vendored writing skills
 opencode_config = repo / 'opencode.jsonc'
@@ -838,6 +849,10 @@ for mount in dc.get('mounts', []):
 check(any('source=kubeconfig' in mount and 'target=/home/developer/.kube' in mount
           for mount in dc.get('mounts', [])),
       'devcontainer.json must mount the kubeconfig volume at /home/developer/.kube')
+check(any('source=opencode-config' in mount
+          and 'target=/home/developer/.config/opencode' in mount
+          for mount in dc.get('mounts', [])),
+      'devcontainer.json must mount the opencode-config volume at /home/developer/.config/opencode')
 
 # --- host MCP overlay ---
 check(dc.get('initializeCommand') == 'bash .devcontainer/host-init.sh',
@@ -983,6 +998,43 @@ if copy_body:
           'prepare_copy must create a disposable GitHub fixture')
     check('host-brave.env' not in copy_body and '.dc/brave' not in copy_body,
           'prepare_copy must not rewrite or create a legacy Brave .env fixture')
+
+# The smoke copy must prefix EVERY declared type=volume source, so a new volume
+# cannot leak test traffic into the user's real one. Run prepare_copy's own
+# rewrite program over a throwaway devcontainer.json and compare.
+def mount_fields(mount):
+    return dict(part.split('=', 1) for part in mount.split(',') if '=' in part)
+
+def volume_sources(mounts):
+    sources = {}
+    for mount in mounts:
+        fields = mount_fields(mount)
+        if fields.get('type') == 'volume':
+            sources[fields.get('target') or fields.get('dst') or ''] = (
+                fields.get('source') or fields.get('src') or '')
+    return sources
+
+declared_volumes = volume_sources(dc.get('mounts', []))
+rewrite_probe = 'dcsmoke-probe-'
+rewrite_match = re.search(
+    r"python3 - \"\$COPY/\.devcontainer/devcontainer\.json\" \"\$PREFIX\" \"\$COPY\" <<'PY'\n(.*?)\nPY\n",
+    copy_body, re.S)
+rewritten_volumes = {}
+if rewrite_match and declared_volumes:
+    with tempfile.TemporaryDirectory() as probe_dir:
+        probe_path = pathlib.Path(probe_dir) / 'devcontainer.json'
+        probe_path.write_text(dc_path.read_text())
+        probe = subprocess.run(
+            [sys.executable, '-c', rewrite_match.group(1),
+             str(probe_path), rewrite_probe, probe_dir],
+            capture_output=True, text=True)
+        if probe.returncode == 0:
+            rewritten_volumes = volume_sources(json.loads(probe_path.read_text())['mounts'])
+check(rewritten_volumes == {target: rewrite_probe + source
+                            for target, source in declared_volumes.items()}
+      and rewritten_volumes.get('/home/developer/.config/opencode')
+      == rewrite_probe + 'opencode-config',
+      'prepare_copy must rewrite every declared type=volume source')
 
 dockerfile = dockerfile_path.read_text()
 check(re.search(r'useradd\b[^\n]*--shell\s+/bin/bash', dockerfile) is not None,
