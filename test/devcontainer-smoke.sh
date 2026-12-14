@@ -1484,6 +1484,13 @@ if fallback_block is not None:
     check('>&2' in fallback_block.group('real_dir'),
           'post-create.sh must warn on stderr when the fallback chmod fails')
 
+host_init_case = 'T1j ' + 'host-init'
+host_init_suite = 'host-init' + '-test.sh'
+check(host_init_case in smoke_text and
+      'bash -n "$SCRIPT_DIR/' + host_init_suite + '"' in smoke_text and
+      'bash "$SCRIPT_DIR/' + host_init_suite + '"' in smoke_text,
+      'test/host-init-test.sh missing from run_static')
+
 # --- beads helper file, mode, and install ---
 beads_helper = repo / '.devcontainer' / 'bin' / 'beads'
 check(beads_helper.is_file(), '.devcontainer/bin/beads missing')
@@ -1889,6 +1896,12 @@ PY
   bash "$SCRIPT_DIR/docs-smoke.sh"
   say "T1i Git safe.directory"
   bash "$SCRIPT_DIR/git-safe-directory-test.sh"
+  say "T1j host-init"
+  bash -n "$SCRIPT_DIR/host-init-test.sh"
+  if [ ! -x "$SCRIPT_DIR/host-init-test.sh" ]; then
+    die "host-init-test.sh must be executable"
+  fi
+  bash "$SCRIPT_DIR/host-init-test.sh"
 }
 
 run_app_token() {
