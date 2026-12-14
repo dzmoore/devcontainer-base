@@ -109,6 +109,8 @@ Git commands in `/workspace` fail with `fatal: detected dubious ownership in rep
 
 The image also writes the system-level entry in `/etc/gitconfig`, with the same exact value and no wildcard, so root, cron, and `sudo` trust the path before `post-create.sh` runs. Without `--always`, the helper keeps its conditional mode for other callers: it adds the path only when `git -C <path> rev-parse --git-dir` prints the exact `detected dubious ownership` error.
 
+The fixed-path trust is intentional. System-scope trust does let root git honor an untrusted tree's config, including `fsmonitor`, filters, and `sshCommand`, and run that tree's hooks, so run git there from a non-root shell.
+
 Check both entries inside the container:
 
 ```bash
