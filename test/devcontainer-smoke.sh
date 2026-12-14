@@ -474,13 +474,29 @@ check('# --- opencode control plane ---' in (repo / '.devcontainer/post-create.s
 
 # A regular file that shadows a control-plane source persists in the
 # opencode-config volume, so the install warns instead of overwriting it.
+# Scope these assertions to the control-plane block so a comment elsewhere in
+# the script cannot satisfy them.
 post_create_text = (repo / '.devcontainer' / 'post-create.sh').read_text()
-check('~/.config/opencode/opencode.json shadows the control-plane config' in post_create_text
-      and 'docker volume rm opencode-config' in post_create_text,
+oc_marker = '# --- opencode control plane ---'
+oc_start = post_create_text.find(oc_marker)
+oc_block = post_create_text[oc_start:] if oc_start != -1 else ''
+for end_marker in ('\n# --- ', '\necho "Installing GitHub App helper commands'):
+    end = oc_block.find(end_marker)
+    if end != -1:
+        oc_block = oc_block[:end]
+check(oc_block != '', 'post-create.sh must install the control plane')
+opencode_shadow = ('echo "WARNING: ~/.config/opencode/opencode.json shadows the '
+                   'control-plane config; reset with: docker volume rm '
+                   'opencode-config" >&2')
+agent_shadow = ('echo "WARNING: persisted agents/$(basename "$src") shadows the '
+                'control-plane source; reset with: docker volume rm '
+                'opencode-config" >&2')
+skill_shadow = ('echo "WARNING: persisted skills/$(basename "$src") shadows the '
+                'control-plane source; reset with: docker volume rm '
+                'opencode-config" >&2')
+check(opencode_shadow in oc_block,
       'post-create.sh must warn when a persisted opencode.json shadows the control-plane config')
-check('agents/$(basename "$src") shadows the control-plane source' in post_create_text
-      and 'skills/$(basename "$src") shadows the control-plane source' in post_create_text
-      and 'docker volume rm opencode-config' in post_create_text,
+check(agent_shadow in oc_block and skill_shadow in oc_block,
       'post-create.sh must warn when a persisted agents/ or skills/ entry shadows the control plane')
 
 # Copy writer agent and vendored writing skills
@@ -1053,8 +1069,10 @@ if recreate_body:
     first_up = recreate_body.find('run_up')
     sentinel_pos = recreate_body.find('smoke-sentinel')
     second_up = recreate_body.find('run_up', first_up + 1)
-    check('cli.json' in recreate_body and sentinel_pos != -1,
+    check('$HOME/.config/opencode/cli.json' in recreate_body and sentinel_pos != -1,
           'run_recreate must write and reassert the cli.json sentinel')
+    check('--container-id' in recreate_body,
+          'run_recreate must exec in the container by id')
     check(first_up != -1 and sentinel_pos > first_up and second_up > sentinel_pos,
           'run_recreate must write the sentinel between two devcontainer up runs')
     check('agents/orchestrator.md' in recreate_body
@@ -1092,7 +1110,8 @@ check(system_safe_pos != -1 and first_user_switch is not None
       and system_safe_pos < first_user_switch.start(),
       'Dockerfile must add the system safe.directory as root')
 check("safe.directory '*'" not in dockerfile
-      and re.search(r'--add\s+safe\.directory\s+\*', dockerfile) is None,
+      and re.search(r'--add\s+safe\.directory\s+\*', dockerfile) is None
+      and re.search(r'--add\s+safe\.directory\s+"?\*"?', dockerfile) is None,
       'Dockerfile must not wildcard the system safe.directory')
 check(re.search(r'safe\.directory\s+"?\$\(', dockerfile) is None,
       'Dockerfile must not shell-expand the system safe.directory')
@@ -1762,6 +1781,11 @@ agents = ['orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
           'task-enumerator', 'implementer', 'validator', 'security-reviewer']
 agent_models = {name: 'opencode-go/deepseek-v4.1-flash' for name in agents}
 agent_models['orchestrator'] = 'opencode-go/glm-5.3-flash'
+agent_files = {path.stem for path in agents_dir.glob('*.md')}
+check(agent_files == set(agent_models),
+      'every .opencode/agents/*.md file must be in the model roster: '
+      f'unmodelled={sorted(agent_files - set(agent_models))} '
+      f'missing={sorted(set(agent_models) - agent_files)}')
 read_only = ('design', 'rubber-duck', 'task-enumerator', 'validator',
              'security-reviewer')
 workers = agents[1:]

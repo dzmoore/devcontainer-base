@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Focused test for the conditional Git safe.directory fallback.
+# Focused test for the git safe.directory helper (conditional and `--always`).
 #
 # Git's GIT_TEST_ASSUME_DIFFERENT_OWNER=1 makes a repository look owned by a
 # different user, so the exact "detected dubious ownership" path is exercised
