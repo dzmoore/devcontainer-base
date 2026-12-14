@@ -1291,6 +1291,61 @@ check(openspec_check_pos != -1 and first_user_line is not None
       and openspec_check_pos < first_user_line.start(),
       'Dockerfile must install OpenSpec as root before USER $USERNAME')
 
+# --- pinned bd (Beads) CLI ---
+bd_version = re.search(r'^ARG BD_VERSION=(\S+)\s*$', dockerfile, re.M)
+check(bd_version is not None and bd_version.group(1) == 'v1.3.4',
+      'Dockerfile must pin BD_VERSION=v1.3.4')
+bd_digests = {
+    'BD_SHA256_AMD64':
+        '175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a',
+    'BD_SHA256_ARM64':
+        'f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5',
+}
+for arg, approved in bd_digests.items():
+    digest = re.search(rf'^ARG {re.escape(arg)}=(\S+)\s*$', dockerfile, re.M)
+    check(digest is not None and digest.group(1) == approved,
+          f'Dockerfile must pin the approved ARG {arg} digest')
+    check(digest is not None and re.fullmatch(r'[0-9a-f]{64}', digest.group(1)) is not None,
+          f'Dockerfile {arg} must be 64-character lowercase hex')
+check('amd64) bd_sha256="${BD_SHA256_AMD64}"' in dockerfile
+      and 'arm64) bd_sha256="${BD_SHA256_ARM64}"' in dockerfile,
+      'Dockerfile must map amd64/arm64 to the pinned bd digests')
+check('Unsupported architecture for bd' in dockerfile,
+      'Dockerfile must reject unsupported architectures for bd')
+check(re.search(
+    r'https://github\.com/gastownhall/beads/releases/download/\$\{BD_VERSION\}/'
+    r'beads_\$\{bd_version\}_linux_\$\{arch\}\.tar\.gz', dockerfile) is not None,
+      'Dockerfile must download bd from the official release URL with ${BD_VERSION}')
+bd_checksum = re.search(
+    r"printf '%s  %s\\n' \"\$bd_sha256\" \"\$bd_asset\""
+    r"\s*\|\s*\(cd \"\$tmp\" && sha256sum --strict -c -\)",
+    dockerfile)
+check(bd_checksum is not None,
+      'Dockerfile must verify the bd tarball with '
+      'printf ... | sha256sum --strict -c -')
+check(re.search(
+    r'tar\s+-xzf\s+"\$tmp/\$bd_asset"\s+-C\s+"\$tmp"\s+bd\b',
+    dockerfile) is not None,
+      'Dockerfile must extract only bd from the Beads tarball')
+check(re.search(
+    r'install\s+-m\s+0755\s+"\$tmp/bd"\s+/usr/local/bin/bd',
+    dockerfile) is not None,
+      'Dockerfile must install bd at mode 0755 to /usr/local/bin/bd')
+check('BD_DISABLE_METRICS=1 DO_NOT_TRACK=1 bd version | '
+      'grep -q "bd version ${bd_version}"' in dockerfile,
+      'Dockerfile must gate the build on the pinned bd version with metrics disabled')
+check(re.search(r'^ENV BD_DISABLE_METRICS=1\s*$', dockerfile, re.M) is not None,
+      'Dockerfile must declare ENV BD_DISABLE_METRICS=1')
+check('libzstd1' not in dockerfile,
+      'Dockerfile must not install libzstd1 pre-emptively')
+check(re.search(r'\bdolt\b', dockerfile, re.I) is None,
+      'Dockerfile must not install dolt')
+bd_check_pos = dockerfile.find(
+    'BD_DISABLE_METRICS=1 DO_NOT_TRACK=1 bd version')
+check(bd_check_pos != -1 and first_user_line is not None
+      and bd_check_pos < first_user_line.start(),
+      'Dockerfile must install bd as root before USER $USERNAME')
+
 # --- nvm login and interactive shells ---
 startup_targets = {
     '/etc/profile.d/00-nvm.sh': r' > /etc/profile\.d/00-nvm\.sh;',
