@@ -70,6 +70,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/*
 
+# Trust the fixed workspace path in the system configuration (/etc/gitconfig) so
+# root, cron, and clean-environment shells do not reject a bind mount owned by
+# the host UID. The fixed path only; never a wildcard.
+RUN git config --system --add safe.directory /workspace && git config --system --get-all safe.directory | grep -qxF /workspace
+
 # Create a non-root user to avoid running everything as root. The shell must be
 # bash: the user-level nvm install and the remaining lifecycle snippets rely on
 # bash builtins, and `nvm.sh` is bash-only.

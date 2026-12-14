@@ -1070,6 +1070,27 @@ if apt_block:
                 'make', 'gcc', 'g++', 'libc6-dev'):
         check(re.search(rf'(?m)^\s*{re.escape(pkg)}\s*(?:\\\s*)?$', apt_block.group(0)) is not None,
               f'Dockerfile apt package block must install {pkg}')
+
+# The image trusts the fixed workspace path in /etc/gitconfig so root, cron, and
+# clean-environment shells work without the post-create fallback. The fixed path
+# only: a wildcard would be a broad privilege grant.
+system_safe_run = ('RUN git config --system --add safe.directory /workspace '
+                   '&& git config --system --get-all safe.directory | grep -qxF /workspace')
+check(system_safe_run in dockerfile,
+      'Dockerfile must add /workspace to the system safe.directory')
+system_safe_pos = dockerfile.find(system_safe_run)
+first_user_switch = re.search(r'(?m)^USER \$USERNAME\s*$', dockerfile)
+check(system_safe_pos != -1 and apt_block is not None
+      and system_safe_pos > apt_block.end(),
+      'Dockerfile must add the system safe.directory after the apt package block')
+check(system_safe_pos != -1 and first_user_switch is not None
+      and system_safe_pos < first_user_switch.start(),
+      'Dockerfile must add the system safe.directory as root')
+check("safe.directory '*'" not in dockerfile
+      and re.search(r'--add\s+safe\.directory\s+\*', dockerfile) is None,
+      'Dockerfile must not wildcard the system safe.directory')
+check(re.search(r'safe\.directory\s+"?\$\(', dockerfile) is None,
+      'Dockerfile must not shell-expand the system safe.directory')
 check(re.search(r'^ENV LANG=en_US\.UTF-8', dockerfile, re.M) is not None,
       'Dockerfile must set ENV LANG=en_US.UTF-8')
 check('chown -R $USERNAME:$USERNAME' in dockerfile,
@@ -1903,6 +1924,11 @@ check_eq "identity: user" developer "$(id -un)"
 check_eq "identity: shell" /bin/bash "$(getent passwd developer | cut -d: -f7)"
 check "identity: passwordless sudo" sudo -n true
 check_eq "home" /home/developer "$HOME"
+
+check_eq "git system safe.directory" /workspace \
+  "$(git config --system --get-all safe.directory)"
+check "git system safe.directory: no wildcard" bash -c \
+  '! git config --system --get-all safe.directory | grep -qF "*"'
 
 for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip; do
   check "command: $c" command -v "$c"
