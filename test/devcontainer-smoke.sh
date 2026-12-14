@@ -511,6 +511,47 @@ check(opencode_shadow in oc_block,
 check(agent_shadow in oc_block and skill_shadow in oc_block,
       'post-create.sh must warn when a persisted agents/ or skills/ entry shadows the control plane')
 
+# Security F2: guard each persisted mount point before mkdir -p. A planted
+# symlink must not be followed and a regular file must not abort setup; each
+# warning names the volume reset path.
+mkdir_agents = oc_block.find('mkdir -p "$HOME/.config/opencode/agents"')
+mkdir_skills = oc_block.find('mkdir -p "$HOME/.config/opencode/skills"')
+check(mkdir_agents != -1 and mkdir_skills != -1,
+      'post-create.sh must create the agents/ and skills/ mount points')
+for sub in ('agents', 'skills'):
+    symlink_guard = f'if [ -L "$HOME/.config/opencode/{sub}" ]; then'
+    nondir_guard = (f'elif [ -e "$HOME/.config/opencode/{sub}" ] && '
+                    f'[ ! -d "$HOME/.config/opencode/{sub}" ]; then')
+    guard_pos = oc_block.find(symlink_guard)
+    nondir_pos = oc_block.find(nondir_guard)
+    check(guard_pos != -1 and nondir_pos != -1,
+          f'post-create.sh must guard a symlinked or non-directory {sub}/ mount point')
+    check(guard_pos != -1 and nondir_pos != -1 and mkdir_agents != -1
+          and guard_pos < mkdir_agents and nondir_pos < mkdir_agents,
+          f'post-create.sh must guard {sub}/ before mkdir -p')
+    check(f'{sub}_mount_ok' in oc_block,
+          f'post-create.sh must record the guarded {sub}/ state')
+check(oc_block.count('if [ "$agents_mount_ok" -eq 1 ]; then') >= 2
+      and oc_block.count('if [ "$skills_mount_ok" -eq 1 ]; then') >= 2,
+      'post-create.sh must skip the agents/ and skills/ link loops when guarded')
+check('exit ' not in oc_block,
+      'the control-plane mount-point guards must warn, not abort setup')
+
+# Security F3: warn once for every persisted agents/ or skills/ entry that is
+# not a symlink into the control plane. The warning must state the shadowing
+# risk and the policy impact, and must never delete the entry.
+check('for entry in "$entry_dir"/*' in oc_block,
+      'post-create.sh must enumerate persisted agents/ and skills/ entries')
+check('not a control-plane link' in oc_block,
+      'post-create.sh must warn about persisted volume entries the control plane does not own')
+check('may shadow or extend the control plane' in oc_block,
+      'the persisted-entry warning must state the shadow/extension risk')
+check('disables the control-plane policy denies' in oc_block
+      and 'mcp.use *' in oc_block and 'plugin.use *' in oc_block,
+      'the persisted-entry warning must state the mcp.use/plugin.use policy impact')
+check('rm -rf' not in oc_block and 'rm -r ' not in oc_block,
+      'persisted volume entry warnings must never delete user content')
+
 # Copy writer agent and vendored writing skills
 opencode_config = repo / 'opencode.jsonc'
 if opencode_config.is_file():

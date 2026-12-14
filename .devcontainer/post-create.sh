@@ -157,38 +157,99 @@ done < <(
 # the persisted volume; warn with the reset path instead.
 OC_SRC="/workspace/.opencode"
 if [ -d "$OC_SRC" ]; then
-  mkdir -p "$HOME/.config/opencode/agents" "$HOME/.config/opencode/skills"
+  # Security F2: guard the persisted mount points before mkdir -p. A planted
+  # symlink at agents/ or skills/ must never be followed (it would redirect the
+  # links outside the volume or onto their own source), and a regular file must
+  # not abort setup under set -e. Warn with the reset path and skip that
+  # directory's installs instead.
+  agents_mount_ok=1
+  if [ -L "$HOME/.config/opencode/agents" ]; then
+    echo "WARNING: ~/.config/opencode/agents is a symlink; refusing to follow it. Reset with: docker volume rm opencode-config" >&2
+    agents_mount_ok=0
+  elif [ -e "$HOME/.config/opencode/agents" ] && [ ! -d "$HOME/.config/opencode/agents" ]; then
+    echo "WARNING: ~/.config/opencode/agents exists and is not a directory; leaving it untouched. Reset with: docker volume rm opencode-config" >&2
+    agents_mount_ok=0
+  fi
+  skills_mount_ok=1
+  if [ -L "$HOME/.config/opencode/skills" ]; then
+    echo "WARNING: ~/.config/opencode/skills is a symlink; refusing to follow it. Reset with: docker volume rm opencode-config" >&2
+    skills_mount_ok=0
+  elif [ -e "$HOME/.config/opencode/skills" ] && [ ! -d "$HOME/.config/opencode/skills" ]; then
+    echo "WARNING: ~/.config/opencode/skills exists and is not a directory; leaving it untouched. Reset with: docker volume rm opencode-config" >&2
+    skills_mount_ok=0
+  fi
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    mkdir -p "$HOME/.config/opencode/agents"
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    mkdir -p "$HOME/.config/opencode/skills"
+  fi
   if [ ! -e "$HOME/.config/opencode/opencode.json" ] || [ -L "$HOME/.config/opencode/opencode.json" ]; then
     ln -sfn "$OC_SRC/opencode.global.json" "$HOME/.config/opencode/opencode.json"
   else
     echo "WARNING: ~/.config/opencode/opencode.json shadows the control-plane config; reset with: docker volume rm opencode-config" >&2
   fi
-  for src in "$OC_SRC"/agents/*.md; do
-    [ -e "$src" ] || continue
-    dest="$HOME/.config/opencode/agents/$(basename "$src")"
-    if [ ! -e "$dest" ] || [ -L "$dest" ]; then
-      ln -sfn "$src" "$dest"
-    else
-      echo "WARNING: persisted agents/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
-    fi
-  done
-  for src in "$OC_SRC"/skills/*; do
-    [ -d "$src" ] || continue
-    dest="$HOME/.config/opencode/skills/$(basename "$src")"
-    if [ ! -e "$dest" ] || [ -L "$dest" ]; then
-      ln -sfn "$src" "$dest"
-    else
-      echo "WARNING: persisted skills/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
-    fi
-  done
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    for src in "$OC_SRC"/agents/*.md; do
+      [ -e "$src" ] || continue
+      dest="$HOME/.config/opencode/agents/$(basename "$src")"
+      if [ ! -e "$dest" ] || [ -L "$dest" ]; then
+        ln -sfn "$src" "$dest"
+      else
+        echo "WARNING: persisted agents/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
+      fi
+    done
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    for src in "$OC_SRC"/skills/*; do
+      [ -d "$src" ] || continue
+      dest="$HOME/.config/opencode/skills/$(basename "$src")"
+      if [ ! -e "$dest" ] || [ -L "$dest" ]; then
+        ln -sfn "$src" "$dest"
+      else
+        echo "WARNING: persisted skills/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
+      fi
+    done
+  fi
   # Remove stale links that point into the control plane but whose source is gone.
-  for link in "$HOME/.config/opencode/agents"/* "$HOME/.config/opencode/skills"/*; do
-    [ -L "$link" ] || continue
-    case "$(readlink "$link")" in
-      "$OC_SRC"/*)
-        [ -e "$link" ] || rm -f "$link"
-        ;;
-    esac
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    for link in "$HOME/.config/opencode/agents"/*; do
+      [ -L "$link" ] || continue
+      case "$(readlink "$link")" in
+        "$OC_SRC"/*)
+          [ -e "$link" ] || rm -f "$link"
+          ;;
+      esac
+    done
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    for link in "$HOME/.config/opencode/skills"/*; do
+      [ -L "$link" ] || continue
+      case "$(readlink "$link")" in
+        "$OC_SRC"/*)
+          [ -e "$link" ] || rm -f "$link"
+          ;;
+      esac
+    done
+  fi
+  # Security F3: enumerate the persisted volume entries the control plane does
+  # not own. They are loaded from the volume and can shadow or extend the
+  # control plane; a shadowing opencode.json disables the global policy denies.
+  # Warn only: never delete user content.
+  for sub in agents skills; do
+    entry_dir="$HOME/.config/opencode/$sub"
+    [ -d "$entry_dir" ] && [ ! -L "$entry_dir" ] || continue
+    for entry in "$entry_dir"/*; do
+      if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+        continue
+      fi
+      if [ -L "$entry" ]; then
+        case "$(readlink "$entry")" in
+          "$OC_SRC"/*) continue ;;
+        esac
+      fi
+      echo "WARNING: persisted $sub/$(basename "$entry") is not a control-plane link; it was loaded from the opencode-config volume and may shadow or extend the control plane. A shadowing opencode.json disables the control-plane policy denies mcp.use * and plugin.use *; reset with: docker volume rm opencode-config" >&2
+    done
   done
 fi
 
