@@ -1508,7 +1508,13 @@ check(gitignore_path.is_file(), '.gitignore missing')
 if gitignore_path.is_file():
     ignore_lines = set(gitignore_path.read_text().splitlines())
     check('/repos/' in ignore_lines, '.gitignore must contain /repos/')
-    check('/.superpowers/' in ignore_lines, '.gitignore must keep /.superpowers/')
+    check('/.drafting/' in ignore_lines, '.gitignore must contain /.drafting/')
+    check('/.devcontainer/drafting.json' in ignore_lines,
+          '.gitignore must keep the drafting config lines')
+    check('/.superpowers/' not in ignore_lines,
+          '.gitignore must not contain /.superpowers/')
+    check('docs/superpowers/' not in ignore_lines,
+          '.gitignore must not contain docs/superpowers/')
 
 check(not any('source=worktrees' in mount for mount in dc.get('mounts', [])),
       'devcontainer.json must not mount the worktrees volume')
@@ -1798,7 +1804,7 @@ print('PASS: static contract')
 PY
   say "T1c agent roster"
   python3 - "$REPO" <<'PY'
-import pathlib, re, sys
+import fnmatch, json, os, pathlib, re, subprocess, sys
 repo = pathlib.Path(sys.argv[1])
 agents_dir = repo / '.opencode' / 'agents'
 skills_dir = repo / '.opencode' / 'skills'
@@ -1886,9 +1892,62 @@ if orchestrator is not None:
     rules = permission_rules(orchestrator)
     check(has_rule(rules, 'edit', '*', 'deny'),
           'orchestrator must deny edit *')
-    for resource in ('**/openspec/changes/**', '**/.superpowers/**'):
+    for resource in ('**/openspec/changes/**', '**/stores/*/ledger/**'):
         check(has_rule(rules, 'edit', resource, 'allow'),
               f'orchestrator must allow edit {resource}')
+    edit_allows = sorted(rule.get('resource') for rule in rules
+                         if rule.get('action') == 'edit'
+                         and rule.get('effect') == 'allow')
+    check(edit_allows == ['**/openspec/changes/**', '**/stores/*/ledger/**'],
+          'orchestrator edit allow-list must be exactly '
+          f'**/openspec/changes/** and **/stores/*/ledger/**, got {edit_allows}')
+    check(not any('.superpowers' in (rule.get('resource') or '')
+                  for rule in rules),
+          'orchestrator must not allow or deny a .superpowers resource')
+    check(not has_rule(rules, 'edit', '**/ledger/**', 'allow'),
+          'orchestrator must not allow the broad **/ledger/** resource')
+    for rule in rules:
+        if rule.get('action') != 'edit':
+            continue
+        resource = rule.get('resource') or ''
+        check(not os.path.isabs(resource) and not resource.startswith('/'),
+              f'orchestrator edit resource must be relative: {resource}')
+
+    # The store-ledger allow is expressed relative to the drafting store, where
+    # store_path is stores/<id> and layout.ledger is ledger. Prove the rule the
+    # agent file actually declares matches a real artifact path, without ever
+    # printing the resolved root.
+    ledger_rules = [rule.get('resource') for rule in rules
+                    if rule.get('action') == 'edit'
+                    and rule.get('effect') == 'allow'
+                    and 'ledger' in (rule.get('resource') or '')]
+    check(len(ledger_rules) == 1,
+          'orchestrator must declare exactly one store-ledger edit allow')
+    ledger_root = None
+    try:
+        probe = subprocess.run(['drafting', 'path', '--ledger'],
+                               capture_output=True, text=True, timeout=10)
+        if probe.returncode == 0 and probe.stdout.strip():
+            ledger_root = probe.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        ledger_root = None
+    if ledger_root is None:
+        try:
+            local = json.loads(
+                (repo / '.devcontainer' / 'drafting.json').read_text())
+            base = local.get('path')
+            store_path = local.get('store_path')
+            ledger = (local.get('layout') or {}).get('ledger')
+            if base and store_path and ledger:
+                ledger_root = str(pathlib.Path(base) / store_path / ledger)
+        except (OSError, ValueError):
+            ledger_root = None
+    if ledger_root is None:
+        print('SKIP: store-ledger glob check (no ledger root resolved)')
+    elif ledger_rules:
+        sample = f'{ledger_root}/2026-12-13-example-slug'
+        check(fnmatch.fnmatch(sample, ledger_rules[0]),
+              'orchestrator store-ledger allow must match a real artifact path')
     check(not has_rule(rules, 'edit', '**/openspec/**', 'allow'),
           'orchestrator must not allow edit on all of **/openspec/**')
     check(has_rule(rules, 'subagent', '*', 'deny'),

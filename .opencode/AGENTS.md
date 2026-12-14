@@ -114,11 +114,14 @@ deny in every non-research agent, including the host copy of that agent.
 - Canonical clone root: `/workspace/repos/<owner>/<repo>`.
 - Worktree root: `/workspace/repos/.worktrees/<owner>/<repo>/<name>`.
 - `/worktrees` is a compatibility path for existing scripts.
-- Ledger path: `<repo>/.superpowers/sdd/` for briefs and reports. It is a
-  process directory, not a dependency. The change slug under it must match
-  `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`. Resolve the ledger
-  root with `readlink -f` and keep the resolved path under
-  `<repo>/.superpowers/sdd/`.
+- Ledger path: `ledger_root="$(drafting path --ledger)"` for briefs and
+  reports. It is a process directory, not a dependency. Resolve the store root
+  first with `drafting path --store-root`; exit 4 stops the flow. Artifacts live
+  at `$ledger_root/<YYYY-MM-DD>-<change-slug>/`; the change slug must match
+  `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`. The ledger
+  directory and each artifact must be a real directory, not a symlink. Resolve
+  the artifact with `readlink -f` and require the resolved path to stay under
+  the resolved ledger root before writing or reading.
 - OpenSpec change artifacts: `<store_root>/openspec/changes/<change>/` for the
   proposal, delta specs, design, and tasks. A repository with its own
   `openspec/` root uses `<repo>/openspec/changes/<change>/` instead.

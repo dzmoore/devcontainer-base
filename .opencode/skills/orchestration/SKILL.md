@@ -134,12 +134,15 @@ Markdown with no scripts.
 
 ## Ledger and artifact paths
 
-- Ledger and per-task artifacts:
-  `<repo>/.superpowers/sdd/<YYYY-MM-DD>-<change-slug>/`
+- Ledger and per-task artifacts: `ledger_root="$(drafting path --ledger)"`,
+  with each change under `$ledger_root/<YYYY-MM-DD>-<change-slug>/`
+  - Resolve the store root before the ledger with
+    `store_root="$(drafting path --store-root)"`; exit 4 stops the flow.
   - The change slug must match `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`.
-    Resolve the ledger root with `readlink -f` and require the
-    resolved path to stay under `<repo>/.superpowers/sdd/` before writing or
-    reading a brief or report.
+  - The ledger directory and each artifact must be a real directory, not a
+    symlink. Resolve the artifact with `readlink -f` and require the resolved
+    path to stay under the resolved ledger root before writing or reading a
+    brief or report.
   - `task-<N>-brief.md` — the brief handed to a worker
   - `task-<N>-report.md` — the worker's report
   - `fix-round-<N>.md` — review findings and the fix round, when needed

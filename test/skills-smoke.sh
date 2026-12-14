@@ -194,7 +194,7 @@ else
   fi
 fi
 
-# 8. The ledger keeps a safe change slug and a root under <repo>/.superpowers/sdd/.
+# 8. The ledger keeps a safe change slug and resolves its root from the store.
 if [ ! -f "$orchestration" ]; then
   bad "orchestration skill exists for the ledger rule"
 else
@@ -202,7 +202,9 @@ else
     '^[a-z0-9][a-z0-9._-]*$' \
     'must not contain `..` or `/`' \
     'readlink -f' \
-    '<repo>/.superpowers/sdd/'; do
+    'drafting path --ledger' \
+    'ledger_root' \
+    '$ledger_root/'; do
     if grep -qF -- "$needle" "$orchestration"; then
       pass "orchestration ledger rule contains: $needle"
     else
