@@ -552,6 +552,18 @@ check('disables the control-plane policy denies' in oc_block
 check('rm -rf' not in oc_block and 'rm -r ' not in oc_block,
       'persisted volume entry warnings must never delete user content')
 
+# Security N1: the warning prints an entry name read from the volume, so the
+# name must be stripped of control characters first. A newline-bearing name
+# must not be able to forge a second log line.
+f3_start = oc_block.find('for entry in "$entry_dir"/*')
+f3_warn = oc_block.find('WARNING: persisted $sub/')
+f3_before_warn = (oc_block[f3_start:f3_warn]
+                  if f3_start != -1 and f3_warn != -1 else '')
+check('name=${name//[[:cntrl:]]/?}' in f3_before_warn,
+      'the persisted-entry warning must strip control characters from the entry name')
+check('WARNING: persisted $sub/$name is not a control-plane link' in oc_block,
+      'the persisted-entry warning must print the sanitized entry name')
+
 # Copy writer agent and vendored writing skills
 opencode_config = repo / 'opencode.jsonc'
 if opencode_config.is_file():

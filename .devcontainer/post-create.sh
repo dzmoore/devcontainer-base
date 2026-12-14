@@ -248,7 +248,9 @@ if [ -d "$OC_SRC" ]; then
           "$OC_SRC"/*) continue ;;
         esac
       fi
-      echo "WARNING: persisted $sub/$(basename "$entry") is not a control-plane link; it was loaded from the opencode-config volume and may shadow or extend the control plane. A shadowing opencode.json disables the control-plane policy denies mcp.use * and plugin.use *; reset with: docker volume rm opencode-config" >&2
+      name=${entry##*/}
+      name=${name//[[:cntrl:]]/?}
+      echo "WARNING: persisted $sub/$name is not a control-plane link; it was loaded from the opencode-config volume and may shadow or extend the control plane. A shadowing opencode.json disables the control-plane policy denies mcp.use * and plugin.use *; reset with: docker volume rm opencode-config" >&2
     done
   done
 fi
