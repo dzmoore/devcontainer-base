@@ -217,16 +217,26 @@ if [ -x "$src" ]; then
   ln -sfn "$src" "$HOME/.local/bin/beads"
 fi
 
-# host-init.sh creates the local drafting fallback as an empty directory. Repair
-# an existing directory to mode 700, but never follow a symlink: chmod would
-# change the target, which may be a user file or a separate store. The repair is
-# best-effort so a host-owned bind mount cannot abort container setup. Do not
-# create .drafting here; host-init.sh and `drafting use-local` own that.
-if [ -L /workspace/.drafting ]; then
+# host-init.sh creates the local drafting fallback as an empty directory. A
+# store-backed drafting config makes the fallback inactive, so nothing is
+# repaired. Otherwise repair an existing directory to mode 700, but never
+# follow a symlink: chmod would change the target, which may be a user file or
+# a separate store. The repair is best-effort so a host-owned bind mount cannot
+# abort container setup, and it skips chmod when the mode is already 700 because
+# a different owner makes even a same-mode chmod fail. Do not create .drafting
+# here; host-init.sh and `drafting use-local` own that.
+if [ -f /workspace/.devcontainer/drafting.json ]; then
+  # Store-backed drafting config: the .drafting fallback is inactive.
+  :
+elif [ -L /workspace/.drafting ]; then
   echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
 elif [ -d /workspace/.drafting ]; then
-  if ! chmod 700 /workspace/.drafting 2>/dev/null; then
-    echo "WARNING: could not set mode 700 on /workspace/.drafting; leaving it unchanged" >&2
+  fallback_mode="$(stat -c '%a' -- /workspace/.drafting 2>/dev/null || true)"
+  if [ "$fallback_mode" != "700" ]; then
+    if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then
+      fallback_owner="$(stat -c '%U:%G' -- /workspace/.drafting 2>/dev/null || true)"
+      echo "WARNING: could not set mode 700 on /workspace/.drafting (mode ${fallback_mode:-unknown}, owner ${fallback_owner:-unknown}); fix with: sudo chown -R \"$(id -un)\" /workspace/.drafting && chmod 700 /workspace/.drafting" >&2
+    fi
   fi
 fi
 

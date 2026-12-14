@@ -1462,8 +1462,17 @@ check('registry.yaml' not in post and 'openspec/stores' not in post,
       'post-create.sh must not create or copy the machine store registry')
 check(re.search(r'(?m)^\s*mkdir[^\n]*/workspace/\.drafting\b', post) is None,
       'post-create.sh must not create /workspace/.drafting')
+store_block = re.search(
+    r'if \[ -f /workspace/\.devcontainer/drafting\.json \]; then\n'
+    r'(?P<store>.*?)'
+    r'\nelif \[ -L /workspace/\.drafting \]; then', post, re.S)
+check(store_block is not None and
+      'chmod' not in store_block.group('store') and
+      'mkdir' not in store_block.group('store') and
+      '>&2' not in store_block.group('store'),
+      'post-create.sh must skip the .drafting repair when a store-backed drafting config exists')
 fallback_block = re.search(
-    r'if \[ -L /workspace/\.drafting \]; then\n'
+    r'(?:if|elif) \[ -L /workspace/\.drafting \]; then\n'
     r'(?P<symlink>.*?)'
     r'\nelif \[ -d /workspace/\.drafting \]; then\n'
     r'(?P<real_dir>.*?)'
@@ -1475,12 +1484,17 @@ if fallback_block is not None:
           'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
     check('chmod' not in fallback_block.group('symlink'),
           'post-create.sh must not chmod a symlinked /workspace/.drafting')
-    check('chmod 700 /workspace/.drafting' in fallback_block.group('real_dir'),
-          'post-create.sh must chmod a real /workspace/.drafting to mode 700')
-    check('if ! chmod 700 /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
+    check("stat -c '%a'" in fallback_block.group('real_dir'),
+          'post-create.sh must read the fallback mode before chmod')
+    check('if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
           'post-create.sh must treat the fallback chmod as best-effort')
-    check('WARNING: could not set mode 700 on /workspace/.drafting' in fallback_block.group('real_dir'),
-          'post-create.sh must warn when the fallback chmod fails')
+    check('!= "700"' in fallback_block.group('real_dir'),
+          'post-create.sh must skip the fallback chmod when the mode is already 700')
+    check('sudo chown -R' in fallback_block.group('real_dir'),
+          'post-create.sh must name the actionable chown fix when the fallback chmod fails')
+    check('${fallback_mode:-unknown}' in fallback_block.group('real_dir') and
+          '${fallback_owner:-unknown}' in fallback_block.group('real_dir'),
+          'post-create.sh must report the observed mode and owner when the fallback chmod fails')
     check('>&2' in fallback_block.group('real_dir'),
           'post-create.sh must warn on stderr when the fallback chmod fails')
 
