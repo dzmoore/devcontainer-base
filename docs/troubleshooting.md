@@ -91,18 +91,40 @@ bash .devcontainer/post-create.sh
 
 It repairs ownership for `developer` and is safe to run repeatedly.
 
+## `host-init.sh` warns about the `.drafting` fallback
+
+`host-init.sh` prints a warning with the path, the observed mode and owner, and the fix when it cannot set mode 700 on `.drafting`. Run the printed command, replacing `<project>` with the directory the warning names:
+
+```bash
+sudo chown -R "$(id -un)" "<project>/.drafting" && chmod 700 "<project>/.drafting"
+```
+
+`host-init.sh` creates the fallback with mode 700 when no store is configured, and repairs an existing directory: it reads the mode first and runs `chmod 700` only when the mode differs. When `.devcontainer/drafting.json` is present, the fallback is inactive; `host-init.sh` prints a note and touches nothing. A symlink or a regular file at `.drafting` is never followed or replaced: `host-init.sh` prints a warning and leaves it alone.
+
 ## `git` fails with `detected dubious ownership` in `/workspace`
 
 Git commands in `/workspace` fail with `fatal: detected dubious ownership in repository at '/workspace'`, while `stat` inside the container can still report the container UID for the same files. On a macOS or Colima host the bind mount carries the host UID, for example 501, and the container user is UID 1000. `devcontainer.json` sets `updateRemoteUserUID`, but the Dev Containers specification applies it on Linux hosts only.
 
-`post-create.sh` calls `.devcontainer/bin/git-safe-directory /workspace`. The helper adds `/workspace` to the `developer` user's global `safe.directory` only when `git -C /workspace rev-parse --git-dir` prints that exact error. Repeated runs leave one entry, existing entries survive, and a failed config write prints a warning without stopping setup. The entry trusts the `/workspace` repository only. It does not cover clones or worktrees under `/workspace/repos`, and it does not change file ownership.
+`post-create.sh` calls `.devcontainer/bin/git-safe-directory --always /workspace`, so the global entry exists before any Git-dependent setup step. The `--always` mode skips the probe and adds the exact `/workspace` path unconditionally. Repeated runs leave one entry, existing entries survive, and a failed config write prints a warning without stopping setup. The entry trusts the `/workspace` repository only. It does not cover clones or worktrees under `/workspace/repos`, and it does not change file ownership.
 
-Run `bash .devcontainer/post-create.sh` in the container to apply the entry, then check it:
+The image also writes the system-level entry in `/etc/gitconfig`, with the same exact value and no wildcard, so root, cron, and `sudo` trust the path before `post-create.sh` runs. Without `--always`, the helper keeps its conditional mode for other callers: it adds the path only when `git -C <path> rev-parse --git-dir` prints the exact `detected dubious ownership` error.
+
+Check both entries inside the container:
 
 ```bash
 git config --global --get-all safe.directory
+git config --system --get-all safe.directory
 git -C /workspace status
 ```
+
+A checkout too old to contain the `--always` call needs the trust before it can pull. Run the one-time bootstrap once, then rebuild so `post-create.sh` applies the entry:
+
+```bash
+git config --global --add safe.directory /workspace
+devcontainer up --workspace-folder . --remove-existing-container
+```
+
+When a global write is not possible, `git -c safe.directory=/workspace -C /workspace pull` applies the trust to one command.
 
 If Git reports the same error in a clone or worktree under `/workspace/repos`, run `.devcontainer/bin/git-safe-directory` with its path, for example `/workspace/repos/<owner>/<repo>`.
 

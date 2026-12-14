@@ -594,6 +594,31 @@ fi
 contains "$testing" 'test/host-init-test.sh' \
   "docs/testing.md names test/host-init-test.sh"
 
+# 7g. Task 8.2: the README documents the persisted settings volume, its reset
+#     path, and the installed Beads version; troubleshooting carries the
+#     one-time git trust bootstrap for a pre-change checkout and the actionable
+#     ownership fix for the `.drafting` fallback.
+for needle in \
+  'opencode-config' \
+  'docker volume rm opencode-config'; do
+  contains "$readme" "$needle" "README.md contains $needle"
+done
+contains "$readme" '1.3.4' "README.md states the image installs bd 1.3.4"
+if [ -f "$troubleshooting" ] &&
+   grep -qF -e 'git config --global --add safe.directory /workspace' \
+     -e 'git -c safe.directory=/workspace -C /workspace pull' \
+     "$troubleshooting"; then
+  pass "docs/troubleshooting.md documents the one-time git trust bootstrap"
+else
+  bad "docs/troubleshooting.md documents the one-time git trust bootstrap (missing the bootstrap command)"
+fi
+if [ -f "$troubleshooting" ] &&
+   grep -F 'sudo chown -R' "$troubleshooting" | grep -qF '.drafting'; then
+  pass "docs/troubleshooting.md gives the actionable .drafting ownership fix"
+else
+  bad "docs/troubleshooting.md gives the actionable .drafting ownership fix (missing 'sudo chown -R ... .drafting')"
+fi
+
 # 8. Every in-page README anchor and every README link to a docs heading
 #    resolves. This covers the top navigation, the moved configuration anchors
 #    (#drafting-repository, #host-mcp-and-agent-overrides, #github-app-tokens),
