@@ -9,9 +9,10 @@ It applies in `/workspace` and in every clone under `/workspace/repos`.
   delegation, approvals, and final report.
 - All other agents are subagents. They receive a complete brief from the
   orchestrator and report back to it.
-- Agent files own model selection. Every control-plane agent uses
-  `opencode-go/deepseek-v4.1-flash`. Change a model by editing the agent file and
-  the matching static expectation in `test/devcontainer-smoke.sh` in the same
+- Agent files own model selection. Every control-plane agent except the
+  orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses
+  `opencode-go/glm-5.3-flash`. Change a model by editing the agent file and the
+  matching static expectation in `test/devcontainer-smoke.sh` in the same
   change.
 - Do not push, merge, publish, or run a destructive operation without explicit
   user approval.

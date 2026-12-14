@@ -1681,9 +1681,10 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-model = 'opencode-go/deepseek-v4.1-flash'
 agents = ['orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
           'task-enumerator', 'implementer', 'validator', 'security-reviewer']
+agent_models = {name: 'opencode-go/deepseek-v4.1-flash' for name in agents}
+agent_models['orchestrator'] = 'opencode-go/glm-5.3-flash'
 read_only = ('design', 'rubber-duck', 'task-enumerator', 'validator',
              'security-reviewer')
 workers = agents[1:]
@@ -1742,8 +1743,8 @@ for name in agents:
         continue
     frontmatters[name] = fm
     check(scalar(fm, 'mode') is not None, f'agent {name} missing mode')
-    check(scalar(fm, 'model') == model,
-          f'agent {name} model must be {model}')
+    check(scalar(fm, 'model') == agent_models[name],
+          f'agent {name} model must be {agent_models[name]}')
     expected_mode = 'primary' if name == 'orchestrator' else 'subagent'
     check(scalar(fm, 'mode') == expected_mode,
           f'agent {name} must be mode: {expected_mode}')
@@ -1877,6 +1878,12 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
               'reviewing-technical-prose', 'writing-clearly-and-concisely',
               'writing-commits-and-pull-requests', 'writing-readmes'):
     check(skill in found_skills, f'writing skill {skill} missing')
+
+agents_doc = ' '.join((repo / '.opencode' / 'AGENTS.md').read_text().split())
+check('Every control-plane agent except the orchestrator uses '
+      '`opencode-go/deepseek-v4.1-flash`; the orchestrator uses '
+      '`opencode-go/glm-5.3-flash`.' in agents_doc,
+      'AGENTS.md must document the per-agent model split')
 
 if errors:
     for error in errors:
@@ -2171,11 +2178,13 @@ assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
+runtime_models = {'orchestrator': 'glm-5.3-flash'}
 for name in expected:
     resolved = agents[name]['model']
     assert resolved.get('providerID') == 'opencode-go', name
     # OpenCode 2.3.0 reports the model id under 'id'; older shapes used 'model'.
-    assert resolved.get('id', resolved.get('model')) == 'deepseek-v4.1-flash', name
+    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
+    assert resolved.get('id', resolved.get('model')) == expected_id, name
 print('PASS: control-plane agents')
 PY
 then
@@ -2279,10 +2288,12 @@ assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
+runtime_models = {'orchestrator': 'glm-5.3-flash'}
 for name in expected:
     model = agents[name]['model']
     assert model.get('providerID') == 'opencode-go', name
-    assert model.get('id', model.get('model')) == 'deepseek-v4.1-flash', name
+    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
+    assert model.get('id', model.get('model')) == expected_id, name
 PY
       then
         pass "clone inheritance: agents, modes, and models"

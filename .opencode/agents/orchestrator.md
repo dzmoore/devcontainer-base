@@ -1,7 +1,7 @@
 ---
 description: Primary orchestrator that owns the request, plan, ledger, delegation, approvals, and final report. Delegates research, design, critique, task enumeration, implementation, validation, security review, and documentation to named specialist subagents.
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/glm-5.3-flash
 permissions:
   - action: edit
     resource: "*"
