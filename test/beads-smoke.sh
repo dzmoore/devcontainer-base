@@ -4820,11 +4820,240 @@ case_issue_create() {
   fi
 }
 
+# `beads issue` mutation and dependency verbs (task 6.2): update, close, and dep
+# map to bd's top-level verbs, require one or more non-empty non-flag ids, read
+# bodies from stdin only, reject redirect and unknown flags with exit 2 before
+# any bd call, and relay output through the redactor.
+case_issue_mutate() {
+  new_isolated_root
+  make_base_fixture
+  make_store_fixture
+  make_fake_bin
+
+  local source="$REPO/.devcontainer/bin/beads"
+  local helper="$BASE/.devcontainer/bin/beads"
+  if [ ! -f "$source" ]; then
+    bad "issue-mutate: .devcontainer/bin/beads exists"
+    return 0
+  fi
+  cp -- "$source" "$helper"
+  chmod 700 "$helper"
+  pass "issue-mutate: .devcontainer/bin/beads exists"
+
+  local out_file="$ROOT/issue-mutate.out" err_file="$ROOT/issue-mutate.err"
+  local out="" err="" status=0 issue_input=/dev/null
+  run_issue() {
+    : >"$out_file"
+    : >"$err_file"
+    if (cd "$BASE" && "$@") <"$issue_input" >"$out_file" 2>"$err_file"; then
+      status=0
+    else
+      status=$?
+    fi
+    out="$(cat "$out_file")"
+    err="$(cat "$err_file")"
+  }
+
+  # The usage lists the mutation and dependency verbs.
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" --help
+  if [ "$status" -eq 0 ]; then
+    pass "issue-mutate: --help exits 0"
+  else
+    bad "issue-mutate: --help exits 0 (got $status)"
+  fi
+  local usage_verb
+  for usage_verb in 'issue update' 'issue close' 'issue dep'; do
+    if printf '%s\n' "$out" |
+      grep -qE "^[[:space:]]*beads $usage_verb([[:space:]]|$)"; then
+      pass "issue-mutate: --help lists $usage_verb"
+    else
+      bad "issue-mutate: --help lists $usage_verb (got '$out')"
+    fi
+  done
+
+  # update: one or more ids; the body arrives on stdin only; --append-notes and
+  # repeated --add-label map in a fixed order after the ids.
+  local body='mutation body for bd-6.2 via stdin'
+  printf '%s' "$body" >"$ROOT/issue-mutate-body"
+  issue_input="$ROOT/issue-mutate-body"
+  : >"$FAKE_BD_LOG"
+  rm -f -- "$FAKE_BD_STDIN"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue update bd-1 bd-2 \
+    --body-file - --append-notes follow-up --add-label area:one \
+    --add-label area:two
+  if [ "$status" -eq 0 ]; then
+    pass "issue-mutate: update exits 0"
+  else
+    bad "issue-mutate: update exits 0 (got $status: $err)"
+  fi
+  local expected_update='argv: update bd-1 bd-2 --body-file - --append-notes follow-up --add-label area:one --add-label area:two'
+  if grep -qxF "$expected_update" "$FAKE_BD_LOG"; then
+    pass "issue-mutate: update maps ids, body, notes, and labels"
+  else
+    bad "issue-mutate: update maps ids, body, notes, and labels (got '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ -f "$FAKE_BD_STDIN" ] && [ "$(cat "$FAKE_BD_STDIN")" = "$body" ]; then
+    pass "issue-mutate: update delivers the body on stdin"
+  else
+    bad "issue-mutate: update delivers the body on stdin (got '$(cat "$FAKE_BD_STDIN" 2>/dev/null)')"
+  fi
+  if ! grep '^argv:' "$FAKE_BD_LOG" | grep -qF -- "$body"; then
+    pass "issue-mutate: update never puts the body on argv"
+  else
+    bad "issue-mutate: update never puts the body on argv"
+  fi
+  if [ "$(bd_cwd_for 'update bd-1 bd-2 --body-file - --append-notes follow-up --add-label area:one --add-label area:two')" = "cwd: $STORE" ]; then
+    pass "issue-mutate: update runs at the store root"
+  else
+    bad "issue-mutate: update runs at the store root (got '$(bd_cwd_for 'update bd-1 bd-2 --body-file - --append-notes follow-up --add-label area:one --add-label area:two')')"
+  fi
+  issue_input=/dev/null
+
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue update bd-3 \
+    --add-label triage
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: update bd-3 --add-label triage' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: update without a body maps the id and label"
+  else
+    bad "issue-mutate: update without a body maps the id and label (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+
+  # close: one or more ids and repeated --reason values.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue close bd-1 bd-2 \
+    --reason done --reason superseded
+  if [ "$status" -eq 0 ]; then
+    pass "issue-mutate: close exits 0"
+  else
+    bad "issue-mutate: close exits 0 (got $status: $err)"
+  fi
+  if grep -qxF 'argv: close bd-1 bd-2 --reason done --reason superseded' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: close maps the ids and repeated reasons"
+  else
+    bad "issue-mutate: close maps the ids and repeated reasons (got '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ "$(bd_cwd_for 'close bd-1 bd-2 --reason done --reason superseded')" = "cwd: $STORE" ]; then
+    pass "issue-mutate: close runs at the store root"
+  else
+    bad "issue-mutate: close runs at the store root (got '$(bd_cwd_for 'close bd-1 bd-2 --reason done --reason superseded')')"
+  fi
+
+  # dep: add and remove take a child and a parent; list and tree take one id.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue dep add bd-1 bd-2
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: dep add bd-1 bd-2' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: dep add maps the child and parent"
+  else
+    bad "issue-mutate: dep add maps the child and parent (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue dep remove bd-1 bd-2
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: dep remove bd-1 bd-2' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: dep remove maps the child and parent"
+  else
+    bad "issue-mutate: dep remove maps the child and parent (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue dep list bd-1
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: dep list bd-1' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: dep list maps the id"
+  else
+    bad "issue-mutate: dep list maps the id (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" "$helper" issue dep tree bd-1
+  if [ "$status" -eq 0 ] && grep -qxF 'argv: dep tree bd-1' "$FAKE_BD_LOG"; then
+    pass "issue-mutate: dep tree maps the id"
+  else
+    bad "issue-mutate: dep tree maps the id (got $status, '$(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' ')')"
+  fi
+  if [ "$(bd_cwd_for 'dep tree bd-1')" = "cwd: $STORE" ]; then
+    pass "issue-mutate: dep runs at the store root"
+  else
+    bad "issue-mutate: dep runs at the store root (got '$(bd_cwd_for 'dep tree bd-1')')"
+  fi
+
+  # Rejection matrix: missing, empty, and leading-dash ids; bad dep arity;
+  # redirect and unknown flags; a body path. Every one exits 2 with no bd argv.
+  assert_usage_error() {
+    local label="$1"
+    shift
+    : >"$FAKE_BD_LOG"
+    run_issue env PATH="$FAKE_BIN:$PATH" "$helper" "$@"
+    if [ "$status" -eq 2 ]; then
+      pass "issue-mutate: $label exits 2"
+    else
+      bad "issue-mutate: $label exits 2 (got $status: $err)"
+    fi
+    if ! grep -q '^argv:' "$FAKE_BD_LOG"; then
+      pass "issue-mutate: $label runs no bd command"
+    else
+      bad "issue-mutate: $label runs no bd command ($(grep '^argv:' "$FAKE_BD_LOG" | tr '\n' ' '))"
+    fi
+  }
+  assert_usage_error 'update with no ids' issue update
+  assert_usage_error 'update with an empty id' issue update ''
+  assert_usage_error 'update with a leading-dash id' issue update -x
+  assert_usage_error 'update with a body path' issue update bd-1 --body-file body.txt
+  assert_usage_error 'update with an unknown flag' issue update bd-1 --bogus
+  assert_usage_error 'update with a missing append-notes value' issue update bd-1 --append-notes
+  assert_usage_error 'update with a missing add-label value' issue update bd-1 --add-label
+  assert_usage_error 'close with no ids' issue close
+  assert_usage_error 'close with an empty id' issue close ''
+  assert_usage_error 'close with a leading-dash id' issue close -x
+  assert_usage_error 'close with a missing reason value' issue close bd-1 --reason
+  assert_usage_error 'close with an unknown flag' issue close bd-1 --bogus
+  assert_usage_error 'dep add with one id' issue dep add bd-1
+  assert_usage_error 'dep add with three ids' issue dep add bd-1 bd-2 bd-3
+  assert_usage_error 'dep add with an empty id' issue dep add '' bd-2
+  assert_usage_error 'dep remove with one id' issue dep remove bd-1
+  assert_usage_error 'dep list with no id' issue dep list
+  assert_usage_error 'dep list with a leading-dash id' issue dep list -x
+  assert_usage_error 'dep tree with two ids' issue dep tree bd-1 bd-2
+  assert_usage_error 'dep with no subcommand' issue dep
+  assert_usage_error 'dep with an unknown subcommand' issue dep frobnicate
+  assert_usage_error 'dep with an unknown flag' issue dep list bd-1 --bogus
+
+  # Redirect flags are refused in both forms for every mutated verb.
+  local verb
+  for verb in update close; do
+    assert_usage_error "$verb --db (space form)" issue "$verb" bd-1 --db ledger.db
+    assert_usage_error "$verb --db= (equals form)" issue "$verb" bd-1 --db=ledger.db
+    assert_usage_error "$verb --config (space form)" issue "$verb" bd-1 --config cfg.yaml
+    assert_usage_error "$verb --config= (equals form)" issue "$verb" bd-1 --config=cfg.yaml
+    assert_usage_error "$verb --remote (space form)" issue "$verb" bd-1 --remote upstream
+    assert_usage_error "$verb --remote= (equals form)" issue "$verb" bd-1 --remote=upstream
+  done
+  assert_usage_error 'dep --db (space form)' issue dep list bd-1 --db ledger.db
+  assert_usage_error 'dep --db= (equals form)' issue dep list bd-1 --db=ledger.db
+  assert_usage_error 'dep --config (space form)' issue dep add bd-1 bd-2 --config cfg.yaml
+  assert_usage_error 'dep --config= (equals form)' issue dep add bd-1 bd-2 --config=cfg.yaml
+  assert_usage_error 'dep --remote (space form)' issue dep remove bd-1 bd-2 --remote upstream
+  assert_usage_error 'dep --remote= (equals form)' issue dep remove bd-1 bd-2 --remote=upstream
+
+  # A nonzero bd exit becomes helper exit 1 with its stderr still redacted.
+  : >"$FAKE_BD_LOG"
+  run_issue env PATH="$FAKE_BIN:$PATH" FAKE_BD_CLOSE_STATUS=1 \
+    FAKE_BD_CLOSE_ERR='close failed: token=fail-secret-close' \
+    "$helper" issue close bd-1 --reason done
+  if [ "$status" -eq 1 ]; then
+    pass "issue-mutate: a bd failure becomes exit 1"
+  else
+    bad "issue-mutate: a bd failure becomes exit 1 (got $status)"
+  fi
+  if ! grep -qF -- 'fail-secret-close' "$out_file" "$err_file" &&
+    grep -qF -- '[REDACTED]' "$err_file"; then
+    pass "issue-mutate: a bd failure stderr is redacted"
+  else
+    bad "issue-mutate: a bd failure stderr is redacted (got '$err')"
+  fi
+}
+
 # With no arguments run every authored case; named arguments select cases.
 if [ "$#" -eq 0 ]; then
   set -- harness helper version-gate store-resolve no-base-data provenance status ready \
     init init-commit init-failures sync sync-refusals bootstrap doctor safe-inputs \
-    static-privacy issue-create
+    static-privacy issue-create issue-mutate
 fi
 
 for requested in "$@"; do
@@ -4847,8 +5076,9 @@ for requested in "$@"; do
     safe-inputs) case_safe_inputs ;;
     static-privacy) case_static_privacy ;;
     issue-create) case_issue_create ;;
+    issue-mutate) case_issue_mutate ;;
     *)
-      printf 'usage: %s [harness|helper|version-gate|store-resolve|no-base-data|provenance|status|ready|init|init-commit|init-failures|sync|sync-refusals|bootstrap|doctor|safe-inputs|static-privacy|issue-create]\n' "${0##*/}" >&2
+      printf 'usage: %s [harness|helper|version-gate|store-resolve|no-base-data|provenance|status|ready|init|init-commit|init-failures|sync|sync-refusals|bootstrap|doctor|safe-inputs|static-privacy|issue-create|issue-mutate]\n' "${0##*/}" >&2
       bad "unknown case '$requested'"
       exit 2
       ;;
