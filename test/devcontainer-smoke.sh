@@ -1135,6 +1135,22 @@ if recreate_body:
     check('run_smoke' in recreate_body,
           'run_recreate must run the runtime smoke after the recreate')
 
+# M1: a fresh settings volume starts empty and is owned by the runtime user, so
+# a persisted config cannot mask a broken first create. Assert before run_smoke.
+fresh_start = smoke_text.find('\nrun_fresh() {')
+fresh_end = smoke_text.find('\n}\n\nrun_tz() {', fresh_start)
+fresh_body = (smoke_text[fresh_start:fresh_end]
+              if fresh_start != -1 and fresh_end != -1 else '')
+check(fresh_body != '', 'run_fresh function missing')
+if fresh_body:
+    cli_assert = 'test ! -e "$HOME/.config/opencode/cli.json"'
+    check(cli_assert in fresh_body,
+          'run_fresh must assert a fresh settings volume starts empty')
+    check("stat -c '%U'" in fresh_body and '= developer' in fresh_body,
+          'run_fresh must assert the settings directory is owned by developer')
+    check(fresh_body.find(cli_assert) < fresh_body.find('run_smoke'),
+          'run_fresh must assert the fresh volume before run_smoke')
+
 dockerfile = dockerfile_path.read_text()
 check(re.search(r'useradd\b[^\n]*--shell\s+/bin/bash', dockerfile) is not None,
       'Dockerfile useradd must set --shell /bin/bash')
@@ -2757,6 +2773,27 @@ run_fresh() {
   fi
   rm -f "$COPY/.dc-smoke-container-id"
   run_up
+  cid="$(container_id)"
+  say "T6 fresh-volume assertions"
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+set -uo pipefail
+fail=0
+pass() { printf 'PASS %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+if test ! -e "$HOME/.config/opencode/cli.json"; then
+  pass "fresh: settings volume starts empty"
+else
+  bad "fresh: cli.json exists in a fresh settings volume"
+fi
+owner="$(stat -c '%U' "$HOME/.config/opencode" 2>/dev/null || true)"
+if [ "$owner" = developer ]; then
+  pass "fresh: settings directory owned by developer"
+else
+  bad "fresh: settings directory owner is '${owner:-missing}'"
+fi
+if [ "$fail" -ne 0 ]; then echo "FRESH FAILED"; exit 1; fi
+echo "FRESH PASSED"
+EOS
   run_smoke
 }
 
