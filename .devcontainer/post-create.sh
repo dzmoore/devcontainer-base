@@ -87,6 +87,20 @@ done
 # the per-user nvm tree that a narrower home chown can miss after a UID remap.
 sudo chown -R --no-dereference "$DEV_USER:$DEV_USER" "$HOME/.nvm" "$HOME/.local" "$HOME/.config" "$HOME/.kube"
 
+# --- git safe.directory ---
+# updateRemoteUserUID only runs on Linux hosts, so a macOS/Colima bind mount can
+# look owned by the host UID (for example 501) instead of the container user
+# (1000). Git then refuses commands with "detected dubious ownership". Trust the
+# exact /workspace path unconditionally, before any git-dependent setup step, so
+# even a checkout too old to contain this fix can be pulled. This is a
+# best-effort compatibility fallback, not an ownership fix; the image also writes
+# the system-level entry. Without --always the helper keeps its conditional probe
+# for other callers.
+git_safe_directory="/workspace/.devcontainer/bin/git-safe-directory"
+if [ -x "$git_safe_directory" ]; then
+  "$git_safe_directory" --always /workspace
+fi
+
 # --- multi-repo workspace ---
 # Clones live in the bind-mounted workspace so they persist without a named
 # volume. /worktrees is a compatibility symlink.
@@ -114,18 +128,6 @@ else
   sudo -n ln -s /workspace/repos /worktrees
 fi
 
-# --- git safe.directory ---
-# updateRemoteUserUID only runs on Linux hosts, so a macOS/Colima bind mount can
-# look owned by the host UID (for example 501) instead of the container user
-# (1000). Git then refuses commands with "detected dubious ownership". Add only
-# /workspace to the developer's global safe.directory, and only when Git reports
-# that exact error. This is a best-effort compatibility fallback, not an
-# ownership fix.
-git_safe_directory="/workspace/.devcontainer/bin/git-safe-directory"
-if [ -x "$git_safe_directory" ]; then
-  "$git_safe_directory" /workspace
-fi
-
 # --- opencode host secrets ---
 # The host overlay references secrets as {file:/etc/opencode/...}. Validate
 # those references before OpenCode starts; never print the file contents.
@@ -150,34 +152,106 @@ done < <(
 )
 
 # --- opencode control plane ---
+# ~/.config/opencode is a named volume. Re-point the control-plane symlinks on
+# every create, but never overwrite a regular file or directory a user left in
+# the persisted volume; warn with the reset path instead.
 OC_SRC="/workspace/.opencode"
 if [ -d "$OC_SRC" ]; then
-  mkdir -p "$HOME/.config/opencode/agents" "$HOME/.config/opencode/skills"
+  # Security F2: guard the persisted mount points before mkdir -p. A planted
+  # symlink at agents/ or skills/ must never be followed (it would redirect the
+  # links outside the volume or onto their own source), and a regular file must
+  # not abort setup under set -e. Warn with the reset path and skip that
+  # directory's installs instead.
+  agents_mount_ok=1
+  if [ -L "$HOME/.config/opencode/agents" ]; then
+    echo "WARNING: ~/.config/opencode/agents is a symlink; refusing to follow it. Reset with: docker volume rm opencode-config" >&2
+    agents_mount_ok=0
+  elif [ -e "$HOME/.config/opencode/agents" ] && [ ! -d "$HOME/.config/opencode/agents" ]; then
+    echo "WARNING: ~/.config/opencode/agents exists and is not a directory; leaving it untouched. Reset with: docker volume rm opencode-config" >&2
+    agents_mount_ok=0
+  fi
+  skills_mount_ok=1
+  if [ -L "$HOME/.config/opencode/skills" ]; then
+    echo "WARNING: ~/.config/opencode/skills is a symlink; refusing to follow it. Reset with: docker volume rm opencode-config" >&2
+    skills_mount_ok=0
+  elif [ -e "$HOME/.config/opencode/skills" ] && [ ! -d "$HOME/.config/opencode/skills" ]; then
+    echo "WARNING: ~/.config/opencode/skills exists and is not a directory; leaving it untouched. Reset with: docker volume rm opencode-config" >&2
+    skills_mount_ok=0
+  fi
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    mkdir -p "$HOME/.config/opencode/agents"
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    mkdir -p "$HOME/.config/opencode/skills"
+  fi
   if [ ! -e "$HOME/.config/opencode/opencode.json" ] || [ -L "$HOME/.config/opencode/opencode.json" ]; then
     ln -sfn "$OC_SRC/opencode.global.json" "$HOME/.config/opencode/opencode.json"
+  else
+    echo "WARNING: ~/.config/opencode/opencode.json shadows the control-plane config; reset with: docker volume rm opencode-config" >&2
   fi
-  for src in "$OC_SRC"/agents/*.md; do
-    [ -e "$src" ] || continue
-    dest="$HOME/.config/opencode/agents/$(basename "$src")"
-    if [ ! -e "$dest" ] || [ -L "$dest" ]; then
-      ln -sfn "$src" "$dest"
-    fi
-  done
-  for src in "$OC_SRC"/skills/*; do
-    [ -d "$src" ] || continue
-    dest="$HOME/.config/opencode/skills/$(basename "$src")"
-    if [ ! -e "$dest" ] || [ -L "$dest" ]; then
-      ln -sfn "$src" "$dest"
-    fi
-  done
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    for src in "$OC_SRC"/agents/*.md; do
+      [ -e "$src" ] || continue
+      dest="$HOME/.config/opencode/agents/$(basename "$src")"
+      if [ ! -e "$dest" ] || [ -L "$dest" ]; then
+        ln -sfn "$src" "$dest"
+      else
+        echo "WARNING: persisted agents/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
+      fi
+    done
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    for src in "$OC_SRC"/skills/*; do
+      [ -d "$src" ] || continue
+      dest="$HOME/.config/opencode/skills/$(basename "$src")"
+      if [ ! -e "$dest" ] || [ -L "$dest" ]; then
+        ln -sfn "$src" "$dest"
+      else
+        echo "WARNING: persisted skills/$(basename "$src") shadows the control-plane source; reset with: docker volume rm opencode-config" >&2
+      fi
+    done
+  fi
   # Remove stale links that point into the control plane but whose source is gone.
-  for link in "$HOME/.config/opencode/agents"/* "$HOME/.config/opencode/skills"/*; do
-    [ -L "$link" ] || continue
-    case "$(readlink "$link")" in
-      "$OC_SRC"/*)
-        [ -e "$link" ] || rm -f "$link"
-        ;;
-    esac
+  if [ "$agents_mount_ok" -eq 1 ]; then
+    for link in "$HOME/.config/opencode/agents"/*; do
+      [ -L "$link" ] || continue
+      case "$(readlink "$link")" in
+        "$OC_SRC"/*)
+          [ -e "$link" ] || rm -f "$link"
+          ;;
+      esac
+    done
+  fi
+  if [ "$skills_mount_ok" -eq 1 ]; then
+    for link in "$HOME/.config/opencode/skills"/*; do
+      [ -L "$link" ] || continue
+      case "$(readlink "$link")" in
+        "$OC_SRC"/*)
+          [ -e "$link" ] || rm -f "$link"
+          ;;
+      esac
+    done
+  fi
+  # Security F3: enumerate the persisted volume entries the control plane does
+  # not own. They are loaded from the volume and can shadow or extend the
+  # control plane; a shadowing opencode.json disables the global policy denies.
+  # Warn only: never delete user content.
+  for sub in agents skills; do
+    entry_dir="$HOME/.config/opencode/$sub"
+    [ -d "$entry_dir" ] && [ ! -L "$entry_dir" ] || continue
+    for entry in "$entry_dir"/*; do
+      if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+        continue
+      fi
+      if [ -L "$entry" ]; then
+        case "$(readlink "$entry")" in
+          "$OC_SRC"/*) continue ;;
+        esac
+      fi
+      name=${entry##*/}
+      name=${name//[[:cntrl:]]/?}
+      echo "WARNING: persisted $sub/$name is not a control-plane link; it was loaded from the opencode-config volume and may shadow or extend the control plane. A shadowing opencode.json disables the control-plane policy denies mcp.use * and plugin.use *; reset with: docker volume rm opencode-config" >&2
+    done
   done
 fi
 
@@ -206,16 +280,31 @@ if [ -x "$src" ]; then
   ln -sfn "$src" "$HOME/.local/bin/beads"
 fi
 
-# host-init.sh creates the local drafting fallback as an empty directory. Repair
-# an existing directory to mode 700, but never follow a symlink: chmod would
-# change the target, which may be a user file or a separate store. The repair is
-# best-effort so a host-owned bind mount cannot abort container setup. Do not
-# create .drafting here; host-init.sh and `drafting use-local` own that.
+# host-init.sh creates the local drafting fallback as an empty directory. Never
+# follow a symlink or replace a non-directory entry: either would change
+# something outside the project or destroy user data. The symlink and
+# non-directory guards run first in every mode, so a store-backed checkout with
+# such an entry gets both the guard warning and the store-backed skip. A
+# store-backed drafting config makes the fallback inactive, so the store guard
+# precedes the repair. Otherwise repair an existing directory to mode 700. The
+# repair is best-effort so a host-owned bind mount cannot abort container setup,
+# and it skips chmod when the mode is already 700 because a different owner
+# makes even a same-mode chmod fail. Do not create .drafting here; host-init.sh
+# and `drafting use-local` own that.
 if [ -L /workspace/.drafting ]; then
   echo "WARNING: /workspace/.drafting is a symlink; leaving it and its target untouched" >&2
+elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then
+  echo "WARNING: /workspace/.drafting exists and is not a directory; leaving it untouched" >&2
+elif [ -f /workspace/.devcontainer/drafting.json ]; then
+  # Store-backed drafting config: the .drafting fallback is inactive.
+  :
 elif [ -d /workspace/.drafting ]; then
-  if ! chmod 700 /workspace/.drafting 2>/dev/null; then
-    echo "WARNING: could not set mode 700 on /workspace/.drafting; leaving it unchanged" >&2
+  fallback_mode="$(stat -c '%a' -- /workspace/.drafting 2>/dev/null || true)"
+  if [ "$fallback_mode" != "700" ]; then
+    if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then
+      fallback_owner="$(stat -c '%U:%G' -- /workspace/.drafting 2>/dev/null || true)"
+      echo "WARNING: could not set mode 700 on /workspace/.drafting (mode ${fallback_mode:-unknown}, owner ${fallback_owner:-unknown}); fix with: sudo chown -R \"$(id -un)\" /workspace/.drafting && chmod 700 /workspace/.drafting" >&2
+    fi
   fi
 fi
 

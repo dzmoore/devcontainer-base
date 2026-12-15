@@ -1,6 +1,6 @@
 # Configuration
 
-This document is the reference for the configuration in `devcontainer-base`: tool versions, timezone, project-local paths, the drafting store, the Beads ledger, host MCP overrides, GitHub App tokens, and the research and copy-writer subagents. The [README](../README.md) covers the quick start and how to use the base in a project. Every value here matches the current files, and each section names the owning file or test; where a static test pins the value, the section names the test to update in the same change.
+This document is the reference for the configuration in `devcontainer-base`: tool versions, timezone, project-local paths, persisted OpenCode settings, the drafting store, the Beads ledger, host MCP overrides, GitHub App tokens, and the research and copy-writer subagents. The [README](../README.md) covers the quick start and how to use the base in a project. Every value here matches the current files, and each section names the owning file or test; where a static test pins the value, the section names the test to update in the same change.
 
 ## Change tool versions
 
@@ -75,6 +75,26 @@ Change the `containerEnv` and `remoteEnv` values in `devcontainer.json` if your 
 > [!WARNING]
 > Kubeconfig files usually contain credentials. Do not commit `.kube/config` unless it is safe to share.
 
+## Persisted OpenCode settings
+
+`~/.config/opencode` is the `opencode-config` named volume. It keeps the OpenCode CLI and TUI settings in `cli.json`: the theme, the session sidebar state, and the open tabs. The settings survive a container rebuild because the volume outlives the container.
+
+The volume is not seeded. A fresh volume starts empty, so the first launch has no saved settings. `post-create.sh` re-points the control-plane symlinks into the volume on every create: `opencode.json` links to `.opencode/opencode.global.json`, and each entry in `agents/` and `skills/` links to its source in `.opencode/`. It never overwrites a regular file or directory that a user left in the volume.
+
+When a persisted file shadows a control-plane source, `post-create.sh` leaves the file in place and prints a warning with the reset path:
+
+```text
+WARNING: ~/.config/opencode/opencode.json shadows the control-plane config; reset with: docker volume rm opencode-config
+```
+
+To discard the persisted settings and let `post-create.sh` rebuild the links, remove the container that mounts the volume, remove the volume, and recreate the container. Stopping the container is not enough: Docker refuses to remove a volume that a stopped container still references.
+
+```bash
+docker rm -f $(docker ps -aq --filter volume=opencode-config) 2>/dev/null || true
+docker volume rm opencode-config
+devcontainer up --workspace-folder . --remove-existing-container
+```
+
 ## Drafting repository
 
 A drafting repository holds docs, specs, changes, issues, and ledger evidence for work that stays private. `.devcontainer/bin/drafting` resolves the source, reports the OpenSpec store that holds the drafts, and creates or repairs the local fallback. Its six commands are `init`, `use-local`, `status`, `path`, `ensure`, and `check`.
@@ -111,13 +131,13 @@ The store lifecycle commands are `openspec store setup <id> --path <path> --no-i
 
 `drafting init --local <path>` takes an absolute existing directory that is not a symlink. Add `--store-path <rel>` to select the store root under that directory, and `--init-store` to create a missing store root. With the default `.` `store_path` it runs `openspec init --tools none`; with a nested `store_path` it runs `openspec store setup <id> --path <store root> --no-init-git`. The mode is labelled local-only, never private. `drafting use-local` creates `.drafting/` at the project root: mode 700, ignored by Git, and labelled local-only, unbacked, and unsynced.
 
-When no source is configured, the helper uses `<project>/.drafting`. The helper derives the project root from its own resolved path, not the current directory, so `.drafting/` stays at the root of the checkout that owns the helper. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
+When no source is configured, the helper uses `<project>/.drafting`. The helper derives the project root from its own resolved path, not the current directory, so `.drafting/` stays at the root of the checkout that owns the helper. `host-init.sh` creates the empty fallback directory with mode 700 and adds `.drafting/`, `.devcontainer/drafting.json`, and `.devcontainer/.drafting.lock` to the Git ignore rules. When `.devcontainer/drafting.json` is present, the fallback is inactive: `host-init.sh` prints a note and leaves `.drafting` untouched. `drafting use-local` and `drafting ensure` materialize the store; `drafting path` only reports it. The fallback is local-only, unbacked, and unsynced. `drafting path`, `drafting status`, `drafting use-local`, and `drafting ensure` write that warning to stderr; `drafting check` reports it as a `WARN` line.
 
 `references: [<id>]` in the store's `openspec/config.yaml` is optional and read-only. It is a convenience for reading a store, not a requirement.
 
 Stores are beta in OpenSpec 2.1.1, the version the base pins. The helper fails closed when `openspec` is missing or older than 2.1.1, or when the CLI lacks `openspec store list --json` and `openspec store doctor --json`.
 
-The Beads ledger runs through `.devcontainer/bin/beads`; the base itself still carries no `bd` binary, no `.beads/` directory, and no Dolt configuration. See [Beads ledger](#beads-ledger).
+The Beads ledger runs through `.devcontainer/bin/beads`. The image installs the pinned `bd` 1.3.4 binary; the helper runs it against the resolved drafting store, so the base checkout keeps no `.beads/` directory and no Dolt configuration. See [Beads ledger](#beads-ledger).
 
 Public files carry no private repository name, token, or credential-bearing URL. Use `<owner>/<name>` placeholders in examples.
 
@@ -133,6 +153,9 @@ Public files carry no private repository name, token, or credential-bearing URL.
 | `beads sync` | Push the Dolt ledger to the store origin |
 | `beads bootstrap` | Restore the ledger in a fresh clone of the store |
 | `beads doctor [--strict]` | Print `OK`, `WARN`, and `FAIL` lines for the version, store registration and health, tracked set, ignored database, hooks, and store ID; `--strict` turns a warning into exit 1 |
+| `beads issue <verb>` | Read and write issues in the store: `create`, `list`, `show`, `update`, `close`, and `dep` |
+
+`beads issue <create|list|show|update|close|dep>` forwards only a fixed set of flags. Issue bodies always travel on stdin through `--body-file -`, so a long body never lands on argv. Short texts, such as `--reason` and `--append-notes`, ride on argv because `bd` has no stdin form for them; `--append-notes` is single-valued, so the last value wins. The helper rejects `--db`, `--config`, and `--remote`, because the store is fixed by the sibling `drafting` helper.
 
 The helper resolves the store with the checkout's own `drafting` helper, not the `drafting` found on `PATH`, and runs every `bd` command with the store root as the working directory. It accepts no path option. The store must be a separate Git worktree, not the base repository's worktree; the workspace clones under `repos/` qualify. If the store has an origin, it must differ from this repository's origin. The origin comparison covers the fetch and push URLs and normalizes ssh, https, scp, and local-path forms. A repository under the base checkout is refused unless it sits under the `repos/` workspace clone root. A store in the base repository's worktree, a store that shares the base origin, and the `.drafting` fallback all exit 3 before any `bd` store command. A Dolt push from any of them would publish the ledger to the public base remote.
 
@@ -146,7 +169,7 @@ The helper resolves the store with the checkout's own `drafting` helper, not the
 
 `beads doctor` exits 4 when no store resolves, reports an uninitialized ledger as `WARN`, and prints the store ID with a relative or redacted path instead of the absolute private path.
 
-The helper requires `bd` in the range `>=1.3.4,<2.0`, parsed from the first `bd version` line, and never installs or upgrades it. Install bd yourself; a missing or out-of-range binary exits 1 with the required range.
+The image installs `bd` 1.3.4 from the pinned release after a SHA-256 check. The helper requires `bd` in the range `>=1.3.4,<2.0`, parsed from the first `bd version` line, and never installs or upgrades it; a missing or out-of-range binary exits 1 with the required range.
 
 `test/beads-smoke.sh` exercises the helper against a fake `bd`, which proves the helper contract only. The real-`bd` pilot (init, a blocked issue under `beads ready`, and sync plus bootstrap in a fresh clone) is a separate manual gate recorded in `tasks.md` under the store's change folder.
 
@@ -162,12 +185,7 @@ openspec config set telemetry.enabled false
 
 ## Change an agent model
 
-Every agent file in `.opencode/agents/` has its own `model:` line. All nine
-agents use `opencode-go/deepseek-v4.1-flash`. To change one agent's model, edit
-its `model:` line and the matching static expectation in
-`test/devcontainer-smoke.sh` in the same change. The static suite checks the
-exact string for every agent, so a model edit without the test edit fails
-`static`.
+Every agent file in `.opencode/agents/` has its own `model:` line. Every control-plane agent except the orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses `opencode-go/glm-5.3-flash`. The top-level `model` in `.opencode/opencode.global.json` stays `opencode-go/deepseek-v4.1-flash` as the default. To change one agent's model, edit its `model:` line and the matching static expectation in `test/devcontainer-smoke.sh` in the same change. The static suite checks the exact string for every agent, so a model edit without the test edit fails `static`.
 
 Apply the change to the running service:
 

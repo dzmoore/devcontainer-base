@@ -22,6 +22,10 @@ base_root="$(cd -- "$helper_dir/../.." && pwd -P)"
 # `^bd version v?X.Y.Z`, and X.Y.Z must satisfy `>=1.3.4,<2.0`.
 BD_RANGE='>=1.3.4,<2.0'
 
+# The exact bd argv for a parsed `issue` invocation. parse_issue_args fills it
+# before any prerequisite runs.
+issue_bd_args=()
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -31,6 +35,12 @@ Usage:
   beads sync
   beads bootstrap
   beads doctor [--strict]
+  beads issue create <title> [--body-file -] [--deps <value>] [--labels <value>]
+  beads issue list [--json] [--all]
+  beads issue show <id> [--json]
+  beads issue update <id>... [--body-file -] [--append-notes <text>] [--add-label <label>]
+  beads issue close <id>... [--reason <text>]
+  beads issue dep <add|remove|list|tree> <id>...
 
 Runs Beads (`bd`) in the resolved drafting store, keeping the ledger and its
 Dolt database out of this checkout. The helper resolves the store with the
@@ -83,6 +93,378 @@ validate_prefix() {
   if [[ ! "$prefix" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     die_usage 'invalid --prefix value; use [A-Za-z0-9][A-Za-z0-9._-]*'
   fi
+}
+
+# An `issue` call must never choose its own database, config, or remote: the
+# store is fixed by the sibling resolver. Reject both the spaced and `=` forms
+# before any bd call, and let the per-verb loops reject every other flag.
+reject_issue_redirect() {
+  case "$1" in
+    --db | --db=* | --config | --config=* | --remote | --remote=*)
+      die_usage "the issue command does not accept '$1'; the store is fixed by the sibling drafting helper"
+      ;;
+  esac
+}
+
+# Titles and ids become bd argv operands, so an empty or leading-dash value is
+# a usage error before any bd call.
+validate_issue_title() {
+  local title="$1"
+  if [ -z "$title" ] || [[ "$title" == -* ]]; then
+    die_usage 'invalid issue title; it must be non-empty and must not start with "-"'
+  fi
+}
+
+validate_issue_id() {
+  local id="$1"
+  if [ -z "$id" ] || [[ "$id" == -* ]]; then
+    die_usage 'invalid issue id; it must be non-empty and must not start with "-"'
+  fi
+}
+
+# A flag value must be present and non-empty; the value itself stays out of the
+# helper's diagnostics and always becomes one quoted bd argument.
+validate_issue_value() {
+  local flag="$1" value="${2:-}"
+  if [ -z "$value" ]; then
+    die_usage "$flag requires a non-empty value"
+  fi
+}
+
+# `issue create`: exactly one title; an optional stdin body, dependencies, and
+# labels. The body flag only accepts `-`, so issue text never travels on argv.
+parse_issue_create() {
+  local title="" title_set=0 body=0 deps="" labels="" has_deps=0 has_labels=0
+  local value
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      --body-file)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--body-file requires a value'
+        fi
+        if [ "${2:-}" != "-" ]; then
+          die_usage 'issue bodies are read from stdin only (--body-file -)'
+        fi
+        body=1
+        shift 2
+        ;;
+      --body-file=-)
+        body=1
+        shift
+        ;;
+      --deps)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--deps requires a value'
+        fi
+        validate_issue_value '--deps' "${2:-}"
+        deps="$2"
+        has_deps=1
+        shift 2
+        ;;
+      --deps=*)
+        value="${1#--deps=}"
+        validate_issue_value '--deps' "$value"
+        deps="$value"
+        has_deps=1
+        shift
+        ;;
+      --labels)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--labels requires a value'
+        fi
+        validate_issue_value '--labels' "${2:-}"
+        labels="$2"
+        has_labels=1
+        shift 2
+        ;;
+      --labels=*)
+        value="${1#--labels=}"
+        validate_issue_value '--labels' "$value"
+        labels="$value"
+        has_labels=1
+        shift
+        ;;
+      -*)
+        die_usage "unknown issue create option '$1'"
+        ;;
+      *)
+        if [ "$title_set" -ne 0 ]; then
+          die_usage 'issue create accepts exactly one title'
+        fi
+        validate_issue_title "$1"
+        title="$1"
+        title_set=1
+        shift
+        ;;
+    esac
+  done
+  if [ "$title_set" -ne 1 ]; then
+    die_usage 'issue create requires exactly one title'
+  fi
+  issue_bd_args=(create "$title")
+  if [ "$body" -ne 0 ]; then
+    issue_bd_args+=(--body-file -)
+  fi
+  if [ "$has_deps" -ne 0 ]; then
+    issue_bd_args+=(--deps "$deps")
+  fi
+  if [ "$has_labels" -ne 0 ]; then
+    issue_bd_args+=(--labels "$labels")
+  fi
+}
+
+# `issue list`: no positionals; optional --json and --all.
+parse_issue_list() {
+  local json=0 all=0
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      --json)
+        json=1
+        shift
+        ;;
+      --all)
+        all=1
+        shift
+        ;;
+      -*)
+        die_usage "unknown issue list option '$1'"
+        ;;
+      *)
+        die_usage "issue list accepts no positional arguments (got '$1')"
+        ;;
+    esac
+  done
+  issue_bd_args=(list)
+  if [ "$json" -ne 0 ]; then
+    issue_bd_args+=(--json)
+  fi
+  if [ "$all" -ne 0 ]; then
+    issue_bd_args+=(--all)
+  fi
+}
+
+# `issue show`: exactly one id; optional --json.
+parse_issue_show() {
+  local id="" id_set=0 json=0
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      --json)
+        json=1
+        shift
+        ;;
+      -*)
+        die_usage "unknown issue show option '$1'"
+        ;;
+      *)
+        if [ "$id_set" -ne 0 ]; then
+          die_usage 'issue show accepts exactly one id'
+        fi
+        validate_issue_id "$1"
+        id="$1"
+        id_set=1
+        shift
+        ;;
+    esac
+  done
+  if [ "$id_set" -ne 1 ]; then
+    die_usage 'issue show requires exactly one id'
+  fi
+  issue_bd_args=(show "$id")
+  if [ "$json" -ne 0 ]; then
+    issue_bd_args+=(--json)
+  fi
+}
+
+# `issue update`: one or more ids; an optional stdin body, one appended note,
+# and repeated labels. Ids come first on bd's argv so a leading flag can never
+# be mistaken for an id.
+parse_issue_update() {
+  local -a ids=() labels=()
+  local body=0 notes="" has_notes=0 label value
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      --body-file)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--body-file requires a value'
+        fi
+        if [ "${2:-}" != "-" ]; then
+          die_usage 'issue bodies are read from stdin only (--body-file -)'
+        fi
+        body=1
+        shift 2
+        ;;
+      --body-file=-)
+        body=1
+        shift
+        ;;
+      --append-notes)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--append-notes requires a value'
+        fi
+        validate_issue_value '--append-notes' "${2:-}"
+        notes="$2"
+        has_notes=1
+        shift 2
+        ;;
+      --append-notes=*)
+        value="${1#--append-notes=}"
+        validate_issue_value '--append-notes' "$value"
+        notes="$value"
+        has_notes=1
+        shift
+        ;;
+      --add-label)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--add-label requires a value'
+        fi
+        validate_issue_value '--add-label' "${2:-}"
+        labels+=("$2")
+        shift 2
+        ;;
+      --add-label=*)
+        value="${1#--add-label=}"
+        validate_issue_value '--add-label' "$value"
+        labels+=("$value")
+        shift
+        ;;
+      -*)
+        die_usage "unknown issue update option '$1'"
+        ;;
+      *)
+        validate_issue_id "$1"
+        ids+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [ "${#ids[@]}" -lt 1 ]; then
+    die_usage 'issue update requires at least one id'
+  fi
+  issue_bd_args=(update "${ids[@]}")
+  if [ "$body" -ne 0 ]; then
+    issue_bd_args+=(--body-file -)
+  fi
+  if [ "$has_notes" -ne 0 ]; then
+    issue_bd_args+=(--append-notes "$notes")
+  fi
+  if [ "${#labels[@]}" -gt 0 ]; then
+    for label in "${labels[@]}"; do
+      issue_bd_args+=(--add-label "$label")
+    done
+  fi
+}
+
+# `issue close`: one or more ids and repeated reasons. bd maps the reasons
+# positionally, so the helper preserves the caller's order.
+parse_issue_close() {
+  local -a ids=() reasons=()
+  local reason value
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      --reason)
+        if [ "$#" -lt 2 ]; then
+          die_usage '--reason requires a value'
+        fi
+        validate_issue_value '--reason' "${2:-}"
+        reasons+=("$2")
+        shift 2
+        ;;
+      --reason=*)
+        value="${1#--reason=}"
+        validate_issue_value '--reason' "$value"
+        reasons+=("$value")
+        shift
+        ;;
+      -*)
+        die_usage "unknown issue close option '$1'"
+        ;;
+      *)
+        validate_issue_id "$1"
+        ids+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [ "${#ids[@]}" -lt 1 ]; then
+    die_usage 'issue close requires at least one id'
+  fi
+  issue_bd_args=(close "${ids[@]}")
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    for reason in "${reasons[@]}"; do
+      issue_bd_args+=(--reason "$reason")
+    done
+  fi
+}
+
+# `issue dep`: bd's dep subcommands with positional operands only. add/remove
+# take a child then a parent; list/tree take one id. No flag is forwarded.
+parse_issue_dep() {
+  local sub="${1:-}"
+  local -a ids=()
+  [ "$#" -eq 0 ] || shift
+  case "$sub" in
+    add | remove | list | tree) ;;
+    '')
+      die_usage 'missing issue dep command'
+      ;;
+    *)
+      die_usage "unknown issue dep command '$sub'"
+      ;;
+  esac
+  while [ "$#" -gt 0 ]; do
+    reject_issue_redirect "$1"
+    case "$1" in
+      -*)
+        die_usage "unknown issue dep option '$1'"
+        ;;
+      *)
+        validate_issue_id "$1"
+        ids+=("$1")
+        shift
+        ;;
+    esac
+  done
+  case "$sub" in
+    add | remove)
+      if [ "${#ids[@]}" -ne 2 ]; then
+        die_usage "issue dep $sub requires exactly two ids (child and parent)"
+      fi
+      ;;
+    list | tree)
+      if [ "${#ids[@]}" -ne 1 ]; then
+        die_usage "issue dep $sub requires exactly one id"
+      fi
+      ;;
+  esac
+  issue_bd_args=(dep "$sub" "${ids[@]}")
+}
+
+# Dispatch one `issue` invocation. Every usage error is raised here, before the
+# sibling, bd, version, store, or provenance checks run, so a bad flag costs
+# nothing. Sets the bd argv in issue_bd_args.
+parse_issue_args() {
+  local verb="${1:-}"
+  [ "$#" -eq 0 ] || shift
+  issue_bd_args=()
+  case "$verb" in
+    create) parse_issue_create "$@" ;;
+    list) parse_issue_list "$@" ;;
+    show) parse_issue_show "$@" ;;
+    update) parse_issue_update "$@" ;;
+    close) parse_issue_close "$@" ;;
+    dep) parse_issue_dep "$@" ;;
+    '')
+      die_usage 'missing issue command'
+      ;;
+    *)
+      die_usage "unknown issue command '$verb'"
+      ;;
+  esac
 }
 
 # Compare a `X.Y.Z` triple against the pinned range. Numeric base 10 per field
@@ -1096,7 +1478,7 @@ main() {
     '')
       die_usage 'missing command'
       ;;
-    init|status|ready|sync|bootstrap|doctor)
+    init|status|ready|sync|bootstrap|doctor|issue)
       ;;
     *)
       die_usage "unknown command '$cmd'"
@@ -1136,6 +1518,9 @@ main() {
           ;;
       esac
     done
+  elif [ "$cmd" = "issue" ]; then
+    shift
+    parse_issue_args "$@"
   fi
 
   # The sibling resolver is shared by every command, including `doctor`.
@@ -1199,6 +1584,14 @@ main() {
         die_usage "bootstrap accepts no remote argument (got '$1')"
       fi
       if ! run_bd_redacted_in_store "$store_root" bootstrap; then
+        exit 1
+      fi
+      ;;
+    issue)
+      # parse_issue_args built the exact bd argv and already rejected every
+      # unsupported flag. bd inherits the helper's stdin, so `--body-file -`
+      # reads the issue body without it ever reaching argv.
+      if ! run_bd_redacted_in_store "$store_root" "${issue_bd_args[@]}"; then
         exit 1
       fi
       ;;

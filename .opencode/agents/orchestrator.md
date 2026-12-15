@@ -1,7 +1,7 @@
 ---
 description: Primary orchestrator that owns the request, plan, ledger, delegation, approvals, and final report. Delegates research, design, critique, task enumeration, implementation, validation, security review, and documentation to named specialist subagents.
 mode: primary
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/glm-5.3-flash
 permissions:
   - action: edit
     resource: "*"
@@ -10,7 +10,7 @@ permissions:
     resource: "**/openspec/changes/**"
     effect: allow
   - action: edit
-    resource: "**/.superpowers/**"
+    resource: "**/stores/*/ledger/**"
     effect: allow
   - action: subagent
     resource: "*"
@@ -67,7 +67,12 @@ when the work needs an isolated worktree.
   `implementer`.
 - Delegate finished prose and diagrams to `copy-writer`.
 - Delegate web evidence to `research`.
-- Keep the ledger under `.superpowers/sdd/`. The design and plan live in the
+- Keep the ledger under `ledger_root="$(drafting path --ledger)"`, with
+  artifacts at `$ledger_root/<YYYY-MM-DD>-<change-slug>/`. Resolve the store
+  root first with `drafting path --store-root`; exit 4 stops the flow. The
+  orchestrator edit allow is `**/stores/*/ledger/**`, which matches
+  `store_path = stores/<id>` plus `layout.ledger = ledger` — never
+  `**/ledger/**` and never an absolute path. The design and plan live in the
   OpenSpec change under `$store_root/openspec/changes/<change>/`, where
   `store_root="$(drafting path --store-root)"` and
   `store_id="$(drafting path --store)"`. Pass `--store "$store_id"` on every

@@ -36,7 +36,7 @@ The tests use Python 3 on the host for JSON parsing and the PTY paste test, and 
 | Mode | What it does |
 | --- | --- |
 | `guard` | Verifies destructive-operation guards reject unsafe paths and volume prefixes |
-| `static` | Validates JSON, feature lock, environment, mounts, Dockerfile, and shell syntax, then runs the focused smoke scripts `test/agents-smoke.sh`, `test/skills-smoke.sh`, `test/openspec-smoke.sh`, `test/openspec-workflow-smoke.sh`, `test/docs-smoke.sh`, and `test/git-safe-directory-test.sh`; requires `openspec` 2.1.1 and `git` on PATH |
+| `static` | Validates JSON, feature lock, environment, mounts, Dockerfile, and shell syntax, then runs the focused smoke scripts `test/agents-smoke.sh`, `test/skills-smoke.sh`, `test/openspec-smoke.sh`, `test/openspec-workflow-smoke.sh`, `test/docs-smoke.sh`, `test/git-safe-directory-test.sh`, and `test/host-init-test.sh` (the `T1j host-init` case); requires `openspec` 2.1.1 and `git` on PATH |
 | `app-token` | Runs the host-side GitHub App token tests; no container or real GitHub API needed |
 | `build` | Runs `static`, then builds the image and Dev Container Features |
 | `pre` | Starts the container with `--skip-post-create` and checks base tooling |
@@ -46,7 +46,7 @@ The tests use Python 3 on the host for JSON parsing and the PTY paste test, and 
 | `paste` | Runs the PTY paste regression against the last container |
 | `paste-real` | Runs the PTY paste regression against the container in `CID` |
 | `idempotent` | Runs `post-create.sh` twice and checks `.bashrc` and timezone-state stability |
-| `recreate` | Recreates the container and runs the smoke test again |
+| `recreate` | Starts the container, writes a `cli.json` sentinel into `~/.config/opencode`, recreates it with a second `devcontainer up`, and asserts that the sentinel and the control-plane symlinks survived, then runs the smoke test again |
 | `fresh` | Removes test volumes, recreates the container, and runs the smoke test |
 | `tz` | Applies a `containerEnv.TZ=Asia/Tokyo` override with and without post-create, then rejects invalid zones; requires a prior `build` (or `all`), as the other container modes do |
 | `cleanup` | Removes the test container, volumes, and disposable copy |

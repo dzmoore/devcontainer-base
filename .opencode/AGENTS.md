@@ -9,9 +9,10 @@ It applies in `/workspace` and in every clone under `/workspace/repos`.
   delegation, approvals, and final report.
 - All other agents are subagents. They receive a complete brief from the
   orchestrator and report back to it.
-- Agent files own model selection. Every control-plane agent uses
-  `opencode-go/deepseek-v4.1-flash`. Change a model by editing the agent file and
-  the matching static expectation in `test/devcontainer-smoke.sh` in the same
+- Agent files own model selection. Every control-plane agent except the
+  orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses
+  `opencode-go/glm-5.3-flash`. Change a model by editing the agent file and the
+  matching static expectation in `test/devcontainer-smoke.sh` in the same
   change.
 - Do not push, merge, publish, or run a destructive operation without explicit
   user approval.
@@ -113,11 +114,14 @@ deny in every non-research agent, including the host copy of that agent.
 - Canonical clone root: `/workspace/repos/<owner>/<repo>`.
 - Worktree root: `/workspace/repos/.worktrees/<owner>/<repo>/<name>`.
 - `/worktrees` is a compatibility path for existing scripts.
-- Ledger path: `<repo>/.superpowers/sdd/` for briefs and reports. It is a
-  process directory, not a dependency. The change slug under it must match
-  `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`. Resolve the ledger
-  root with `readlink -f` and keep the resolved path under
-  `<repo>/.superpowers/sdd/`.
+- Ledger path: `ledger_root="$(drafting path --ledger)"` for briefs and
+  reports. It is a process directory, not a dependency. Resolve the store root
+  first with `drafting path --store-root`; exit 4 stops the flow. Artifacts live
+  at `$ledger_root/<YYYY-MM-DD>-<change-slug>/`; the change slug must match
+  `^[a-z0-9][a-z0-9._-]*$` and must not contain `..` or `/`. The ledger
+  directory and each artifact must be a real directory, not a symlink. Resolve
+  the artifact with `readlink -f` and require the resolved path to stay under
+  the resolved ledger root before writing or reading.
 - OpenSpec change artifacts: `<store_root>/openspec/changes/<change>/` for the
   proposal, delta specs, design, and tasks. A repository with its own
   `openspec/` root uses `<repo>/openspec/changes/<change>/` instead.

@@ -505,6 +505,7 @@ for needle in \
   'beads sync' \
   'beads bootstrap' \
   'beads doctor' \
+  'beads issue' \
   '1.3.4' \
   '2.0' \
   'never installs' \
@@ -563,6 +564,59 @@ if [ -f "$drafting_migration" ]; then
   else
     pass "drafting migration note carries no credential-bearing URL"
   fi
+fi
+
+# 7f. Task 8.1: the configuration reference carries the agent-model split, the
+#     installed Beads helper's issue subcommand (added to the Beads loop above),
+#     and the persisted settings volume with no seeding and the reset path; the
+#     testing reference names the host-init smoke test. The copy-writer owns the
+#     prose, so each missing marker is a normal FAIL.
+for needle in \
+  'opencode-go/glm-5.3-flash' \
+  'opencode-go/deepseek-v4.1-flash'; do
+  contains "$configuration" "$needle" \
+    "docs/configuration.md documents the model split marker: $needle"
+done
+for needle in \
+  'opencode-config' \
+  '~/.config/opencode' \
+  'docker volume rm opencode-config'; do
+  contains "$configuration" "$needle" \
+    "docs/configuration.md documents the persistence marker: $needle"
+done
+if [ -f "$configuration" ] &&
+   grep -qiE 'no seed|not seeded|never seeded|unseeded|starts empty|starts out empty' \
+     "$configuration"; then
+  pass "docs/configuration.md documents that the settings volume is not seeded"
+else
+  bad "docs/configuration.md documents that the settings volume is not seeded"
+fi
+contains "$testing" 'test/host-init-test.sh' \
+  "docs/testing.md names test/host-init-test.sh"
+
+# 7g. Task 8.2: the README documents the persisted settings volume, its reset
+#     path, and the installed Beads version; troubleshooting carries the
+#     one-time git trust bootstrap for a pre-change checkout and the actionable
+#     ownership fix for the `.drafting` fallback.
+for needle in \
+  'opencode-config' \
+  'docker volume rm opencode-config'; do
+  contains "$readme" "$needle" "README.md contains $needle"
+done
+contains "$readme" '1.3.4' "README.md states the image installs bd 1.3.4"
+if [ -f "$troubleshooting" ] &&
+   grep -qF -e 'git config --global --add safe.directory /workspace' \
+     -e 'git -c safe.directory=/workspace -C /workspace pull' \
+     "$troubleshooting"; then
+  pass "docs/troubleshooting.md documents the one-time git trust bootstrap"
+else
+  bad "docs/troubleshooting.md documents the one-time git trust bootstrap (missing the bootstrap command)"
+fi
+if [ -f "$troubleshooting" ] &&
+   grep -F 'sudo chown -R' "$troubleshooting" | grep -qF '.drafting'; then
+  pass "docs/troubleshooting.md gives the actionable .drafting ownership fix"
+else
+  bad "docs/troubleshooting.md gives the actionable .drafting ownership fix (missing 'sudo chown -R ... .drafting')"
 fi
 
 # 8. Every in-page README anchor and every README link to a docs heading

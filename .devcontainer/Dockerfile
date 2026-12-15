@@ -2,6 +2,7 @@ FROM debian:bookworm-slim
 
 # Avoid warnings by switching to noninteractive for the install
 ENV DEBIAN_FRONTEND=noninteractive
+ENV BD_DISABLE_METRICS=1
 
 USER root
 
@@ -27,6 +28,11 @@ ARG NVM_INSTALL_SHA256=045932fe05f0d4247c946f2ec0ec4026dbfd8ce88a5f67ea28d8ea833
 ARG OPENSPEC_VERSION=v2.1.1
 ARG OPENSPEC_SHA256_AMD64=22f0c7c96cc14138becb42aa98e589050c94cda793cbefd7e7ac2d7dee78b6d5
 ARG OPENSPEC_SHA256_ARM64=b7ab16e4138e88df2d2ddc13e687bf20f6fe22751db68492d48e00d77b0183da
+
+# bd (Beads): https://github.com/gastownhall/beads/releases/download/v1.3.4/beads_1.3.4_linux_{amd64,arm64}.tar.gz
+ARG BD_VERSION=v1.3.4
+ARG BD_SHA256_AMD64=175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a
+ARG BD_SHA256_ARM64=f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5
 
 # kubectl: https://dl.k8s.io/release/v1.37.2/bin/linux/{amd64,arm64}/kubectl.sha256
 # Helm:   https://get.helm.sh/helm-v4.3.1-linux-{amd64,arm64}.tar.gz.sha256sum
@@ -69,6 +75,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   libc6-dev \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/*
+
+# Trust the fixed workspace path in the system configuration (/etc/gitconfig) so
+# root, cron, and clean-environment shells do not reject a bind mount owned by
+# the host UID. The fixed path only; never a wildcard.
+RUN git config --system --add safe.directory /workspace && git config --system --get-all safe.directory | grep -qxF /workspace
 
 # Create a non-root user to avoid running everything as root. The shell must be
 # bash: the user-level nvm install and the remaining lifecycle snippets rely on
@@ -225,6 +236,30 @@ RUN set -eu; \
   tar -xzf "$tmp/$openspec_asset" -C "$tmp" openspec; \
   install -m 0755 "$tmp/openspec" /usr/local/bin/openspec; \
   env OPENSPEC_TELEMETRY=0 DO_NOT_TRACK=1 openspec --version
+
+# Install bd (Beads) from the official standalone release with a verified
+# checksum. Only the bd binary is extracted; the bundled docs stay in the temp
+# directory. The build-time version gate is the loud stop if the pinned release
+# needs a runtime library this image does not provide; add that library only
+# after the gate fails. Metrics are disabled for the gate so the build emits no
+# event and creates no root-owned config state.
+RUN set -eu; \
+  arch="$(dpkg --print-architecture)"; \
+  case "$arch" in \
+    amd64) bd_sha256="${BD_SHA256_AMD64}" ;; \
+    arm64) bd_sha256="${BD_SHA256_ARM64}" ;; \
+    *) echo "Unsupported architecture for bd: $arch" >&2; exit 1 ;; \
+  esac; \
+  bd_version="${BD_VERSION#v}"; \
+  bd_asset="beads_${bd_version}_linux_${arch}.tar.gz"; \
+  tmp="$(mktemp -d)"; \
+  trap 'rm -rf "$tmp"' 0; \
+  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+    -o "$tmp/$bd_asset" "https://github.com/gastownhall/beads/releases/download/${BD_VERSION}/beads_${bd_version}_linux_${arch}.tar.gz"; \
+  printf '%s  %s\n' "$bd_sha256" "$bd_asset" | (cd "$tmp" && sha256sum --strict -c -); \
+  tar -xzf "$tmp/$bd_asset" -C "$tmp" bd; \
+  install -m 0755 "$tmp/bd" /usr/local/bin/bd; \
+  BD_DISABLE_METRICS=1 DO_NOT_TRACK=1 bd version | grep -q "bd version ${bd_version}"
 
 # Install nvm and Node.js as the developer user so global npm packages write
 # under $HOME without sudo. nvm.sh is bash-only, so switch the build shell

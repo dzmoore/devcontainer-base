@@ -178,7 +178,7 @@ A drafting repository is a container of stores. Each source repository gets one 
 
 Existing checkouts need the steps in [`docs/migrations/2026-12-07-drafting-store.md`](docs/migrations/2026-12-07-drafting-store.md).
 
-The Beads ledger runs through `.devcontainer/bin/beads`, which resolves the store with the checkout's own `drafting` helper: `beads init`, `beads status`, `beads ready`, `beads sync`, `beads bootstrap`, and `beads doctor`. The base carries no `bd` binary, no `.beads/` directory, and no Dolt configuration. See [Beads ledger](docs/configuration.md#beads-ledger).
+The Beads ledger runs through `.devcontainer/bin/beads`, which resolves the store with the checkout's own `drafting` helper: `beads init`, `beads status`, `beads ready`, `beads sync`, `beads bootstrap`, `beads doctor`, and `beads issue`. The image installs `bd` 1.3.4. The helper runs it against the store, so the base checkout carries no `.beads/` directory and no Dolt configuration. The task ledger lives in the drafting store, at the path `drafting path --ledger` prints, not in the base checkout. See [Beads ledger](docs/configuration.md#beads-ledger).
 
 ### Test-driven development
 
@@ -230,6 +230,7 @@ Named volumes keep tool state and caches across container rebuilds:
 | --- | --- | --- |
 | `opencode-share` | `~/.local/share/opencode` | OpenCode data |
 | `opencode-state` | `~/.local/state/opencode` | OpenCode state |
+| `opencode-config` | `~/.config/opencode` | OpenCode CLI and TUI settings (theme, session sidebar, tabs) |
 | `opentui-cache` | `~/.local/share/opentui` | OpenTUI cache |
 | `uv-cache` | `~/.local/share/uv` | uv package cache |
 | `nvim-state` | `~/.local/state/nvim` | Neovim state |
@@ -238,6 +239,12 @@ Named volumes keep tool state and caches across container rebuilds:
 
 > [!WARNING]
 > The volume names are global to the Docker daemon. Projects using this base share the same state and caches. Rename the `source=` values in `devcontainer.json` if you need per-project isolation. The `kubeconfig` volume contains cluster credentials; rename it per project if the clusters must be isolated.
+
+The `opencode-config` volume holds the OpenCode CLI and TUI settings. A fresh volume starts empty. `post-create.sh` re-points the control-plane symlinks on every create and never overwrites a regular file a user left in the volume. To discard the persisted settings and rebuild the links, remove the container that mounts the volume, remove the volume, and recreate the container; stopping the container is not enough, because Docker refuses to remove a volume a container still references. The full procedure is in [Persisted OpenCode settings](docs/configuration.md#persisted-opencode-settings); the reset command is:
+
+```bash
+docker volume rm opencode-config
+```
 
 ### Files
 
@@ -253,10 +260,10 @@ Named volumes keep tool state and caches across container rebuilds:
 | `.devcontainer/bin/gh-app` | Wrapper that runs `gh` with a freshly minted installation token |
 | `.devcontainer/bin/repo` | Multi-repo helper: clone, fork, list, switch, pr, worktree, and visibility |
 | `.devcontainer/bin/drafting` | Drafting store helper: `init`, `use-local`, `status`, `path`, `ensure`, and `check` |
-| `.devcontainer/bin/beads` | Beads ledger helper for the drafting store: `init`, `status`, `ready`, `sync`, `bootstrap`, and `doctor` |
+| `.devcontainer/bin/beads` | Beads ledger helper for the drafting store: `init`, `status`, `ready`, `sync`, `bootstrap`, `doctor`, and `issue` |
 | `.devcontainer/drafting.example.json` | Tracked placeholder example for the drafting config |
 | `.devcontainer/drafting.json` | Untracked mode 600 drafting config (git-ignored) |
-| `.devcontainer/bin/git-safe-directory` | Conditional Git `safe.directory` fallback for `/workspace` |
+| `.devcontainer/bin/git-safe-directory` | Git `safe.directory` helper: trusts `/workspace` with `--always` and keeps the conditional probe for other callers |
 | `.devcontainer/aliases.sh` | Interactive shell aliases |
 | `.devcontainer/starship.toml` | Starship prompt configuration |
 | `opencode.jsonc` | OpenCode project config; minimal, defines no MCP servers, and loads no plugin |
@@ -273,7 +280,7 @@ Named volumes keep tool state and caches across container rebuilds:
 | `.opencode/skills/writing-commits-and-pull-requests/` | Local skill for commit messages, pull request text, and review comments |
 | `.opencode/skills/writing-readmes/` | Short user-first READMEs, landing order, and docs relocation |
 | `.agents/skills/` | Six generated `openspec-*` skills: propose, explore, apply-change, update-change, sync-specs, and archive-change |
-| `docs/configuration.md` | Tool versions, timezone, drafting store, Beads ledger, host MCP, GitHub App tokens, and the research and copy-writer subagents |
+| `docs/configuration.md` | Tool versions, timezone, persisted OpenCode settings, drafting store, Beads ledger, host MCP, GitHub App tokens, and the research and copy-writer subagents |
 | `docs/testing.md` | Smoke suite modes, the disposable test copy, and what each layer checks |
 | `docs/troubleshooting.md` | Symptom-first fixes for Docker, timezone, `kind`, host secrets, Git, and the shell |
 | `docs/migrations/2026-11-20-openspec.md` | OpenSpec adoption for an existing adopter checkout |

@@ -292,7 +292,7 @@ PY
 run_static() {
   say "T1 static contract"
   python3 - "$REPO" <<'PY'
-import fnmatch, json, os, pathlib, re, sys
+import fnmatch, json, os, pathlib, re, subprocess, sys, tempfile
 repo = pathlib.Path(sys.argv[1])
 dc_path = repo / '.devcontainer' / 'devcontainer.json'
 lock_path = repo / '.devcontainer' / 'devcontainer-lock.json'
@@ -417,6 +417,18 @@ for rel in (
     'scripts/update-superpowers.sh',
 ):
     check(not (repo / rel).exists(), f'{rel} must be removed')
+
+# The retired local process trees moved into the drafting store's ledger. The
+# base carries neither path and tracks nothing under them.
+for rel in ('.superpowers', 'docs/superpowers'):
+    check(not (repo / rel).exists(), f'the base must have no {rel} directory')
+    tracked = subprocess.run(['git', '-C', str(repo), 'ls-files', '--', rel],
+                             capture_output=True, text=True)
+    check(tracked.returncode == 0 and tracked.stdout.strip() == '',
+          f'git must not track {rel}')
+agents_md = repo / '.opencode' / 'AGENTS.md'
+check(agents_md.is_file() and '.superpowers' not in agents_md.read_text(),
+      '.opencode/AGENTS.md must not reference .superpowers')
 check((repo / '.opencode' / 'AGENTS.md').is_file(), '.opencode/AGENTS.md missing')
 
 check(not (repo / 'openspec').exists(), 'base must have no openspec root')
@@ -471,6 +483,86 @@ if security_skill.is_file():
           'security-review skill must use the search-* server-name convention')
 check('# --- opencode control plane ---' in (repo / '.devcontainer/post-create.sh').read_text(),
       'post-create must install the control plane')
+
+# A regular file that shadows a control-plane source persists in the
+# opencode-config volume, so the install warns instead of overwriting it.
+# Scope these assertions to the control-plane block so a comment elsewhere in
+# the script cannot satisfy them.
+post_create_text = (repo / '.devcontainer' / 'post-create.sh').read_text()
+oc_marker = '# --- opencode control plane ---'
+oc_start = post_create_text.find(oc_marker)
+oc_block = post_create_text[oc_start:] if oc_start != -1 else ''
+for end_marker in ('\n# --- ', '\necho "Installing GitHub App helper commands'):
+    end = oc_block.find(end_marker)
+    if end != -1:
+        oc_block = oc_block[:end]
+check(oc_block != '', 'post-create.sh must install the control plane')
+opencode_shadow = ('echo "WARNING: ~/.config/opencode/opencode.json shadows the '
+                   'control-plane config; reset with: docker volume rm '
+                   'opencode-config" >&2')
+agent_shadow = ('echo "WARNING: persisted agents/$(basename "$src") shadows the '
+                'control-plane source; reset with: docker volume rm '
+                'opencode-config" >&2')
+skill_shadow = ('echo "WARNING: persisted skills/$(basename "$src") shadows the '
+                'control-plane source; reset with: docker volume rm '
+                'opencode-config" >&2')
+check(opencode_shadow in oc_block,
+      'post-create.sh must warn when a persisted opencode.json shadows the control-plane config')
+check(agent_shadow in oc_block and skill_shadow in oc_block,
+      'post-create.sh must warn when a persisted agents/ or skills/ entry shadows the control plane')
+
+# Security F2: guard each persisted mount point before mkdir -p. A planted
+# symlink must not be followed and a regular file must not abort setup; each
+# warning names the volume reset path.
+mkdir_agents = oc_block.find('mkdir -p "$HOME/.config/opencode/agents"')
+mkdir_skills = oc_block.find('mkdir -p "$HOME/.config/opencode/skills"')
+check(mkdir_agents != -1 and mkdir_skills != -1,
+      'post-create.sh must create the agents/ and skills/ mount points')
+for sub in ('agents', 'skills'):
+    symlink_guard = f'if [ -L "$HOME/.config/opencode/{sub}" ]; then'
+    nondir_guard = (f'elif [ -e "$HOME/.config/opencode/{sub}" ] && '
+                    f'[ ! -d "$HOME/.config/opencode/{sub}" ]; then')
+    guard_pos = oc_block.find(symlink_guard)
+    nondir_pos = oc_block.find(nondir_guard)
+    check(guard_pos != -1 and nondir_pos != -1,
+          f'post-create.sh must guard a symlinked or non-directory {sub}/ mount point')
+    check(guard_pos != -1 and nondir_pos != -1 and mkdir_agents != -1
+          and guard_pos < mkdir_agents and nondir_pos < mkdir_agents,
+          f'post-create.sh must guard {sub}/ before mkdir -p')
+    check(f'{sub}_mount_ok' in oc_block,
+          f'post-create.sh must record the guarded {sub}/ state')
+check(oc_block.count('if [ "$agents_mount_ok" -eq 1 ]; then') >= 2
+      and oc_block.count('if [ "$skills_mount_ok" -eq 1 ]; then') >= 2,
+      'post-create.sh must skip the agents/ and skills/ link loops when guarded')
+check('exit ' not in oc_block,
+      'the control-plane mount-point guards must warn, not abort setup')
+
+# Security F3: warn once for every persisted agents/ or skills/ entry that is
+# not a symlink into the control plane. The warning must state the shadowing
+# risk and the policy impact, and must never delete the entry.
+check('for entry in "$entry_dir"/*' in oc_block,
+      'post-create.sh must enumerate persisted agents/ and skills/ entries')
+check('not a control-plane link' in oc_block,
+      'post-create.sh must warn about persisted volume entries the control plane does not own')
+check('may shadow or extend the control plane' in oc_block,
+      'the persisted-entry warning must state the shadow/extension risk')
+check('disables the control-plane policy denies' in oc_block
+      and 'mcp.use *' in oc_block and 'plugin.use *' in oc_block,
+      'the persisted-entry warning must state the mcp.use/plugin.use policy impact')
+check('rm -rf' not in oc_block and 'rm -r ' not in oc_block,
+      'persisted volume entry warnings must never delete user content')
+
+# Security N1: the warning prints an entry name read from the volume, so the
+# name must be stripped of control characters first. A newline-bearing name
+# must not be able to forge a second log line.
+f3_start = oc_block.find('for entry in "$entry_dir"/*')
+f3_warn = oc_block.find('WARNING: persisted $sub/')
+f3_before_warn = (oc_block[f3_start:f3_warn]
+                  if f3_start != -1 and f3_warn != -1 else '')
+check('name=${name//[[:cntrl:]]/?}' in f3_before_warn,
+      'the persisted-entry warning must strip control characters from the entry name')
+check('WARNING: persisted $sub/$name is not a control-plane link' in oc_block,
+      'the persisted-entry warning must print the sanitized entry name')
 
 # Copy writer agent and vendored writing skills
 opencode_config = repo / 'opencode.jsonc'
@@ -838,6 +930,10 @@ for mount in dc.get('mounts', []):
 check(any('source=kubeconfig' in mount and 'target=/home/developer/.kube' in mount
           for mount in dc.get('mounts', [])),
       'devcontainer.json must mount the kubeconfig volume at /home/developer/.kube')
+check(any('source=opencode-config' in mount
+          and 'target=/home/developer/.config/opencode' in mount
+          for mount in dc.get('mounts', [])),
+      'devcontainer.json must mount the opencode-config volume at /home/developer/.config/opencode')
 
 # --- host MCP overlay ---
 check(dc.get('initializeCommand') == 'bash .devcontainer/host-init.sh',
@@ -923,6 +1019,11 @@ run_smoke_pos = smoke_text.find('\nrun_smoke() {')
 run_smoke_end = smoke_text.find('\nrun_paste() {', run_smoke_pos)
 smoke_body = (smoke_text[run_smoke_pos:run_smoke_end]
               if run_smoke_pos != -1 and run_smoke_end != -1 else '')
+run_pre_pos = smoke_text.find('\nrun_pre_smoke() {')
+run_pre_end = smoke_text.find('\nrun_smoke() {', run_pre_pos)
+pre_body = (smoke_text[run_pre_pos:run_pre_end]
+            if run_pre_pos != -1 and run_pre_end != -1 else '')
+check(pre_body != '', 'run_pre_smoke function missing')
 marker_pos = smoke_body.find('/workspace/.dc-smoke-prefix')
 guard_pos = smoke_body.find('if [ "$hermetic" -eq 1 ]')
 desc_pos = smoke_body.find('Host test research override')
@@ -984,6 +1085,84 @@ if copy_body:
     check('host-brave.env' not in copy_body and '.dc/brave' not in copy_body,
           'prepare_copy must not rewrite or create a legacy Brave .env fixture')
 
+# The smoke copy must prefix EVERY declared type=volume source, so a new volume
+# cannot leak test traffic into the user's real one. Run prepare_copy's own
+# rewrite program over a throwaway devcontainer.json and compare.
+def mount_fields(mount):
+    return dict(part.split('=', 1) for part in mount.split(',') if '=' in part)
+
+def volume_sources(mounts):
+    sources = {}
+    for mount in mounts:
+        fields = mount_fields(mount)
+        if fields.get('type') == 'volume':
+            sources[fields.get('target') or fields.get('dst') or ''] = (
+                fields.get('source') or fields.get('src') or '')
+    return sources
+
+declared_volumes = volume_sources(dc.get('mounts', []))
+rewrite_probe = 'dcsmoke-probe-'
+rewrite_match = re.search(
+    r"python3 - \"\$COPY/\.devcontainer/devcontainer\.json\" \"\$PREFIX\" \"\$COPY\" <<'PY'\n(.*?)\nPY\n",
+    copy_body, re.S)
+rewritten_volumes = {}
+if rewrite_match and declared_volumes:
+    with tempfile.TemporaryDirectory() as probe_dir:
+        probe_path = pathlib.Path(probe_dir) / 'devcontainer.json'
+        probe_path.write_text(dc_path.read_text())
+        probe = subprocess.run(
+            [sys.executable, '-c', rewrite_match.group(1),
+             str(probe_path), rewrite_probe, probe_dir],
+            capture_output=True, text=True)
+        if probe.returncode == 0:
+            rewritten_volumes = volume_sources(json.loads(probe_path.read_text())['mounts'])
+check(rewritten_volumes == {target: rewrite_probe + source
+                            for target, source in declared_volumes.items()}
+      and rewritten_volumes.get('/home/developer/.config/opencode')
+      == rewrite_probe + 'opencode-config',
+      'prepare_copy must rewrite every declared type=volume source')
+
+# run_recreate must prove persistence across a real recreate: write a sentinel
+# between two `devcontainer up` runs, then assert it and the control-plane links
+# survived the second up.
+recreate_start = smoke_text.find('\nrun_recreate() {')
+recreate_end = smoke_text.find('\n}\n\nrun_fresh() {', recreate_start)
+recreate_body = (smoke_text[recreate_start:recreate_end]
+                 if recreate_start != -1 and recreate_end != -1 else '')
+check(recreate_body != '', 'run_recreate function missing')
+if recreate_body:
+    first_up = recreate_body.find('run_up')
+    sentinel_pos = recreate_body.find('smoke-sentinel')
+    second_up = recreate_body.find('run_up', first_up + 1)
+    check('$HOME/.config/opencode/cli.json' in recreate_body and sentinel_pos != -1,
+          'run_recreate must write and reassert the cli.json sentinel')
+    check('--container-id' in recreate_body,
+          'run_recreate must exec in the container by id')
+    check(first_up != -1 and sentinel_pos > first_up and second_up > sentinel_pos,
+          'run_recreate must write the sentinel between two devcontainer up runs')
+    check('agents/orchestrator.md' in recreate_body
+          and 'skills/orchestration' in recreate_body
+          and '/workspace/.opencode' in recreate_body,
+          'run_recreate must re-check the control-plane symlinks after recreation')
+    check('run_smoke' in recreate_body,
+          'run_recreate must run the runtime smoke after the recreate')
+
+# M1: a fresh settings volume starts empty and is owned by the runtime user, so
+# a persisted config cannot mask a broken first create. Assert before run_smoke.
+fresh_start = smoke_text.find('\nrun_fresh() {')
+fresh_end = smoke_text.find('\n}\n\nrun_tz() {', fresh_start)
+fresh_body = (smoke_text[fresh_start:fresh_end]
+              if fresh_start != -1 and fresh_end != -1 else '')
+check(fresh_body != '', 'run_fresh function missing')
+if fresh_body:
+    cli_assert = 'test ! -e "$HOME/.config/opencode/cli.json"'
+    check(cli_assert in fresh_body,
+          'run_fresh must assert a fresh settings volume starts empty')
+    check("stat -c '%U'" in fresh_body and '= developer' in fresh_body,
+          'run_fresh must assert the settings directory is owned by developer')
+    check(fresh_body.find(cli_assert) < fresh_body.find('run_smoke'),
+          'run_fresh must assert the fresh volume before run_smoke')
+
 dockerfile = dockerfile_path.read_text()
 check(re.search(r'useradd\b[^\n]*--shell\s+/bin/bash', dockerfile) is not None,
       'Dockerfile useradd must set --shell /bin/bash')
@@ -995,6 +1174,29 @@ if apt_block:
                 'make', 'gcc', 'g++', 'libc6-dev'):
         check(re.search(rf'(?m)^\s*{re.escape(pkg)}\s*(?:\\\s*)?$', apt_block.group(0)) is not None,
               f'Dockerfile apt package block must install {pkg}')
+
+# The image trusts the fixed workspace path in /etc/gitconfig so root, cron, and
+# clean-environment shells work without the post-create fallback. The fixed path
+# only: a wildcard would be a broad privilege grant.
+system_safe_run = ('RUN git config --system --add safe.directory /workspace '
+                   '&& git config --system --get-all safe.directory | grep -qxF /workspace')
+check(system_safe_run in dockerfile,
+      'Dockerfile must add /workspace to the system safe.directory')
+system_safe_pos = dockerfile.find(system_safe_run)
+first_user_switch = re.search(r'(?m)^USER \$USERNAME\s*$', dockerfile)
+check(system_safe_pos != -1 and apt_block is not None
+      and system_safe_pos > apt_block.end(),
+      'Dockerfile must add the system safe.directory after the apt package block')
+check(system_safe_pos != -1 and first_user_switch is not None
+      and system_safe_pos < first_user_switch.start(),
+      'Dockerfile must add the system safe.directory as root')
+check("safe.directory '*'" not in dockerfile
+      and re.search(r'--add\s+safe\.directory\s+\*', dockerfile) is None
+      and re.search(r'--add\s+safe\.directory\s+"?\*"?', dockerfile) is None
+      and re.search(r'safe\.directory\s+"?\*"', dockerfile) is None,
+      'Dockerfile must not wildcard the system safe.directory')
+check(re.search(r'safe\.directory\s+"?\$\(', dockerfile) is None,
+      'Dockerfile must not shell-expand the system safe.directory')
 check(re.search(r'^ENV LANG=en_US\.UTF-8', dockerfile, re.M) is not None,
       'Dockerfile must set ENV LANG=en_US.UTF-8')
 check('chown -R $USERNAME:$USERNAME' in dockerfile,
@@ -1195,6 +1397,61 @@ check(openspec_check_pos != -1 and first_user_line is not None
       and openspec_check_pos < first_user_line.start(),
       'Dockerfile must install OpenSpec as root before USER $USERNAME')
 
+# --- pinned bd (Beads) CLI ---
+bd_version = re.search(r'^ARG BD_VERSION=(\S+)\s*$', dockerfile, re.M)
+check(bd_version is not None and bd_version.group(1) == 'v1.3.4',
+      'Dockerfile must pin BD_VERSION=v1.3.4')
+bd_digests = {
+    'BD_SHA256_AMD64':
+        '175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a',
+    'BD_SHA256_ARM64':
+        'f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5',
+}
+for arg, approved in bd_digests.items():
+    digest = re.search(rf'^ARG {re.escape(arg)}=(\S+)\s*$', dockerfile, re.M)
+    check(digest is not None and digest.group(1) == approved,
+          f'Dockerfile must pin the approved ARG {arg} digest')
+    check(digest is not None and re.fullmatch(r'[0-9a-f]{64}', digest.group(1)) is not None,
+          f'Dockerfile {arg} must be 64-character lowercase hex')
+check('amd64) bd_sha256="${BD_SHA256_AMD64}"' in dockerfile
+      and 'arm64) bd_sha256="${BD_SHA256_ARM64}"' in dockerfile,
+      'Dockerfile must map amd64/arm64 to the pinned bd digests')
+check('Unsupported architecture for bd' in dockerfile,
+      'Dockerfile must reject unsupported architectures for bd')
+check(re.search(
+    r'https://github\.com/gastownhall/beads/releases/download/\$\{BD_VERSION\}/'
+    r'beads_\$\{bd_version\}_linux_\$\{arch\}\.tar\.gz', dockerfile) is not None,
+      'Dockerfile must download bd from the official release URL with ${BD_VERSION}')
+bd_checksum = re.search(
+    r"printf '%s  %s\\n' \"\$bd_sha256\" \"\$bd_asset\""
+    r"\s*\|\s*\(cd \"\$tmp\" && sha256sum --strict -c -\)",
+    dockerfile)
+check(bd_checksum is not None,
+      'Dockerfile must verify the bd tarball with '
+      'printf ... | sha256sum --strict -c -')
+check(re.search(
+    r'tar\s+-xzf\s+"\$tmp/\$bd_asset"\s+-C\s+"\$tmp"\s+bd\b',
+    dockerfile) is not None,
+      'Dockerfile must extract only bd from the Beads tarball')
+check(re.search(
+    r'install\s+-m\s+0755\s+"\$tmp/bd"\s+/usr/local/bin/bd',
+    dockerfile) is not None,
+      'Dockerfile must install bd at mode 0755 to /usr/local/bin/bd')
+check('BD_DISABLE_METRICS=1 DO_NOT_TRACK=1 bd version | '
+      'grep -q "bd version ${bd_version}"' in dockerfile,
+      'Dockerfile must gate the build on the pinned bd version with metrics disabled')
+check(re.search(r'^ENV BD_DISABLE_METRICS=1\s*$', dockerfile, re.M) is not None,
+      'Dockerfile must declare ENV BD_DISABLE_METRICS=1')
+check('libzstd1' not in dockerfile,
+      'Dockerfile must not install libzstd1 pre-emptively')
+check(re.search(r'\bdolt\b', dockerfile, re.I) is None,
+      'Dockerfile must not install dolt')
+bd_check_pos = dockerfile.find(
+    'BD_DISABLE_METRICS=1 DO_NOT_TRACK=1 bd version')
+check(bd_check_pos != -1 and first_user_line is not None
+      and bd_check_pos < first_user_line.start(),
+      'Dockerfile must install bd as root before USER $USERNAME')
+
 # --- nvm login and interactive shells ---
 startup_targets = {
     '/etc/profile.d/00-nvm.sh': r' > /etc/profile\.d/00-nvm\.sh;',
@@ -1333,7 +1590,13 @@ check(gitignore_path.is_file(), '.gitignore missing')
 if gitignore_path.is_file():
     ignore_lines = set(gitignore_path.read_text().splitlines())
     check('/repos/' in ignore_lines, '.gitignore must contain /repos/')
-    check('/.superpowers/' in ignore_lines, '.gitignore must keep /.superpowers/')
+    check('/.drafting/' in ignore_lines, '.gitignore must contain /.drafting/')
+    check('/.devcontainer/drafting.json' in ignore_lines,
+          '.gitignore must keep the drafting config lines')
+    check('/.superpowers/' not in ignore_lines,
+          '.gitignore must not contain /.superpowers/')
+    check('docs/superpowers/' not in ignore_lines,
+          '.gitignore must not contain docs/superpowers/')
 
 check(not any('source=worktrees' in mount for mount in dc.get('mounts', [])),
       'devcontainer.json must not mount the worktrees volume')
@@ -1366,27 +1629,79 @@ check('registry.yaml' not in post and 'openspec/stores' not in post,
       'post-create.sh must not create or copy the machine store registry')
 check(re.search(r'(?m)^\s*mkdir[^\n]*/workspace/\.drafting\b', post) is None,
       'post-create.sh must not create /workspace/.drafting')
-fallback_block = re.search(
-    r'if \[ -L /workspace/\.drafting \]; then\n'
-    r'(?P<symlink>.*?)'
-    r'\nelif \[ -d /workspace/\.drafting \]; then\n'
-    r'(?P<real_dir>.*?)'
-    r'\nfi\b', post, re.S)
-check(fallback_block is not None,
+# The symlink and non-directory guards run before the store-backed skip and the
+# directory repair, so a store-backed checkout with such an entry gets both the
+# guard warning and the skip. This mirrors host-init.sh.
+guard_order = [
+    'if [ -L /workspace/.drafting ]; then',
+    'elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then',
+    'elif [ -f /workspace/.devcontainer/drafting.json ]; then',
+    'elif [ -d /workspace/.drafting ]; then',
+]
+guard_positions = [post.find(marker) for marker in guard_order]
+check(-1 not in guard_positions and guard_positions == sorted(guard_positions),
+      'post-create.sh must order the .drafting guards: symlink, non-directory, '
+      'store-backed skip, directory repair')
+check(guard_positions[0] != -1 and guard_positions[2] != -1
+      and guard_positions[0] < guard_positions[2],
+      'post-create.sh must place the symlink guard before the store-backed skip')
+
+drafting_if = 'if [ -L /workspace/.drafting ]; then'
+drafting_fi = '\nfi\n'
+drafting_start = post.find(drafting_if)
+drafting_end = post.find(drafting_fi, drafting_start)
+check(drafting_start != -1 and drafting_end != -1,
       'post-create.sh must guard a symlinked /workspace/.drafting before chmod')
-if fallback_block is not None:
-    check('>&2' in fallback_block.group('symlink'),
-          'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
-    check('chmod' not in fallback_block.group('symlink'),
-          'post-create.sh must not chmod a symlinked /workspace/.drafting')
-    check('chmod 700 /workspace/.drafting' in fallback_block.group('real_dir'),
-          'post-create.sh must chmod a real /workspace/.drafting to mode 700')
-    check('if ! chmod 700 /workspace/.drafting 2>/dev/null; then' in fallback_block.group('real_dir'),
-          'post-create.sh must treat the fallback chmod as best-effort')
-    check('WARNING: could not set mode 700 on /workspace/.drafting' in fallback_block.group('real_dir'),
-          'post-create.sh must warn when the fallback chmod fails')
-    check('>&2' in fallback_block.group('real_dir'),
-          'post-create.sh must warn on stderr when the fallback chmod fails')
+
+
+def drafting_branch(marker):
+    start = post.find(marker)
+    if start == -1:
+        return ''
+    end = post.find('\nelif ', start + len(marker))
+    block_end = post.find('\nfi\n', start + len(marker))
+    if end == -1 or (block_end != -1 and block_end < end):
+        end = block_end
+    return post[start:end] if end != -1 else ''
+
+
+symlink_branch = drafting_branch('if [ -L /workspace/.drafting ]; then')
+nondir_branch = drafting_branch(
+    'elif [ -e /workspace/.drafting ] && [ ! -d /workspace/.drafting ]; then')
+store_block = drafting_branch(
+    'elif [ -f /workspace/.devcontainer/drafting.json ]; then')
+real_dir_branch = drafting_branch('elif [ -d /workspace/.drafting ]; then')
+check('>&2' in symlink_branch,
+      'post-create.sh must warn on stderr about a symlinked /workspace/.drafting')
+check('chmod' not in symlink_branch,
+      'post-create.sh must not chmod a symlinked /workspace/.drafting')
+check('>&2' in nondir_branch and 'chmod' not in nondir_branch,
+      'post-create.sh must warn about and not chmod a non-directory /workspace/.drafting')
+check(store_block != '' and
+      'chmod' not in store_block and
+      'mkdir' not in store_block and
+      '>&2' not in store_block,
+      'post-create.sh must skip the .drafting repair when a store-backed drafting config exists')
+check("stat -c '%a'" in real_dir_branch,
+      'post-create.sh must read the fallback mode before chmod')
+check('if ! chmod 700 -- /workspace/.drafting 2>/dev/null; then' in real_dir_branch,
+      'post-create.sh must treat the fallback chmod as best-effort')
+check('!= "700"' in real_dir_branch,
+      'post-create.sh must skip the fallback chmod when the mode is already 700')
+check('sudo chown -R' in real_dir_branch,
+      'post-create.sh must name the actionable chown fix when the fallback chmod fails')
+check('${fallback_mode:-unknown}' in real_dir_branch and
+      '${fallback_owner:-unknown}' in real_dir_branch,
+      'post-create.sh must report the observed mode and owner when the fallback chmod fails')
+check('>&2' in real_dir_branch,
+      'post-create.sh must warn on stderr when the fallback chmod fails')
+
+host_init_case = 'T1j ' + 'host-init'
+host_init_suite = 'host-init' + '-test.sh'
+check(host_init_case in smoke_text and
+      'bash -n "$SCRIPT_DIR/' + host_init_suite + '"' in smoke_text and
+      'bash "$SCRIPT_DIR/' + host_init_suite + '"' in smoke_text,
+      'test/host-init-test.sh missing from run_static')
 
 # --- beads helper file, mode, and install ---
 beads_helper = repo / '.devcontainer' / 'bin' / 'beads'
@@ -1403,6 +1718,23 @@ check(re.search(r'for c in [^\n]*gh-app-token gh-app drafting beads; do', smoke_
       'run_smoke runtime PATH list must include beads')
 check('check "run: beads help" beads --help' in smoke_body,
       'run_smoke must run beads --help')
+
+# --- bd (Beads) runtime checks ---
+bd_cmd_list = re.compile(r'for c in [^\n]*\bbd\b[^\n]*; do')
+check(bd_cmd_list.search(pre_body) is not None,
+      'run_pre_smoke must check bd')
+check(bd_cmd_list.search(smoke_body) is not None,
+      'run_smoke must check bd')
+check('bd_expected="$(arg BD_VERSION)"' in pre_body,
+      'run_pre_smoke must parse BD_VERSION')
+check("bd version | grep -qF '${bd_expected#v}'" in pre_body,
+      'run_pre_smoke must check the bd version')
+check('check "run: sudo bd version" sudo -n bd version' in pre_body,
+      'run_pre_smoke must run sudo bd version')
+check('bd_expected="$(arg BD_VERSION)"' in smoke_body,
+      'run_smoke must parse BD_VERSION')
+check("bd version | grep -qF '${bd_expected#v}'" in smoke_body,
+      'run_smoke must check the bd version')
 
 smoke_text = (repo / 'test' / 'devcontainer-smoke.sh').read_text()
 repo_helper = repo / '.devcontainer' / 'bin' / 'repo'
@@ -1554,7 +1886,7 @@ print('PASS: static contract')
 PY
   say "T1c agent roster"
   python3 - "$REPO" <<'PY'
-import pathlib, re, sys
+import fnmatch, json, os, pathlib, re, subprocess, sys
 repo = pathlib.Path(sys.argv[1])
 agents_dir = repo / '.opencode' / 'agents'
 skills_dir = repo / '.opencode' / 'skills'
@@ -1564,9 +1896,15 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-model = 'opencode-go/deepseek-v4.1-flash'
 agents = ['orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
           'task-enumerator', 'implementer', 'validator', 'security-reviewer']
+agent_models = {name: 'opencode-go/deepseek-v4.1-flash' for name in agents}
+agent_models['orchestrator'] = 'opencode-go/glm-5.3-flash'
+agent_files = {path.stem for path in agents_dir.glob('*.md')}
+check(agent_files == set(agent_models),
+      'every .opencode/agents/*.md file must be in the model roster: '
+      f'unmodelled={sorted(agent_files - set(agent_models))} '
+      f'missing={sorted(set(agent_models) - agent_files)}')
 read_only = ('design', 'rubber-duck', 'task-enumerator', 'validator',
              'security-reviewer')
 workers = agents[1:]
@@ -1625,8 +1963,8 @@ for name in agents:
         continue
     frontmatters[name] = fm
     check(scalar(fm, 'mode') is not None, f'agent {name} missing mode')
-    check(scalar(fm, 'model') == model,
-          f'agent {name} model must be {model}')
+    check(scalar(fm, 'model') == agent_models[name],
+          f'agent {name} model must be {agent_models[name]}')
     expected_mode = 'primary' if name == 'orchestrator' else 'subagent'
     check(scalar(fm, 'mode') == expected_mode,
           f'agent {name} must be mode: {expected_mode}')
@@ -1636,9 +1974,62 @@ if orchestrator is not None:
     rules = permission_rules(orchestrator)
     check(has_rule(rules, 'edit', '*', 'deny'),
           'orchestrator must deny edit *')
-    for resource in ('**/openspec/changes/**', '**/.superpowers/**'):
+    for resource in ('**/openspec/changes/**', '**/stores/*/ledger/**'):
         check(has_rule(rules, 'edit', resource, 'allow'),
               f'orchestrator must allow edit {resource}')
+    edit_allows = sorted(rule.get('resource') for rule in rules
+                         if rule.get('action') == 'edit'
+                         and rule.get('effect') == 'allow')
+    check(edit_allows == ['**/openspec/changes/**', '**/stores/*/ledger/**'],
+          'orchestrator edit allow-list must be exactly '
+          f'**/openspec/changes/** and **/stores/*/ledger/**, got {edit_allows}')
+    check(not any('.superpowers' in (rule.get('resource') or '')
+                  for rule in rules),
+          'orchestrator must not allow or deny a .superpowers resource')
+    check(not has_rule(rules, 'edit', '**/ledger/**', 'allow'),
+          'orchestrator must not allow the broad **/ledger/** resource')
+    for rule in rules:
+        if rule.get('action') != 'edit':
+            continue
+        resource = rule.get('resource') or ''
+        check(not os.path.isabs(resource) and not resource.startswith('/'),
+              f'orchestrator edit resource must be relative: {resource}')
+
+    # The store-ledger allow is expressed relative to the drafting store, where
+    # store_path is stores/<id> and layout.ledger is ledger. Prove the rule the
+    # agent file actually declares matches a real artifact path, without ever
+    # printing the resolved root.
+    ledger_rules = [rule.get('resource') for rule in rules
+                    if rule.get('action') == 'edit'
+                    and rule.get('effect') == 'allow'
+                    and 'ledger' in (rule.get('resource') or '')]
+    check(len(ledger_rules) == 1,
+          'orchestrator must declare exactly one store-ledger edit allow')
+    ledger_root = None
+    try:
+        probe = subprocess.run(['drafting', 'path', '--ledger'],
+                               capture_output=True, text=True, timeout=10)
+        if probe.returncode == 0 and probe.stdout.strip():
+            ledger_root = probe.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        ledger_root = None
+    if ledger_root is None:
+        try:
+            local = json.loads(
+                (repo / '.devcontainer' / 'drafting.json').read_text())
+            base = local.get('path')
+            store_path = local.get('store_path')
+            ledger = (local.get('layout') or {}).get('ledger')
+            if base and store_path and ledger:
+                ledger_root = str(pathlib.Path(base) / store_path / ledger)
+        except (OSError, ValueError):
+            ledger_root = None
+    if ledger_root is None:
+        print('SKIP: store-ledger glob check (no ledger root resolved)')
+    elif ledger_rules:
+        sample = f'{ledger_root}/2026-12-13-example-slug'
+        check(fnmatch.fnmatch(sample, ledger_rules[0]),
+              'orchestrator store-ledger allow must match a real artifact path')
     check(not has_rule(rules, 'edit', '**/openspec/**', 'allow'),
           'orchestrator must not allow edit on all of **/openspec/**')
     check(has_rule(rules, 'subagent', '*', 'deny'),
@@ -1761,6 +2152,12 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
               'writing-commits-and-pull-requests', 'writing-readmes'):
     check(skill in found_skills, f'writing skill {skill} missing')
 
+agents_doc = ' '.join((repo / '.opencode' / 'AGENTS.md').read_text().split())
+check('Every control-plane agent except the orchestrator uses '
+      '`opencode-go/deepseek-v4.1-flash`; the orchestrator uses '
+      '`opencode-go/glm-5.3-flash`.' in agents_doc,
+      'AGENTS.md must document the per-agent model split')
+
 if errors:
     for error in errors:
         print(f'FAIL: {error}')
@@ -1793,6 +2190,12 @@ PY
   bash "$SCRIPT_DIR/docs-smoke.sh"
   say "T1i Git safe.directory"
   bash "$SCRIPT_DIR/git-safe-directory-test.sh"
+  say "T1j host-init"
+  bash -n "$SCRIPT_DIR/host-init-test.sh"
+  if [ ! -x "$SCRIPT_DIR/host-init-test.sh" ]; then
+    die "host-init-test.sh must be executable"
+  fi
+  bash "$SCRIPT_DIR/host-init-test.sh"
 }
 
 run_app_token() {
@@ -1829,7 +2232,12 @@ check_eq "identity: shell" /bin/bash "$(getent passwd developer | cut -d: -f7)"
 check "identity: passwordless sudo" sudo -n true
 check_eq "home" /home/developer "$HOME"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip; do
+check_eq "git system safe.directory" /workspace \
+  "$(git config --system --get-all safe.directory)"
+check "git system safe.directory: no wildcard" bash -c \
+  '! git config --system --get-all safe.directory | grep -qF "*"'
+
+for c in git curl yq glow bd opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip; do
   check "command: $c" command -v "$c"
 done
 
@@ -1837,13 +2245,18 @@ arg() { sed -n "s/^ARG $1=//p" /workspace/.devcontainer/Dockerfile | head -1 | t
 glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
+bd_expected="$(arg BD_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
+check "dockerfile: BD_VERSION" test -n "$bd_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check "run: bd" bd version
+check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
+check "run: sudo bd version" sudo -n bd version
 check "minikube absent" bash -c '! command -v minikube'
 check "package: bash-completion" dpkg -s bash-completion
 check "package: less" dpkg -s less
@@ -1948,7 +2361,7 @@ check_eq "env: STARSHIP_CONFIG" /workspace/.devcontainer/starship.toml "${STARSH
 check_eq "env: EDITOR" nvim "${EDITOR:-}"
 check_eq "env: KUBECONFIG" /home/developer/.kube/config "${KUBECONFIG:-}"
 
-for c in git curl yq glow opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
+for c in git curl yq glow bd opencode go node npm python3 uv bun fzf kind kubectx kubens kubectl helm gh docker ssh rg less nvim starship unzip zip gh-app-token gh-app drafting beads; do
   check "command: $c" command -v "$c"
 done
 check "run: gh-app-token help" gh-app-token --help
@@ -1964,13 +2377,16 @@ arg() { sed -n "s/^ARG $1=//p" /workspace/.devcontainer/Dockerfile | head -1 | t
 glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
+bd_expected="$(arg BD_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
+check "dockerfile: BD_VERSION" test -n "$bd_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
 check "minikube absent" bash -c '! command -v minikube'
 
 tz_expected="${TZ:-}"
@@ -2043,11 +2459,13 @@ assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
+runtime_models = {'orchestrator': 'glm-5.3-flash'}
 for name in expected:
     resolved = agents[name]['model']
     assert resolved.get('providerID') == 'opencode-go', name
     # OpenCode 2.3.0 reports the model id under 'id'; older shapes used 'model'.
-    assert resolved.get('id', resolved.get('model')) == 'deepseek-v4.1-flash', name
+    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
+    assert resolved.get('id', resolved.get('model')) == expected_id, name
 print('PASS: control-plane agents')
 PY
 then
@@ -2151,10 +2569,12 @@ assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
+runtime_models = {'orchestrator': 'glm-5.3-flash'}
 for name in expected:
     model = agents[name]['model']
     assert model.get('providerID') == 'opencode-go', name
-    assert model.get('id', model.get('model')) == 'deepseek-v4.1-flash', name
+    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
+    assert model.get('id', model.get('model')) == expected_id, name
 PY
       then
         pass "clone inheritance: agents, modes, and models"
@@ -2307,8 +2727,40 @@ run_idempotent() {
 }
 
 run_recreate() {
+  local cid
   say "T5b container recreate with persistent volumes"
   run_up
+  cid="$(container_id)"
+  # Write a sentinel into the persisted settings volume; the second up keeps
+  # named volumes, so it must survive.
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+mkdir -p "$HOME/.config/opencode"
+printf '%s\n' '{"theme":{"name":"smoke-sentinel"}}' > "$HOME/.config/opencode/cli.json"
+EOS
+  run_up
+  cid="$(container_id)"
+  say "T5b recreate persistence assertions"
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+set -uo pipefail
+fail=0
+pass() { printf 'PASS %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+cli="$HOME/.config/opencode/cli.json"
+if grep -qF 'smoke-sentinel' "$cli" 2>/dev/null; then
+  pass "recreate: cli.json sentinel survived"
+else
+  bad "recreate: cli.json sentinel lost"
+fi
+for link in agents/orchestrator.md skills/orchestration; do
+  target="$(readlink "$HOME/.config/opencode/$link" 2>/dev/null || true)"
+  case "$target" in
+    /workspace/.opencode/*) pass "recreate: $link link" ;;
+    *) bad "recreate: $link is not a control-plane symlink (got '${target:-missing}')" ;;
+  esac
+done
+if [ "$fail" -ne 0 ]; then echo "RECREATE FAILED"; exit 1; fi
+echo "RECREATE PASSED"
+EOS
   run_smoke
 }
 
@@ -2333,6 +2785,27 @@ run_fresh() {
   fi
   rm -f "$COPY/.dc-smoke-container-id"
   run_up
+  cid="$(container_id)"
+  say "T6 fresh-volume assertions"
+  devcontainer exec --container-id "$cid" -- bash -s <<'EOS'
+set -uo pipefail
+fail=0
+pass() { printf 'PASS %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+if test ! -e "$HOME/.config/opencode/cli.json"; then
+  pass "fresh: settings volume starts empty"
+else
+  bad "fresh: cli.json exists in a fresh settings volume"
+fi
+owner="$(stat -c '%U' "$HOME/.config/opencode" 2>/dev/null || true)"
+if [ "$owner" = developer ]; then
+  pass "fresh: settings directory owned by developer"
+else
+  bad "fresh: settings directory owner is '${owner:-missing}'"
+fi
+if [ "$fail" -ne 0 ]; then echo "FRESH FAILED"; exit 1; fi
+echo "FRESH PASSED"
+EOS
   run_smoke
 }
 

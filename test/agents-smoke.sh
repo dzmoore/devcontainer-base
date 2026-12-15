@@ -213,10 +213,10 @@ done
 
 # 6. The static devcontainer contract expects the narrowed orchestrator allow.
 devcontainer="test/devcontainer-smoke.sh"
-contains "$devcontainer" '**/openspec/changes/**' \
-  "devcontainer-smoke expects **/openspec/changes/**"
-absent "$devcontainer" "'**/openspec/**', '**/.superpowers/**'" \
-  "devcontainer-smoke no longer allows all of **/openspec/**"
+contains "$devcontainer" "'**/openspec/changes/**', '**/stores/*/ledger/**'" \
+  "devcontainer-smoke expects the store-ledger allow"
+absent "$devcontainer" '**/.superpowers/**' \
+  "devcontainer-smoke no longer expects **/.superpowers/**"
 absent "$devcontainer" '**/docs/superpowers/**' \
   "devcontainer-smoke no longer expects **/docs/superpowers/**"
 
@@ -225,7 +225,9 @@ for needle in \
   '^[a-z0-9][a-z0-9._-]*$' \
   'must not contain `..` or `/`' \
   'readlink -f' \
-  '<repo>/.superpowers/sdd/'; do
+  'drafting path --ledger' \
+  'ledger_root' \
+  '$ledger_root/'; do
   contains "$agents" "$needle" "AGENTS.md ledger rule contains: $needle"
 done
 
