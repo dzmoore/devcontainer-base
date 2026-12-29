@@ -119,12 +119,15 @@ for removed in \
 done
 
 # 2e. The Beads ledger: run it through the checkout helper, refuse a store with
-#     base provenance, accept only the bd range, and leave the real pilot to the
-#     manual gate.
+#     base provenance, accept only the bd range, qualify the `.drafting`
+#     fallback refusal as the Beads ledger (the markdown ledger's local-only
+#     warning stays distinct), and leave the real pilot to the manual gate.
 for needle in \
   '.devcontainer/bin/beads' \
   'beads init' \
   'beads sync' \
+  'beads issue' \
+  'Beads ledger' \
   '1.3.4' \
   '2.0' \
   'never installs' \
@@ -135,6 +138,15 @@ for needle in \
   'manual gate'; do
   contains "$agents" "$needle" "AGENTS.md documents Beads marker: $needle"
 done
+agents_flat="$(tr '\n' ' ' < "$agents" | sed 's/[[:space:]]\+/ /g')"
+if printf '%s\n' "$agents_flat" |
+   grep -qF -- 'refuse the `.drafting` fallback for the Beads ledger'; then
+  pass "AGENTS.md qualifies the .drafting fallback refusal as the Beads ledger"
+else
+  bad "AGENTS.md qualifies the .drafting fallback refusal as the Beads ledger"
+fi
+absent "$agents" 'refuse the `.drafting` fallback:' \
+  "AGENTS.md does not refuse the .drafting fallback without Beads qualification"
 
 # 3. The orchestrator prompt drops the plugin bootstrap and owns openspec/**.
 orchestrator=".opencode/agents/orchestrator.md"

@@ -170,18 +170,18 @@ or path. Start every planning flow with
 - Public files carry no private repository name, token, or credential-bearing
   URL.
 - The Beads ledger runs through `.devcontainer/bin/beads`: `beads init`,
-  `beads status`, `beads ready`, `beads sync`, `beads bootstrap`, and
-  `beads doctor`. The helper uses the checkout's own `drafting` helper and
-  resolves the store root with `drafting path --store-root`; never run `bd`
-  directly in the base.
-- Store provenance decides whether the ledger may run. Refuse a store that is
-  the base repository's worktree or that shares the base origin; the origin
-  comparison covers every fetch and push URL and normalizes ssh, https, scp,
-  and local-path forms, host case, a `.git` suffix, and a trailing slash. Refuse
-  a repository under the base checkout unless its drafting root is under the
-  base workspace clone root (`repos/`), and refuse the `.drafting` fallback: it
-  is local-only, unbacked, and unsynced. A Dolt push from any of them would
-  publish the ledger to the public base remote.
+  `beads status`, `beads ready`, `beads sync`, `beads bootstrap`,
+  `beads doctor`, and `beads issue`. The helper uses the checkout's own
+  `drafting` helper and resolves the store root with
+  `drafting path --store-root`; never run `bd` directly in the base.
+- Store provenance decides whether the Beads ledger may run. Refuse a store
+  that is the base repository's worktree or that shares the base origin; the
+  origin comparison covers every fetch and push URL and normalizes ssh, https,
+  scp, and local-path forms, host case, a `.git` suffix, and a trailing slash.
+  Refuse a repository under the base checkout unless its drafting root is under
+  the base workspace clone root (`repos/`), and refuse the `.drafting` fallback
+  for the Beads ledger: it is local-only, unbacked, and unsynced. A Dolt push
+  from any of them would publish the Beads ledger to the public base remote.
 - The helper requires `bd` in the range `>=1.3.4,<2.0` and never installs or
   upgrades it; a missing or out-of-range binary exits 1. The fake-`bd` smoke
   test proves the helper contract only; the real-`bd` pilot (init, a blocked

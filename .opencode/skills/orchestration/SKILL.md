@@ -147,6 +147,28 @@ Dispatch one implementer-role worker per task, using `implementer` or
 `implementer-intelligent`. Never run economical and intelligent implementers
 concurrently on the same task or shared files.
 
+## Beads task ledger
+
+During apply, maintain one Beads issue per `tasks.md` task through
+`.devcontainer/bin/beads`. Reconcile existing issues with `beads issue list`
+before creating anything; map each existing issue to its task and never create
+a duplicate. Create a missing issue with the title
+`<change>: T<N> <task title>` and a body that links `tasks.md` and names the
+task's verification command, passed through `--body-file -` (never pass the
+body on argv). Mirror task dependencies with
+`beads issue dep add <blocked> <blocker>`, and use `beads ready` to find the
+next unblocked task. Close an issue with `beads issue close` (with `--reason`)
+only after that task's `validator` PASS; an implementer's GREEN report alone
+never closes it.
+
+Never call `bd` directly. Never use the `.drafting` fallback for the Beads
+ledger: it is local-only, unbacked, and unsynced, and the markdown ledger's
+local-only warning stays separate. Stop Beads work and report on helper exits:
+exit 1 is an operational failure or missing prerequisite, such as a missing or
+out-of-range `bd` (never install or upgrade it), exit 3 is the provenance or
+fallback refusal, and exit 4 is a missing store. A `beads sync` push remains
+approval-gated.
+
 ## Worker mapping
 
 Dispatch the named control-plane agent below for each kind of work; where the

@@ -314,6 +314,11 @@ if printf '%s\n' "$policy_flat" | grep -qF 'opencode-go/'; then
 else
   pass "orchestration tier policy section omits exact model selectors"
 fi
+if printf '%s\n' "$policy_flat" | grep -qiF -- 'beads issue list'; then
+  bad "orchestration tier policy section remains bounded to the tier policy heading"
+else
+  pass "orchestration tier policy section remains bounded to the tier policy heading"
+fi
 
 orchestration_flat="$(tr '\n' ' ' < "$orchestration" |
   sed 's/[[:space:]]\+/ /g')"
@@ -340,6 +345,60 @@ for needle in \
     pass "orchestration uses tiered wording: $needle"
   else
     bad "orchestration uses tiered wording: $needle"
+  fi
+done
+
+# 11. The orchestration skill owns the Beads task-to-issue convention in one
+#     bounded top-level section, matching the Tasks map to beads issues
+#     requirement, including helper exit handling.
+beads_heading='## Beads task ledger'
+if grep -qxF -- "$beads_heading" "$orchestration"; then
+  pass "orchestration has the Beads task ledger heading"
+else
+  bad "orchestration has the Beads task ledger heading ($beads_heading missing)"
+fi
+beads_section="$(awk -v heading="$beads_heading" '
+  $0 == heading { in_section = 1; next }
+  in_section && /^## / { exit }
+  in_section { print }
+' "$orchestration")"
+if [ -n "$beads_section" ]; then
+  pass "orchestration Beads task ledger section is bounded and non-empty"
+else
+  bad "orchestration Beads task ledger section is bounded and non-empty"
+fi
+if printf '%s\n' "$beads_section" | grep -qE '^## '; then
+  bad "orchestration Beads task ledger section stops at the next top-level heading"
+else
+  pass "orchestration Beads task ledger section stops at the next top-level heading"
+fi
+beads_flat="$(printf '%s\n' "$beads_section" | tr '\n' ' ' |
+  sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  '.devcontainer/bin/beads' \
+  'beads issue list' \
+  '<change>: T<N> <task title>' \
+  '--body-file -' \
+  'beads issue dep add' \
+  'beads ready' \
+  '`validator` PASS' \
+  'reconcile' \
+  'duplicate' \
+  '`bd` directly' \
+  '`.drafting` fallback' \
+  'Beads ledger' \
+  'exit 1' \
+  'exit 3' \
+  'exit 4' \
+  'out-of-range' \
+  'provenance' \
+  'missing store' \
+  'approval-gated' \
+  'beads issue close'; do
+  if printf '%s\n' "$beads_flat" | grep -qiF -- "$needle"; then
+    pass "orchestration Beads task ledger section contains: $needle"
+  else
+    bad "orchestration Beads task ledger section contains: $needle"
   fi
 done
 
