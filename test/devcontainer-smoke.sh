@@ -2375,6 +2375,118 @@ def diagram_artifact_errors(repo_path):
     return errs
 
 
+DIAGRAM_README_HEADING = 'Control plane and agent workflow'
+DIAGRAM_MARKDOWN_IMAGE_RE = re.compile(
+    r'!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[^)]*)?\s*\)')
+DIAGRAM_MARKDOWN_LINK_RE = re.compile(
+    r'(?<!!)\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[^)]*)?\s*\)')
+
+
+def diagram_readme_errors(readme_text):
+    errs = []
+    section = section_text(readme_text, DIAGRAM_README_HEADING)
+    if section is None:
+        return [f'README.md missing the {DIAGRAM_README_HEADING} section']
+    section_images = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(section)]
+    section_links = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_LINK_RE.finditer(section)]
+    if diagram_png_rel not in section_images:
+        errs.append(
+            f'README.md {DIAGRAM_README_HEADING} section must embed '
+            f'{diagram_png_rel} as a Markdown image')
+    if diagram_src_rel not in section_links:
+        errs.append(
+            f'README.md {DIAGRAM_README_HEADING} section must link '
+            f'{diagram_src_rel}')
+    all_images = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(readme_text)]
+    if any('.excalidraw' in target.lower() for target in all_images):
+        errs.append(
+            'README.md must not embed a .excalidraw source as a Markdown image')
+    quick_start = find_heading(readme_text, 'Quick start')
+    png_images = [
+        m for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(readme_text)
+        if m.group(1) == diagram_png_rel]
+    if quick_start is None:
+        errs.append('README.md missing the Quick start section')
+    elif png_images and not any(m.start() > quick_start.end() for m in png_images):
+        errs.append(
+            f'README.md must place the {diagram_png_rel} image after the '
+            'Quick start heading')
+    return errs
+
+
+def diagram_readme_self_tests():
+    failures = []
+
+    def expect_rejection(name, errs, needle):
+        if not errs:
+            failures.append(f'{name}: expected rejection, got no errors')
+        elif not any(needle.lower() in str(err).lower() for err in errs):
+            failures.append(
+                f'{name}: expected error containing {needle!r}, got {errs!r}')
+
+    image = f'![Control-plane workflow diagram]({diagram_png_rel})'
+    link = f'[Editable Excalidraw source]({diagram_src_rel})'
+    valid = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'{link}\n'
+    )
+    valid_errors = diagram_readme_errors(valid)
+    if valid_errors:
+        failures.append(
+            f'valid README fixture: expected no errors, got {valid_errors!r}')
+
+    outside = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        'No diagram here.\n\n'
+        '### Other section\n\n'
+        f'{image}\n\n'
+        f'{link}\n'
+    )
+    outside_errors = diagram_readme_errors(outside)
+    expect_rejection(
+        'image outside section', outside_errors, 'must embed')
+    expect_rejection(
+        'source link outside section', outside_errors, 'must link')
+
+    missing_link = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n'
+    )
+    expect_rejection(
+        'missing source link', diagram_readme_errors(missing_link),
+        'must link')
+
+    embedded_source = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'![Workflow source]({diagram_src_rel})\n\n'
+        f'{link}\n'
+    )
+    expect_rejection(
+        'embedded excalidraw image', diagram_readme_errors(embedded_source),
+        'must not embed')
+
+    png_before_quick_start = (
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'{link}\n\n'
+        '## Quick start\n'
+    )
+    expect_rejection(
+        'image before Quick start',
+        diagram_readme_errors(png_before_quick_start),
+        'after the Quick start')
+    return failures
+
+
 def diagram_valid_fixture():
     def shape_pair(sid, kind, x, y, width, height, background,
                    label_id, label_text, arrow_ids=()):
@@ -2762,6 +2874,17 @@ if diagram_self_test_failures:
 else:
     print('PASS: diagram checker fault self-tests')
 errors.extend(diagram_artifact_errors(repo))
+diagram_readme_self_test_failures = diagram_readme_self_tests()
+if diagram_readme_self_test_failures:
+    for failure in diagram_readme_self_test_failures:
+        errors.append(f'diagram README checker self-test: {failure}')
+else:
+    print('PASS: diagram README checker self-tests')
+errors.extend(diagram_readme_errors(readme_text))
+for rel in (diagram_png_rel, diagram_src_rel):
+    target = repo / rel
+    check(target.is_file() and not target.is_symlink(),
+          f'README.md diagram target {rel} must be an existing regular file')
 
 if errors:
     for e in errors:

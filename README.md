@@ -123,6 +123,12 @@ The repository is a base configuration, not a published container image. It has 
 
 `.opencode/` is the canonical control plane. `post-create.sh` symlinks its global config, agents, and skills into `~/.config/opencode/`, so the workspace and every clone under `/workspace/repos` use the same agents and skills.
 
+![Control-plane workflow with OpenSpec planning, Beads task tracking, model tier choice, and validation gates](docs/diagrams/control-plane-workflow.png)
+
+The diagram covers the orchestrator's OpenSpec change and Beads issue planning, the tier decision, and the validator PASS and FAIL/rework loop into the copy-writer and security-reviewer gates. The agent table below lists the specialist roles that are not drawn as boxes.
+
+[Editable Excalidraw source](docs/diagrams/control-plane-workflow.excalidraw)
+
 The base has no local `openspec/` root, and its control-plane specs and changes live in its source store at `<drafting root>/stores/<store-id>/`. `.devcontainer/Dockerfile` installs the pinned OpenSpec 2.1.1 standalone binary at `/usr/local/bin/openspec`, so the CLI does not depend on the nvm-managed Node.js. `post-create.sh` verifies the exact `2.1.1` version instead of installing it.
 
 Resolve the planning root and store ID from the helper before planning:
@@ -290,6 +296,8 @@ docker volume rm opencode-config
 | `docs/migrations/2026-11-20-openspec.md` | OpenSpec adoption for an existing adopter checkout |
 | `docs/migrations/2026-11-21-node-nvm.md` | Node.js, nvm, OpenSpec, and pnpm migration steps for an existing checkout |
 | `docs/migrations/2026-12-07-drafting-store.md` | Rootless base migration: resolve the store root, set `store_path`, and route OpenSpec commands |
+| `docs/diagrams/control-plane-workflow.png` | Rendered control-plane workflow diagram embedded in the README |
+| `docs/diagrams/control-plane-workflow.excalidraw` | Editable Excalidraw source for the control-plane workflow diagram |
 | `NOTICE` | Third-party writing skills and OpenSpec attribution |
 | `scripts/render-excalidraw.sh` | Render `.excalidraw` sources to PNG beside them |
 | `scripts/update-writing-skills.sh` | Refresh or verify the vendored writing skills |
