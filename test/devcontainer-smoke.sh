@@ -1892,6 +1892,877 @@ for p in (repo / '.devcontainer').glob('*'):
         if '/home/vscode' in text or 'vscode:vscode' in text:
             errors.append(f'vscode path/user reference in {p.relative_to(repo)}')
 
+# --- control-plane workflow diagram ---
+diagram_src_rel = 'docs/diagrams/control-plane-workflow.excalidraw'
+diagram_png_rel = 'docs/diagrams/control-plane-workflow.png'
+DIAGRAM_SHAPES = {'rectangle', 'diamond', 'ellipse'}
+DIAGRAM_BOUND_CONTAINERS = DIAGRAM_SHAPES | {'arrow'}
+DIAGRAM_BG_COLORS = {
+    '#a5d8ff', '#b2f2bb', '#ffd43b', '#ffc9c9', '#e9ecef', 'transparent'}
+DIAGRAM_MAX_ACTIVE = 24
+DIAGRAM_FONT_FAMILY = 5
+DIAGRAM_FONT_MIN = 16
+DIAGRAM_FONT_MAX = 24
+
+
+def diagram_is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def diagram_is_font_size(value):
+    return (diagram_is_number(value)
+            and DIAGRAM_FONT_MIN <= value <= DIAGRAM_FONT_MAX)
+
+
+def diagram_has_token(text, token):
+    pattern = r'(?<![A-Za-z0-9_-])' + re.escape(token) + r'(?![A-Za-z0-9_-])'
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def diagram_source_errors(raw):
+    errs = []
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode('utf-8')
+        except UnicodeDecodeError as exc:
+            return [f'diagram source must be UTF-8 JSON: {exc}']
+    if not isinstance(raw, str):
+        return ['diagram source must be JSON text']
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        return [f'diagram source is not valid JSON: {exc}']
+    if not isinstance(data, dict):
+        return ['diagram source top-level value must be an object']
+    if data.get('type') != 'excalidraw':
+        errs.append(
+            f"diagram source type must be 'excalidraw', got {data.get('type')!r}")
+    if data.get('version') != 2:
+        errs.append(f'diagram source version must be 2, got {data.get("version")!r}')
+    app_state = data.get('appState')
+    if not isinstance(app_state, dict):
+        errs.append('diagram source appState must be an object')
+    else:
+        view_bg = app_state.get('viewBackgroundColor')
+        if not (isinstance(view_bg, str) and view_bg.lower() == '#ffffff'):
+            errs.append(
+                f'diagram appState viewBackgroundColor must be #ffffff, got {view_bg!r}')
+    files = data.get('files')
+    if not isinstance(files, dict):
+        errs.append('diagram source files must be an object')
+    elements = data.get('elements')
+    if not isinstance(elements, list):
+        errs.append('diagram source elements must be a list')
+        return errs
+
+    parsed = []
+    seen_ids = set()
+    duplicate_ids = set()
+    for index, elem in enumerate(elements):
+        if not isinstance(elem, dict):
+            errs.append(f'diagram element {index} must be an object')
+            continue
+        elem_id = elem.get('id')
+        if not isinstance(elem_id, str) or not elem_id.strip():
+            errs.append(f'diagram element {index} missing a non-empty string id')
+            continue
+        if elem_id in seen_ids and elem_id not in duplicate_ids:
+            errs.append(f'diagram contains duplicate element id {elem_id!r}')
+            duplicate_ids.add(elem_id)
+        seen_ids.add(elem_id)
+        if elem.get('isDeleted'):
+            errs.append(f'diagram contains deleted tombstone {elem_id!r}')
+        parsed.append(elem)
+
+    active = [e for e in parsed if not e.get('isDeleted')]
+    if len(active) > DIAGRAM_MAX_ACTIVE:
+        errs.append(
+            f'diagram has {len(active)} active elements, max {DIAGRAM_MAX_ACTIVE}')
+    by_id = {e['id']: e for e in active}
+
+    for elem in active:
+        bound = elem.get('boundElements')
+        if bound is not None and not isinstance(bound, list):
+            errs.append(
+                f'diagram element {elem["id"]!r} boundElements must be a list or null')
+        elif isinstance(bound, list) and any(not isinstance(item, dict) for item in bound):
+            errs.append(
+                f'diagram element {elem["id"]!r} boundElements entries must be objects')
+
+    def bound_entries(elem):
+        bound = elem.get('boundElements')
+        if not isinstance(bound, list):
+            return []
+        return [item for item in bound if isinstance(item, dict)]
+
+    shapes = [e for e in active if e.get('type') in DIAGRAM_SHAPES]
+    texts = [e for e in active if e.get('type') == 'text']
+    arrows = [e for e in active if e.get('type') == 'arrow']
+    text_by_id = {t['id']: t for t in texts}
+
+    def arrow_labels(arrow):
+        aid = arrow['id']
+        return [
+            label for label in texts
+            if label.get('containerId') == aid
+            and isinstance(label.get('text'), str)
+            and any(entry.get('type') == 'text' and entry.get('id') == label['id']
+                    for entry in bound_entries(arrow))
+        ]
+
+    def shape_label_text(shape):
+        sid = shape['id']
+        return '\n'.join(
+            label.get('text') for label in texts
+            if label.get('containerId') == sid
+            and isinstance(label.get('text'), str))
+
+    for text_elem in texts:
+        tid = text_elem['id']
+        text_value = text_elem.get('text')
+        if not isinstance(text_value, str) or not text_value.strip():
+            errs.append(f'diagram text {tid!r} must have non-empty text')
+        font_family = text_elem.get('fontFamily')
+        if not (diagram_is_number(font_family)
+                and font_family == DIAGRAM_FONT_FAMILY):
+            errs.append(
+                f'diagram text {tid!r} fontFamily must be {DIAGRAM_FONT_FAMILY}, got {font_family!r}')
+        font_size = text_elem.get('fontSize')
+        if not diagram_is_font_size(font_size):
+            errs.append(
+                f'diagram text {tid!r} fontSize must be {DIAGRAM_FONT_MIN}-{DIAGRAM_FONT_MAX}, got {font_size!r}')
+
+    for shape in shapes:
+        sid = shape['id']
+        if 'text' in shape:
+            errs.append(
+                f'diagram shape {sid!r} must not carry an inline text property')
+        entries = bound_entries(shape)
+        listed_text_ids = [
+            entry.get('id') for entry in entries if entry.get('type') == 'text']
+        container_texts = [t for t in texts if t.get('containerId') == sid]
+        if len(container_texts) != 1:
+            errs.append(
+                f'diagram shape {sid!r} must have exactly one bound text element, found {len(container_texts)}')
+        if len(listed_text_ids) != 1:
+            errs.append(
+                f'diagram shape {sid!r} boundElements must list exactly one bound text element, found {len(listed_text_ids)}')
+        for listed_id in listed_text_ids:
+            listed_text = (text_by_id.get(listed_id)
+                           if isinstance(listed_id, str) else None)
+            if listed_text is None:
+                errs.append(
+                    f'diagram shape {sid!r} boundElements lists missing text {listed_id!r}')
+            elif listed_text.get('containerId') != sid:
+                errs.append(
+                    f'diagram shape {sid!r} boundElements text {listed_id!r} has a non-reciprocal containerId')
+        if len(container_texts) == 1 and len(listed_text_ids) == 1:
+            if container_texts[0]['id'] != listed_text_ids[0]:
+                errs.append(
+                    f'diagram shape {sid!r} label {container_texts[0]["id"]!r} is not reciprocal with boundElements text {listed_text_ids[0]!r}')
+
+    for arrow in arrows:
+        aid = arrow['id']
+        stroke = arrow.get('strokeColor')
+        if not (isinstance(stroke, str) and stroke.lower() == '#1e1e1e'):
+            errs.append(
+                f'diagram arrow {aid!r} strokeColor must be #1e1e1e, got {stroke!r}')
+        roughness = arrow.get('roughness')
+        if not (diagram_is_number(roughness) and roughness == 1):
+            errs.append(
+                f'diagram arrow {aid!r} roughness must be 1, got {roughness!r}')
+        stroke_width = arrow.get('strokeWidth')
+        if not (diagram_is_number(stroke_width) and stroke_width == 2):
+            errs.append(
+                f'diagram arrow {aid!r} strokeWidth must be 2, got {stroke_width!r}')
+        points = arrow.get('points')
+        if not isinstance(points, list) or len(points) < 2:
+            errs.append(f'diagram arrow {aid!r} must have at least two points')
+        else:
+            first = points[0]
+            if not (isinstance(first, (list, tuple)) and len(first) == 2
+                    and all(diagram_is_number(v) and v == 0 for v in first)):
+                errs.append(
+                    f'diagram arrow {aid!r} points must start with numeric [0, 0], got {first!r}')
+        for field in ('startBinding', 'endBinding'):
+            binding = arrow.get(field)
+            target_id = binding.get('elementId') if isinstance(binding, dict) else None
+            if not isinstance(target_id, str) or not target_id:
+                errs.append(f'diagram arrow {aid!r} missing {field} elementId')
+                continue
+            if target_id not in by_id:
+                errs.append(
+                    f'diagram arrow {aid!r} {field} references unknown element {target_id!r}')
+                continue
+            target = by_id[target_id]
+            if target.get('type') not in DIAGRAM_SHAPES:
+                errs.append(
+                    f'diagram arrow {aid!r} {field} must bind to an active non-arrow shape, got {target.get("type")!r}')
+                continue
+            if not any(entry.get('type') == 'arrow' and entry.get('id') == aid
+                       for entry in bound_entries(target)):
+                errs.append(
+                    f'diagram arrow {aid!r} must be listed in {field} shape {target_id!r} boundElements')
+        for entry in bound_entries(arrow):
+            if entry.get('type') != 'text':
+                continue
+            label_id = entry.get('id')
+            label = text_by_id.get(label_id) if isinstance(label_id, str) else None
+            if label is None:
+                errs.append(
+                    f'diagram arrow {aid!r} boundElements lists missing text {label_id!r}')
+            elif label.get('containerId') != aid:
+                errs.append(
+                    f'diagram arrow {aid!r} boundElements lists text {label_id!r} with a non-reciprocal containerId')
+
+    for text_elem in texts:
+        tid = text_elem['id']
+        container_id = text_elem.get('containerId')
+        if not isinstance(container_id, str) or not container_id:
+            errs.append(
+                f'diagram text {tid!r} must be bound to a shape or arrow, got containerId {container_id!r}')
+            continue
+        container = by_id.get(container_id)
+        if container is None:
+            errs.append(
+                f'diagram text {tid!r} must be bound to an active shape or arrow, containerId {container_id!r} is unknown')
+            continue
+        container_type = container.get('type')
+        if container_type in DIAGRAM_SHAPES:
+            if not any(entry.get('type') == 'text' and entry.get('id') == tid
+                       for entry in bound_entries(container)):
+                errs.append(
+                    f'diagram text {tid!r} must be listed in shape {container_id!r} boundElements')
+        elif container_type == 'arrow':
+            if not any(entry.get('type') == 'text' and entry.get('id') == tid
+                       for entry in bound_entries(container)):
+                errs.append(
+                    f'diagram arrow label {tid!r} must be listed in arrow {container_id!r} boundElements')
+            label_position = text_elem.get('labelPosition')
+            if not (diagram_is_number(label_position) and label_position == 0.5):
+                errs.append(
+                    f'diagram arrow label {tid!r} labelPosition must be 0.5, got {label_position!r}')
+        else:
+            errs.append(
+                f'diagram text {tid!r} must be bound to a shape or arrow, got container type {container_type!r}')
+
+    outgoing_from_diamond = {}
+    for arrow in arrows:
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        if not isinstance(start_id, str) or not isinstance(end_id, str):
+            continue
+        start_target = by_id.get(start_id)
+        end_target = by_id.get(end_id)
+        if (start_target is not None and start_target.get('type') == 'diamond'
+                and end_target is not None
+                and end_target.get('type') in DIAGRAM_SHAPES):
+            outgoing_from_diamond[start_id] = (
+                outgoing_from_diamond.get(start_id, 0) + 1)
+    if not any(count >= 2 for count in outgoing_from_diamond.values()):
+        errs.append(
+            'diagram must have at least one diamond with at least two outgoing bound arrows')
+
+    boxes = []
+    for shape in shapes:
+        sid = shape['id']
+        values = [shape.get(key) for key in ('x', 'y', 'width', 'height')]
+        if (not all(diagram_is_number(v) for v in values)
+                or values[2] <= 0 or values[3] <= 0):
+            errs.append(
+                f'diagram shape {sid!r} must have numeric x, y, width, height with positive size')
+            continue
+        boxes.append((sid, values[0], values[1], values[2], values[3]))
+    for i in range(len(boxes)):
+        sid_a, ax, ay, aw, ah = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            sid_b, bx, by, bw, bh = boxes[j]
+            if ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah:
+                errs.append(f'diagram shapes {sid_a!r} and {sid_b!r} overlap')
+
+    for shape in shapes:
+        sid = shape['id']
+        background = shape.get('backgroundColor')
+        if not (isinstance(background, str)
+                and background.lower() in DIAGRAM_BG_COLORS):
+            errs.append(
+                f'diagram shape {sid!r} backgroundColor must use the palette, got {background!r}')
+        fill_style = shape.get('fillStyle')
+        if fill_style != 'solid':
+            errs.append(
+                f'diagram shape {sid!r} fillStyle must be solid, got {fill_style!r}')
+        stroke = shape.get('strokeColor')
+        if not (isinstance(stroke, str) and stroke.lower() == '#1e1e1e'):
+            errs.append(
+                f'diagram shape {sid!r} strokeColor must be #1e1e1e, got {stroke!r}')
+        roughness = shape.get('roughness')
+        if not (diagram_is_number(roughness) and roughness == 1):
+            errs.append(
+                f'diagram shape {sid!r} roughness must be 1, got {roughness!r}')
+        stroke_width = shape.get('strokeWidth')
+        if not (diagram_is_number(stroke_width) and stroke_width == 2):
+            errs.append(
+                f'diagram shape {sid!r} strokeWidth must be 2, got {stroke_width!r}')
+
+    bound_texts = [
+        t for t in texts
+        if isinstance(t.get('containerId'), str)
+        and by_id.get(t['containerId'], {}).get('type') in DIAGRAM_BOUND_CONTAINERS
+    ]
+    bound_label_text = '\n'.join(
+        t.get('text') for t in bound_texts if isinstance(t.get('text'), str))
+    for token in ('OpenSpec', 'Beads', 'design', 'implementer',
+                  'design-intelligent', 'implementer-intelligent',
+                  'override', 'validator', 'copy-writer', 'security-reviewer',
+                  'PASS'):
+        if not diagram_has_token(bound_label_text, token):
+            errs.append(
+                f'diagram bound labels missing semantic token {token!r}')
+    if not re.search(r'(?<![A-Za-z0-9_])(?:complexity|risk)(?![A-Za-z0-9_])',
+                     bound_label_text, re.IGNORECASE):
+        errs.append(
+            "diagram bound labels missing semantic token 'complexity' or 'risk'")
+
+    decision_missing = None
+    for diamond in (shape for shape in shapes if shape.get('type') == 'diamond'):
+        branch_labels = []
+        for arrow in arrows:
+            start = arrow.get('startBinding')
+            end = arrow.get('endBinding')
+            start_id = start.get('elementId') if isinstance(start, dict) else None
+            end_id = end.get('elementId') if isinstance(end, dict) else None
+            if start_id != diamond['id']:
+                continue
+            end_target = by_id.get(end_id) if isinstance(end_id, str) else None
+            if (end_target is None
+                    or end_target.get('type') not in DIAGRAM_SHAPES):
+                continue
+            branch_labels.extend(
+                ' '.join(label['text'].split()).lower()
+                for label in arrow_labels(arrow))
+        missing = [
+            branch for branch in ('no (default)', 'yes')
+            if branch not in branch_labels
+        ]
+        if not missing:
+            decision_missing = []
+            break
+        if decision_missing is None or len(missing) < len(decision_missing):
+            decision_missing = missing
+    if decision_missing is None:
+        decision_missing = ['no (default)', 'yes']
+    if decision_missing:
+        missing_text = ', '.join(repr(branch) for branch in decision_missing)
+        errs.append(
+            "diagram decision diamond outgoing arrows must carry bound labels "
+            f"'no (default)' and 'yes' (missing {missing_text})")
+
+    validator_shape_ids = {
+        shape['id'] for shape in shapes
+        if diagram_has_token(shape_label_text(shape), 'validator')}
+    gate_shape_ids = {
+        shape['id'] for shape in shapes
+        if (diagram_has_token(shape_label_text(shape), 'copy-writer')
+            or diagram_has_token(shape_label_text(shape), 'security-reviewer'))}
+    pass_arrow_found = False
+    for arrow in arrows:
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        if (not isinstance(start_id, str) or not isinstance(end_id, str)
+                or start_id not in validator_shape_ids
+                or end_id not in gate_shape_ids):
+            continue
+        if any(diagram_has_token(label['text'], 'PASS')
+               for label in arrow_labels(arrow)):
+            pass_arrow_found = True
+            break
+    if not pass_arrow_found:
+        errs.append(
+            'diagram must include a validator-to-gates arrow with a bound text label containing PASS')
+
+    rework_found = False
+    for arrow in arrows:
+        if arrow.get('strokeStyle') != 'dashed':
+            continue
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        start_target = by_id.get(start_id) if isinstance(start_id, str) else None
+        end_target = by_id.get(end_id) if isinstance(end_id, str) else None
+        if (start_target is None or start_target.get('type') not in DIAGRAM_SHAPES
+                or end_target is None
+                or end_target.get('type') not in DIAGRAM_SHAPES):
+            continue
+        if any(diagram_has_token(label['text'], 'fail')
+               and diagram_has_token(label['text'], 'rework')
+               for label in arrow_labels(arrow)):
+            rework_found = True
+            break
+    if not rework_found:
+        errs.append(
+            'diagram must include a dashed FAIL/rework arrow labeled and bound at both ends')
+
+    return errs
+
+
+def diagram_png_errors(raw):
+    if not isinstance(raw, (bytes, bytearray)):
+        return ['diagram PNG must be bytes']
+    data = bytes(raw)
+    signature = b'\x89PNG\r\n\x1a\n'
+    if len(data) < 24:
+        return ['diagram PNG is too short to contain a signature and IHDR header']
+    errs = []
+    if data[:8] != signature:
+        errs.append('diagram PNG signature must be \\x89PNG\\r\\n\\x1a\\n')
+    if data[12:16] != b'IHDR':
+        errs.append('diagram PNG must have an IHDR chunk at bytes 12:16')
+    width = int.from_bytes(data[16:20], 'big')
+    height = int.from_bytes(data[20:24], 'big')
+    if width <= 0 or height <= 0:
+        errs.append(
+            f'diagram PNG dimensions must be positive, got {width}x{height}')
+    return errs
+
+
+def diagram_file_errors(path, rel):
+    if path.is_symlink():
+        return [f'{rel} must be a regular file, not a symlink']
+    if not path.exists():
+        return [f'{rel} missing']
+    if not path.is_file():
+        return [f'{rel} must be a regular file']
+    return []
+
+
+def diagram_artifact_errors(repo_path):
+    errs = []
+    src_path = repo_path / diagram_src_rel
+    png_path = repo_path / diagram_png_rel
+    src_file_errors = diagram_file_errors(src_path, diagram_src_rel)
+    errs.extend(src_file_errors)
+    if not src_file_errors:
+        try:
+            source_raw = src_path.read_bytes()
+        except OSError as exc:
+            errs.append(f'{diagram_src_rel} could not be read: {exc}')
+        else:
+            if not source_raw:
+                errs.append(f'{diagram_src_rel} must not be empty')
+            else:
+                errs.extend(
+                    f'{diagram_src_rel}: {msg}'
+                    for msg in diagram_source_errors(source_raw))
+    png_file_errors = diagram_file_errors(png_path, diagram_png_rel)
+    errs.extend(png_file_errors)
+    if not png_file_errors:
+        try:
+            png_raw = png_path.read_bytes()
+        except OSError as exc:
+            errs.append(f'{diagram_png_rel} could not be read: {exc}')
+        else:
+            if len(png_raw) <= 1000:
+                errs.append(
+                    f'{diagram_png_rel} must be larger than 1000 bytes, got {len(png_raw)}')
+            errs.extend(
+                f'{diagram_png_rel}: {msg}'
+                for msg in diagram_png_errors(png_raw))
+    return errs
+
+
+def diagram_valid_fixture():
+    def shape_pair(sid, kind, x, y, width, height, background,
+                   label_id, label_text, arrow_ids=()):
+        shape_elem = {
+            'id': sid,
+            'type': kind,
+            'x': x,
+            'y': y,
+            'width': width,
+            'height': height,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': background,
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': {'type': 3} if kind == 'rectangle' else None,
+            'boundElements': [{'type': 'text', 'id': label_id}]
+                              + [{'type': 'arrow', 'id': aid} for aid in arrow_ids],
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+        }
+        label_elem = {
+            'id': label_id,
+            'type': 'text',
+            'x': x + 10,
+            'y': y + 10,
+            'width': width - 20,
+            'height': height - 20,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': 'transparent',
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': None,
+            'boundElements': None,
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+            'text': label_text,
+            'originalText': label_text,
+            'fontSize': 18,
+            'fontFamily': 5,
+            'textAlign': 'center',
+            'verticalAlign': 'middle',
+            'containerId': sid,
+            'lineHeight': 1.25,
+            'baseline': 18,
+        }
+        return [shape_elem, label_elem]
+
+    def arrow_pair(aid, start_id, end_id, label=None, dashed=False):
+        arrow_elem = {
+            'id': aid,
+            'type': 'arrow',
+            'x': 0,
+            'y': 0,
+            'width': 0,
+            'height': 100,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': 'transparent',
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'dashed' if dashed else 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': {'type': 2},
+            'boundElements': ([{'type': 'text', 'id': f'{aid}-label'}]
+                              if label is not None else None),
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+            'points': [[0, 0], [0, 100]],
+            'lastCommittedPoint': None,
+            'startBinding': {
+                'elementId': start_id, 'mode': 'orbit', 'fixedPoint': [0.5, 1]},
+            'endBinding': {
+                'elementId': end_id, 'mode': 'orbit', 'fixedPoint': [0.5, 0]},
+            'startArrowhead': None,
+            'endArrowhead': 'arrow',
+        }
+        elems = [arrow_elem]
+        if label is not None:
+            elems.append({
+                'id': f'{aid}-label',
+                'type': 'text',
+                'x': 0,
+                'y': 0,
+                'width': 120,
+                'height': 24,
+                'angle': 0,
+                'strokeColor': '#1e1e1e',
+                'backgroundColor': 'transparent',
+                'fillStyle': 'solid',
+                'strokeWidth': 2,
+                'strokeStyle': 'solid',
+                'roughness': 1,
+                'opacity': 100,
+                'groupIds': [],
+                'frameId': None,
+                'roundness': None,
+                'boundElements': None,
+                'updated': 1706659200000,
+                'link': None,
+                'locked': False,
+                'isDeleted': False,
+                'text': label,
+                'originalText': label,
+                'fontSize': 16,
+                'fontFamily': 5,
+                'textAlign': 'center',
+                'verticalAlign': 'middle',
+                'containerId': aid,
+                'lineHeight': 1.25,
+                'baseline': 15,
+                'labelPosition': 0.5,
+            })
+        return elems
+
+    elements = []
+    elements += shape_pair(
+        'plan', 'rectangle', 40, 40, 260, 100, '#a5d8ff',
+        'plan-label', 'Orchestrator plans OpenSpec change and Beads issues',
+        ('plan-to-decision',))
+    elements += shape_pair(
+        'decision', 'diamond', 380, 30, 220, 140, '#ffd43b',
+        'decision-label', 'Tier decision: override or complexity/risk guard',
+        ('plan-to-decision', 'decision-to-economical', 'decision-to-intelligent'))
+    elements += shape_pair(
+        'economical', 'rectangle', 40, 240, 260, 100, '#b2f2bb',
+        'economical-label', 'Economical workers: design and implementer',
+        ('decision-to-economical', 'economical-to-validator', 'validator-rework'))
+    elements += shape_pair(
+        'intelligent', 'rectangle', 380, 240, 300, 100, '#b2f2bb',
+        'intelligent-label',
+        'Intelligent workers: design-intelligent and implementer-intelligent',
+        ('decision-to-intelligent', 'intelligent-to-validator'))
+    elements += shape_pair(
+        'validator', 'rectangle', 40, 420, 320, 100, '#e9ecef',
+        'validator-label', 'validator: PASS closes Beads; FAIL reworks',
+        ('economical-to-validator', 'intelligent-to-validator',
+         'validator-to-gates', 'validator-rework'))
+    elements += shape_pair(
+        'gates', 'rectangle', 440, 420, 300, 100, '#ffc9c9',
+        'gates-label', 'Gates: copy-writer then security-reviewer',
+        ('validator-to-gates',))
+    elements += arrow_pair('plan-to-decision', 'plan', 'decision')
+    elements += arrow_pair(
+        'decision-to-economical', 'decision', 'economical', 'no (default)')
+    elements += arrow_pair(
+        'decision-to-intelligent', 'decision', 'intelligent', 'yes')
+    elements += arrow_pair(
+        'economical-to-validator', 'economical', 'validator')
+    elements += arrow_pair(
+        'intelligent-to-validator', 'intelligent', 'validator')
+    elements += arrow_pair(
+        'validator-to-gates', 'validator', 'gates', 'PASS')
+    elements += arrow_pair(
+        'validator-rework', 'validator', 'economical',
+        'validator FAIL: rework', dashed=True)
+    return {
+        'type': 'excalidraw',
+        'version': 2,
+        'source': 'https://excalidraw.com',
+        'elements': elements,
+        'appState': {'viewBackgroundColor': '#ffffff', 'gridSize': 20},
+        'files': {},
+    }
+
+
+def diagram_png_fixture(width=640, height=400):
+    return (b'\x89PNG\r\n\x1a\n'
+            + (13).to_bytes(4, 'big')
+            + b'IHDR'
+            + width.to_bytes(4, 'big')
+            + height.to_bytes(4, 'big')
+            + b'\x08\x06\x00\x00\x00'
+            + b'\x00\x00\x00\x00')
+
+
+def diagram_checker_self_tests():
+    failures = []
+
+    def expect_rejection(name, errs, needle):
+        if not errs:
+            failures.append(f'{name}: expected rejection, got no errors')
+        elif not any(needle.lower() in str(err).lower() for err in errs):
+            failures.append(
+                f'{name}: expected error containing {needle!r}, got {errs!r}')
+
+    def source_for(data):
+        return diagram_source_errors(json.dumps(data).encode('utf-8'))
+
+    def drop_arrow_label(fixture, arrow_id, label_id):
+        fixture['elements'] = [
+            elem for elem in fixture['elements']
+            if not (elem.get('type') == 'text' and elem.get('id') == label_id)
+        ]
+        for elem in fixture['elements']:
+            if elem.get('id') == arrow_id:
+                kept = [
+                    entry for entry in (elem.get('boundElements') or [])
+                    if not (entry.get('type') == 'text'
+                            and entry.get('id') == label_id)
+                ]
+                elem['boundElements'] = kept or None
+
+    base = diagram_valid_fixture()
+    base_errors = source_for(base)
+    if base_errors:
+        failures.append(f'valid fixture: expected no errors, got {base_errors!r}')
+    png = diagram_png_fixture()
+    png_errors = diagram_png_errors(png)
+    if png_errors:
+        failures.append(f'valid PNG fixture: expected no errors, got {png_errors!r}')
+
+    expect_rejection('bad JSON', diagram_source_errors(b'{"type":'), 'valid JSON')
+    bad_envelope = diagram_valid_fixture()
+    bad_envelope['type'] = 'drawing'
+    bad_envelope['version'] = 1
+    bad_envelope_errors = source_for(bad_envelope)
+    expect_rejection('bad envelope type', bad_envelope_errors, 'type')
+    expect_rejection('bad envelope version', bad_envelope_errors, 'version')
+
+    duplicate = diagram_valid_fixture()
+    duplicate['elements'].append(
+        json.loads(json.dumps(duplicate['elements'][0])))
+    expect_rejection('duplicate IDs', source_for(duplicate), 'duplicate')
+
+    over_limit = diagram_valid_fixture()
+    for extra in (1, 2):
+        over_limit['elements'].append(
+            {'id': f'extra-line-{extra}', 'type': 'line'})
+    expect_rejection(
+        '>24 active elements', source_for(over_limit), 'active elements')
+
+    missing_label = diagram_valid_fixture()
+    missing_label['elements'] = [
+        e for e in missing_label['elements'] if e.get('id') != 'plan-label']
+    for elem in missing_label['elements']:
+        if elem.get('id') == 'plan':
+            elem['boundElements'] = [
+                entry for entry in (elem.get('boundElements') or [])
+                if entry.get('id') != 'plan-label']
+    expect_rejection('missing bound label', source_for(missing_label), 'bound text')
+
+    wrong_font = diagram_valid_fixture()
+    for elem in wrong_font['elements']:
+        if elem.get('id') == 'plan-label':
+            elem['fontFamily'] = 1
+    expect_rejection('wrong font', source_for(wrong_font), 'fontFamily')
+
+    wrong_size = diagram_valid_fixture()
+    for elem in wrong_size['elements']:
+        if elem.get('id') == 'plan-label':
+            elem['fontSize'] = 40
+    expect_rejection('wrong font size', source_for(wrong_size), 'fontSize')
+
+    missing_binding = diagram_valid_fixture()
+    for elem in missing_binding['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem.pop('startBinding', None)
+    expect_rejection(
+        'missing arrow binding', source_for(missing_binding), 'startBinding')
+
+    overlap = diagram_valid_fixture()
+    for elem in overlap['elements']:
+        if elem.get('id') == 'economical':
+            elem['y'] = 100
+    expect_rejection('overlapping boxes', source_for(overlap), 'overlap')
+
+    bad_palette = diagram_valid_fixture()
+    for elem in bad_palette['elements']:
+        if elem.get('id') == 'plan':
+            elem['backgroundColor'] = '#ff00ff'
+    expect_rejection('bad palette', source_for(bad_palette), 'palette')
+
+    bad_canvas = diagram_valid_fixture()
+    bad_canvas['appState']['viewBackgroundColor'] = '#000000'
+    expect_rejection(
+        'bad canvas background', source_for(bad_canvas), 'viewBackgroundColor')
+
+    no_rework = diagram_valid_fixture()
+    for elem in no_rework['elements']:
+        if elem.get('id') == 'validator-rework':
+            elem['strokeStyle'] = 'solid'
+    expect_rejection('missing dashed rework path', source_for(no_rework), 'dashed')
+
+    missing_marker = diagram_valid_fixture()
+    for elem in missing_marker['elements']:
+        if elem.get('id') == 'gates-label':
+            elem['text'] = 'Gates: copy-writer'
+    expect_rejection(
+        'missing semantic marker', source_for(missing_marker), 'security-reviewer')
+
+    hyphen_siblings = diagram_valid_fixture()
+    for elem in hyphen_siblings['elements']:
+        if elem.get('id') == 'economical-label':
+            elem['text'] = 'Economical workers'
+    hyphen_errors = source_for(hyphen_siblings)
+    expect_rejection('design token boundary', hyphen_errors, "'design'")
+    expect_rejection('implementer token boundary', hyphen_errors, "'implementer'")
+
+    missing_pass_arrow = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_pass_arrow, 'validator-to-gates', 'validator-to-gates-label')
+    expect_rejection(
+        'missing PASS arrow label', source_for(missing_pass_arrow),
+        'validator-to-gates arrow with a bound text label containing PASS')
+
+    missing_no_label = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_no_label, 'decision-to-economical',
+        'decision-to-economical-label')
+    expect_rejection(
+        'missing no/default arrow label', source_for(missing_no_label),
+        "missing 'no (default)'")
+
+    missing_yes_label = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_yes_label, 'decision-to-intelligent',
+        'decision-to-intelligent-label')
+    expect_rejection(
+        'missing yes arrow label', source_for(missing_yes_label),
+        "missing 'yes'")
+
+    bad_arrow_stroke = diagram_valid_fixture()
+    for elem in bad_arrow_stroke['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['strokeColor'] = '#ff0000'
+    expect_rejection(
+        'bad arrow strokeColor', source_for(bad_arrow_stroke),
+        "arrow 'plan-to-decision' strokeColor")
+
+    bad_arrow_roughness = diagram_valid_fixture()
+    for elem in bad_arrow_roughness['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['roughness'] = 2
+    expect_rejection(
+        'wrong arrow roughness', source_for(bad_arrow_roughness),
+        "arrow 'plan-to-decision' roughness")
+
+    bad_arrow_width = diagram_valid_fixture()
+    for elem in bad_arrow_width['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['strokeWidth'] = 4
+    expect_rejection(
+        'wrong arrow strokeWidth', source_for(bad_arrow_width),
+        "arrow 'plan-to-decision' strokeWidth")
+
+    bad_fill_style = diagram_valid_fixture()
+    for elem in bad_fill_style['elements']:
+        if elem.get('id') == 'plan':
+            elem['fillStyle'] = 'hachure'
+    expect_rejection(
+        'wrong shape fillStyle', source_for(bad_fill_style),
+        "shape 'plan' fillStyle")
+
+    bad_png = b'\x00' * 8 + diagram_png_fixture()[8:]
+    expect_rejection('bad PNG signature', diagram_png_errors(bad_png), 'signature')
+
+    return failures
+
+
+diagram_self_test_failures = diagram_checker_self_tests()
+if diagram_self_test_failures:
+    for failure in diagram_self_test_failures:
+        errors.append(f'diagram checker self-test: {failure}')
+else:
+    print('PASS: diagram checker fault self-tests')
+errors.extend(diagram_artifact_errors(repo))
+
 if errors:
     for e in errors:
         print(f'FAIL: {e}')
