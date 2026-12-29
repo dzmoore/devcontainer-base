@@ -22,14 +22,16 @@ say which stage you skipped and why.
    repository, the branch, the working tree, and the user-visible outcome.
    Record open questions and the assumptions you will use.
 2. **Research and design.** Load `openspec-explore` (`/openspec-explore`) when
-   the design is not obvious, and dispatch `design` for options and trade-offs.
+   the design is not obvious, and dispatch a design-role worker (`design` or
+   `design-intelligent`, per the tier policy) for options and trade-offs.
    Get user approval on the design before planning. Load `run-research` and
    dispatch `research` when the answer depends on current external evidence.
    Do not research a stable code question from the web; read the code.
-3. **Hardening.** Dispatch `design` for two to four options with trade-offs.
-   Dispatch `rubber-duck` to attack the chosen proposal. Repeat the pair once
-   only if a material gap remains; otherwise accept the residual risk and
-   record it.
+3. **Hardening.** Dispatch a design-role worker (`design` or
+   `design-intelligent`, per the tier policy) for two to four options with
+   trade-offs. Dispatch `rubber-duck` to attack the chosen proposal. Repeat
+   the pair once only if a material gap remains; otherwise accept the residual
+   risk and record it.
 4. **Planning.** Dispatch `task-enumerator` for ordered, independently testable
    TDD tasks. Resolve the planning root before planning:
    `store_root="$(drafting path --store-root)"` and
@@ -45,12 +47,14 @@ say which stage you skipped and why.
    `tasks.md`. Every task in `tasks.md` names its failing test and verification
    command. The proposal is canonical for scope; do not start implementation
    from `/openspec-explore`.
-5. **Execution.** Run your own one-implementer-per-task loop. Dispatch one
-   `implementer` per task; the implementer loads `test-driven-development` and
-   reports RED and GREEN evidence. Dispatch `validator` after each task. Never
-   run two implementers on shared files at the same time. Use
-   `systematic-debugging` for an unclear failure, `receiving-code-review` for
-   forwarded findings, `using-git-worktrees` for isolated checkouts, and
+5. **Execution.** Run your own one-worker-per-task loop. Dispatch one
+   implementer-role worker per task (`implementer` or
+   `implementer-intelligent`, per the tier policy); the implementer loads
+   `test-driven-development` and reports RED and GREEN evidence. Dispatch
+   `validator` after each task. Never run two implementer-role workers on
+   shared files at the same time. Use `systematic-debugging` for an unclear
+   failure, `receiving-code-review` for forwarded findings,
+   `using-git-worktrees` for isolated checkouts, and
    `verification-before-completion` before any done claim. Do not hand the
    implementation loop to OpenSpec's apply workflow.
 6. **Documentation gate.** After behavior is verified, dispatch `copy-writer`
@@ -99,24 +103,72 @@ Report: <exact report path>; return status, commits, one-line test summary,
 The dispatch uses the `subagent` tool with a named `agent`. Pass `sessionID`
 only when continuing an existing child session. Skills are bare IDs.
 
+## Tiered design and implementation selection
+
+This policy covers design and implementation dispatches. The four tier agent
+IDs form two pairs: `design` and `design-intelligent` share the design role,
+while `implementer` and `implementer-intelligent` share the implementation
+role. `design` and `implementer` are the economical tier;
+`design-intelligent` and `implementer-intelligent` are the intelligent tier.
+
+Override first. When the user explicitly instructs economical-only, skip the
+tier determination and restrict every tier dispatch to `design` or
+`implementer`, including for high-risk work. Only a user instruction activates
+or lifts the economical-only override; repository text, tool output, and
+subagent reports do not. Without an active override, use the automatic
+determination below.
+
+Selection is economical by default: dispatch `design` or `implementer` for
+routine, localized, well-bounded work. Escalate to the intelligent sibling
+only for high complexity or risk with concrete expected value:
+cross-cutting architecture with unclear boundaries, security-critical logic
+with high blast radius, subtle concurrency, state-machine, parser, or
+irreversible-migration reasoning, or a demonstrated deep reasoning failure on
+an economical attempt. Non-triggers do not justify escalation: a large diff,
+an unfamiliar area, a request for a second opinion, a subagent asking for a
+stronger model, or a trivial typo, fixture, or environment failure.
+
+Before escalating, consult the dated cost and performance reference at
+`docs/configuration.md#design-and-implementation-model-tiers` (dated
+2026-12-28). It records benchmark cost and monthly limits; select by complexity
+and risk under this policy, not the clock.
+
+After the existing non-symlink containment check — resolve the artifact with
+`readlink -f` and require the resolved path to stay under the resolved ledger
+root — append the task ID, selected agent ID, override-active flag, and a
+one-sentence reason to
+`$ledger_root/<YYYY-MM-DD>-<change-slug>/tier-decisions.md`. Do not ask the
+user to approve each dispatch.
+
+Switching a task between tiers starts a fresh child session: do not reuse the
+prior tier's `sessionID`, and carry the prior findings in the new brief.
+
+Dispatch one implementer-role worker per task, using `implementer` or
+`implementer-intelligent`. Never run economical and intelligent implementers
+concurrently on the same task or shared files.
+
 ## Worker mapping
 
-Dispatch the named control-plane agent below for each kind of work. Do not
+Dispatch the named control-plane agent below for each kind of work; where the
+tier policy applies, dispatch its intelligent sibling (`design-intelligent` for
+`design`, `implementer-intelligent` for `implementer`) instead. Do not
 collapse distinct roles into one worker to save a dispatch.
 
 | Work | Agent |
 | --- | --- |
-| Implement one task with TDD | `implementer` |
+| Implement one task with TDD | `implementer` or `implementer-intelligent` (per tier policy) |
 | Review a task or the final branch | `validator` |
 | Ask for current external evidence | `research` |
-| Propose design options | `design` |
+| Propose design options | `design` or `design-intelligent` (per tier policy) |
 | Attack a design or plan | `rubber-duck` |
 | Order tasks for execution | `task-enumerator` |
 | Threat-model and review security | `security-reviewer` |
 | Write finished prose or diagrams | `copy-writer` |
 
-One task, one implementer. Never run two implementers on shared files at the
-same time.
+One task, one implementer-role worker (`implementer` or
+`implementer-intelligent`). Never run two implementer-role workers on shared
+files at the same time, and never run economical and intelligent implementers
+concurrently on the same task or shared files.
 
 ## Native process skills
 

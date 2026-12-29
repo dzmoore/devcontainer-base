@@ -802,7 +802,8 @@ if readme_path.is_file():
                    'render-excalidraw.sh', 'diagramming-processes'):
         check(marker in configuration_text,
               f'docs/configuration.md missing {marker}')
-    for heading in ('Copy writer subagent', 'Diagrams'):
+    for heading in ('Copy writer subagent', 'Diagrams',
+                    'Design and implementation model tiers'):
         check(heading_exists(configuration_text, heading),
               f'docs/configuration.md missing the {heading} heading')
     check(heading_exists(configuration_text, 'Host MCP and agent overrides'),

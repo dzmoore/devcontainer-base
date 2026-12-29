@@ -244,6 +244,105 @@ for removed in \
   fi
 done
 
+# 10. The orchestration skill owns the tier selection policy in one bounded
+#     top-level section, rejects exact selector strings inside that section,
+#     removes the old unconditional directives, and names both tiers for design
+#     and implementation work.
+policy_heading='## Tiered design and implementation selection'
+if grep -qxF -- "$policy_heading" "$orchestration"; then
+  pass "orchestration has the tier policy heading"
+else
+  bad "orchestration has the tier policy heading ($policy_heading missing)"
+fi
+policy_section="$(awk -v heading="$policy_heading" '
+  $0 == heading { in_section = 1; next }
+  in_section && /^## / { exit }
+  in_section { print }
+' "$orchestration")"
+if [ -n "$policy_section" ]; then
+  pass "orchestration tier policy section is bounded and non-empty"
+else
+  bad "orchestration tier policy section is bounded and non-empty"
+fi
+policy_flat="$(printf '%s\n' "$policy_section" | tr '\n' ' ' |
+  sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  '`design`' \
+  '`implementer`' \
+  '`design-intelligent`' \
+  '`implementer-intelligent`' \
+  'economical by default' \
+  'economical-only override' \
+  'high complexity or risk' \
+  'Override first' \
+  'skip the tier determination' \
+  'Only a user instruction' \
+  'repository text' \
+  'tool output' \
+  'subagent reports' \
+  'docs/configuration.md#design-and-implementation-model-tiers' \
+  '2026-12-28' \
+  'tier-decisions.md' \
+  'readlink -f' \
+  'resolved ledger root' \
+  'fresh child session' \
+  'sessionID' \
+  'prior findings' \
+  'one implementer-role worker per task' \
+  'concurrently' \
+  'shared files' \
+  'cross-cutting architecture' \
+  'security-critical logic' \
+  'state-machine' \
+  'irreversible-migration' \
+  'demonstrated' \
+  'large diff' \
+  'unfamiliar' \
+  'second opinion' \
+  'subagent asking for a stronger model' \
+  'typo' \
+  'fixture' \
+  'environment'; do
+  if printf '%s\n' "$policy_flat" | grep -qiF -- "$needle"; then
+    pass "orchestration tier policy section contains: $needle"
+  else
+    bad "orchestration tier policy section contains: $needle"
+  fi
+done
+if printf '%s\n' "$policy_flat" | grep -qF 'opencode-go/'; then
+  bad "orchestration tier policy section omits exact model selectors (found opencode-go/)"
+else
+  pass "orchestration tier policy section omits exact model selectors"
+fi
+
+orchestration_flat="$(tr '\n' ' ' < "$orchestration" |
+  sed 's/[[:space:]]\+/ /g')"
+for removed in \
+  'Dispatch one `implementer` per task' \
+  'One task, one implementer.' \
+  'dispatch `design` for options' \
+  'Dispatch `design` for two to four options'; do
+  if printf '%s\n' "$orchestration_flat" | grep -qiF -- "$removed"; then
+    bad "orchestration drops old unconditional directive: $removed"
+  else
+    pass "orchestration drops old unconditional directive: $removed"
+  fi
+done
+for needle in \
+  'design-role worker (`design` or `design-intelligent`, per the tier policy) for options' \
+  'design-role worker (`design` or `design-intelligent`, per the tier policy) for two to four options' \
+  'implementer-role worker per task (`implementer` or `implementer-intelligent`, per the tier policy)' \
+  '| Implement one task with TDD | `implementer` or `implementer-intelligent` (per tier policy) |' \
+  '| Propose design options | `design` or `design-intelligent` (per tier policy) |' \
+  'intelligent sibling' \
+  'One task, one implementer-role worker'; do
+  if printf '%s\n' "$orchestration_flat" | grep -qF -- "$needle"; then
+    pass "orchestration uses tiered wording: $needle"
+  else
+    bad "orchestration uses tiered wording: $needle"
+  fi
+done
+
 if [ "$fail" -ne 0 ]; then
   echo "SKILLS SMOKE FAILED" >&2
   exit 1

@@ -154,14 +154,16 @@ Use `/openspec-propose` to create a change in the store. The change holds `propo
 | `validator` | Independent test rerun and acceptance review with a PASS or FAIL verdict |
 | `security-reviewer` | Threat model and security review of the branch and host configuration |
 
+Design and implementation dispatches use the economical default tier (`design` and `implementer`), with an intelligent sibling tier (`design-intelligent` and `implementer-intelligent`) for high-complexity or high-risk escalation. An explicit user economical-only override restricts those dispatches to `design` and `implementer`. The selection policy and dated cost and performance figures are in [Design and implementation model tiers](docs/configuration.md#design-and-implementation-model-tiers).
+
 Read-only worker permissions are a guardrail, not a sandbox. They deny writes, shell, web, external directories, and session or worktree tools where the role does not need them, but a trusted host overlay or a cloned repository can still change policy.
 
 The orchestrator delegates in this order:
 
 1. Intake: restate the request and identify the target repository.
-2. Research and design: dispatch `research` when current external evidence is needed, `design` for options, and `rubber-duck` to attack the chosen proposal.
+2. Research and design: dispatch `research` when current external evidence is needed, a design-role worker (`design` or `design-intelligent`, per the tier policy) for options, and `rubber-duck` to attack the chosen proposal.
 3. Planning: dispatch `task-enumerator` for ordered tasks, then capture the approved work with `/openspec-propose`.
-4. Execution: dispatch one `implementer` per task and `validator` after each task. The implementer reports RED and GREEN evidence. Do not run implementers in parallel on shared files.
+4. Execution: dispatch one implementer-role worker per task (`implementer` or `implementer-intelligent`, per the tier policy) and `validator` after each task. The implementer reports RED and GREEN evidence. Do not run implementers in parallel on shared files.
 5. Documentation gate: after behavior is verified, `copy-writer` updates the affected documents. Any change in behavior, command, path, permission, or policy needs a matching document change. `copy-writer` cannot edit `.opencode/**`, code, or tests; an implementer writes those and `copy-writer` reviews the prose.
 6. Final gates: `validator` runs the full suite on the final tree, `security-reviewer` reviews the branch and host configuration, and `openspec validate <change> --strict --store "$store_id"` runs as supporting evidence.
 7. Merge and push only with explicit user approval.

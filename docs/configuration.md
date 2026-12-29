@@ -197,6 +197,31 @@ Apply the change to the running service:
 opencode reload
 ```
 
+### Design and implementation model tiers
+
+The cost and performance figures in this section are dated 2026-12-28. They are user-provided and were not independently fetched or verified. They compare the economical tier (`opencode-go/deepseek-v4.1-flash#max`) with the intelligent tier (`opencode-go/kimi-k3.2-flash#max`).
+
+| Metric | DeepSeek V4.1 Flash `#max` | Kimi K3.2 Flash `#max` |
+| --- | --- | --- |
+| Artificial Analysis score | 40 | 44 |
+| Benchmark cost per task | ~$1.17 | ~$1.64 |
+| Basic OpenCode Go monthly limit | $100 | $15 |
+
+Benchmark cost per task is not subscription quota draw. The $15 Kimi monthly limit is 15% of the $100 DeepSeek monthly limit.
+
+Per-million-token rates:
+
+| Model | Input | Output | Cache read | Cache write |
+| --- | --- | --- | --- | --- |
+| DeepSeek V4.1 Flash `#max` | $0.15 | $0.60 | $0.003 | Not supplied |
+| Kimi K3.2 Flash `#max` | $0.30 | $1.20 | $0.006 | $0.30 |
+
+DeepSeek peak windows apply on weekdays 01:00-04:00 and 06:00-10:00 UTC. During those DeepSeek peak windows the per-million-token rates are $0.30 input, $1.20 output, and $0.006 cache read.
+
+DeepSeek cache-write price was not supplied and is not invented.
+
+Selection is governed by complexity/risk and the override, not the clock. An explicit economical-only user override restricts design and implementation dispatches to `design` and `implementer`.
+
 ## Host MCP and agent overrides
 
 All MCP servers come from a host-owned overlay mounted read-only at

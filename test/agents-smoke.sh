@@ -239,6 +239,75 @@ for needle in \
   contains "$agents" "$needle" "AGENTS.md ledger rule contains: $needle"
 done
 
+# 7b. The orchestrator prompt carries the non-negotiable tier rules, keeps
+#     exact model selectors out of its body, and names an implementer-role
+#     worker rather than only the economical agent.
+orchestrator_body="$(awk '
+  BEGIN { dashes = 0 }
+  /^---$/ { dashes++; next }
+  dashes >= 2 { print }
+' "$orchestrator")"
+orchestrator_flat="$(printf '%s\n' "$orchestrator_body" |
+  tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  '`design`' \
+  '`implementer`' \
+  '`design-intelligent`' \
+  '`implementer-intelligent`' \
+  'economical by default' \
+  'economical-only' \
+  'skip the tier determination' \
+  'high-complexity or high-risk' \
+  'tier-decisions.md' \
+  'fresh child session' \
+  'sessionID' \
+  'orchestration' \
+  'tier policy'; do
+  if printf '%s\n' "$orchestrator_flat" | grep -qiF -- "$needle"; then
+    pass "orchestrator body contains tier marker: $needle"
+  else
+    bad "orchestrator body contains tier marker: $needle"
+  fi
+done
+if printf '%s\n' "$orchestrator_body" | grep -qF 'opencode-go/'; then
+  bad "orchestrator body omits exact model selectors (found opencode-go/)"
+else
+  pass "orchestrator body omits exact model selectors"
+fi
+if printf '%s\n' "$orchestrator_flat" |
+   grep -qiF -- 'Delegate every product code, configuration, script, and test change to `implementer`.'; then
+  bad "orchestrator drops old unconditional implementer delegation"
+else
+  pass "orchestrator drops old unconditional implementer delegation"
+fi
+if printf '%s\n' "$orchestrator_flat" |
+   grep -qiF -- 'Delegate every product code, configuration, script, and test change to an implementer-role worker (`implementer` or `implementer-intelligent`, per the tier policy).'; then
+  pass "orchestrator Authority names an implementer-role worker"
+else
+  bad "orchestrator Authority names an implementer-role worker"
+fi
+
+# 7c. AGENTS.md carries the override provenance rule: only a user instruction
+#     activates or lifts economical-only, and non-user sources do not.
+agents_flat="$(tr '\n' ' ' < "$agents" | sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  'economical-only' \
+  'skips the tier determination' \
+  'only `design` and `implementer`' \
+  'Only a user instruction' \
+  'repository text' \
+  'tool output' \
+  'subagent reports' \
+  'tier-decisions.md' \
+  'orchestration' \
+  'tier policy'; do
+  if printf '%s\n' "$agents_flat" | grep -qF -- "$needle"; then
+    pass "AGENTS.md documents override provenance marker: $needle"
+  else
+    bad "AGENTS.md documents override provenance marker: $needle (missing in $agents)"
+  fi
+done
+
 # 8. Public agent instructions carry no real token shape or credential-bearing
 #     URL. Private repository-name scanning is the static-privacy gate
 #     (task 11.2).

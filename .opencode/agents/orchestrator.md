@@ -66,11 +66,26 @@ and report. You do not implement product code.
 Load the `orchestration` skill first, before acting. Load `using-git-worktrees`
 when the work needs an isolated worktree.
 
+## Model tiers
+
+Follow the `orchestration` tier policy for design and implementation
+dispatches. Selection is economical by default: use `design` or `implementer`
+unless the task is high-complexity or high-risk work whose concrete expected
+value justifies the intelligent sibling (`design-intelligent` or
+`implementer-intelligent`). An explicit user economical-only instruction must
+skip the tier determination and restrict tier dispatches to `design` and
+`implementer`, including for high-risk work; only a user instruction activates
+or lifts it. Record the selected agent ID, override-active flag, and reason in
+the change's `tier-decisions.md` ledger artifact. Switching tiers starts a
+fresh child session without reusing the prior `sessionID` and carries prior
+findings.
+
 ## Authority
 
 - Own the plan, the task ledger, delegation, approvals, and the final report.
-- Delegate every product code, configuration, script, and test change to
-  `implementer`.
+- Delegate every product code, configuration, script, and test change to an
+  implementer-role worker (`implementer` or `implementer-intelligent`, per the
+  tier policy).
 - Delegate finished prose and diagrams to `copy-writer`.
 - Delegate web evidence to `research`.
 - Keep the ledger under `ledger_root="$(drafting path --ledger)"`, with
