@@ -20,6 +20,8 @@ To rebuild an existing container after a change:
 devcontainer up --workspace-folder . --remove-existing-container
 ```
 
+OpenCode 2.6.x rejects Linux x64 CPUs missing `SSE4.2+POPCNT`. An OpenCode bump needs an image rebuild and a container recreate. Agent and skill config changes apply with `opencode reload` or a new session.
+
 > [!NOTE]
 > The runtime smoke test derives the expected yq, kubectl, and Helm versions from their `ARG`s in `.devcontainer/Dockerfile`, so the assertions stay in step with the pins automatically. It derives the expected timezone from the effective `TZ`. The `pre` mode runs before `post-create.sh` reconciles a `containerEnv` override; its `env: TZ` check compares against a literal `containerEnv.TZ` when one is set, and otherwise checks that `TZ` is non-empty for the `DEVCONTAINER_TZ` template. Its `/etc/localtime`, `/etc/timezone`, and offset checks compare against the image baseline from `ARG TZ`.
 

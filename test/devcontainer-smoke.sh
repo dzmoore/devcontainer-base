@@ -1340,6 +1340,11 @@ if apt_block:
             apt_block.group(0)) is None,
               f'Dockerfile apt block must not install Debian {debian_pkg}')
 
+# --- pinned OpenCode CLI ---
+opencode_version_arg = re.search(r'^ARG OPENCODE_VERSION=2\.6\.7\s*$', dockerfile, re.M)
+check(opencode_version_arg is not None,
+      'Dockerfile must pin ARG OPENCODE_VERSION=2.6.7')
+
 # --- pinned OpenSpec standalone CLI ---
 openspec_version = re.search(r'^ARG OPENSPEC_VERSION=(\S+)\s*$', dockerfile, re.M)
 check(openspec_version is not None and openspec_version.group(1) == 'v2.1.1',
@@ -1731,6 +1736,14 @@ check("bd version | grep -qF '${bd_expected#v}'" in pre_body,
       'run_pre_smoke must check the bd version')
 check('check "run: sudo bd version" sudo -n bd version' in pre_body,
       'run_pre_smoke must run sudo bd version')
+check('opencode_expected="$(arg OPENCODE_VERSION)"' in pre_body,
+      'run_pre_smoke must parse OPENCODE_VERSION')
+opencode_pre_compare = (
+    'check_eq "opencode version" "$opencode_expected" '
+    '"$(opencode --version | sed -e \'s/^opencode //\' -e \'s/^v//\')"')
+check(opencode_pre_compare in pre_body,
+      'run_pre_smoke must compare normalized opencode --version '
+      'to the OPENCODE_VERSION ARG')
 check('bd_expected="$(arg BD_VERSION)"' in smoke_body,
       'run_smoke must parse BD_VERSION')
 check("bd version | grep -qF '${bd_expected#v}'" in smoke_body,
@@ -2246,14 +2259,17 @@ glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
 bd_expected="$(arg BD_VERSION)"
+opencode_expected="$(arg OPENCODE_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
 check "dockerfile: BD_VERSION" test -n "$bd_expected"
+check "dockerfile: OPENCODE_VERSION" test -n "$opencode_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check_eq "opencode version" "$opencode_expected" "$(opencode --version | sed -e 's/^opencode //' -e 's/^v//')"
 check "run: bd" bd version
 check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
 check "run: sudo bd version" sudo -n bd version

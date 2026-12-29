@@ -185,6 +185,27 @@ else
   fi
 fi
 
+# 1e-bis. The Change tool versions section documents the OpenCode 2.6.x
+#         Linux x64 CPU floor and the rebuild/reload rollout note.
+tool_versions_section="$(awk '
+  $0 == "## Change tool versions" { in_section = 1; next }
+  in_section && /^## / { exit }
+  in_section { print }
+' "$configuration")"
+for needle in 'SSE4.2+POPCNT' 'opencode reload'; do
+  if printf '%s\n' "$tool_versions_section" | grep -qF -- "$needle"; then
+    pass "docs/configuration.md Change tool versions contains $needle"
+  else
+    bad "docs/configuration.md Change tool versions contains $needle (missing in '## Change tool versions')"
+  fi
+done
+if printf '%s\n' "$tool_versions_section" | grep -qiE 'rebuild' &&
+   printf '%s\n' "$tool_versions_section" | grep -qiE 'recreat'; then
+  pass "docs/configuration.md Change tool versions documents rebuild and recreate"
+else
+  bad "docs/configuration.md Change tool versions documents rebuild and recreate"
+fi
+
 # 1f. The base is rootless: its planning root is the configured drafting store
 #     root, not a local openspec/ tree. The control-plane section resolves the
 #     store root and store ID and does not tell the base to run openspec init;
