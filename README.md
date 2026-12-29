@@ -138,17 +138,19 @@ Read changes under `<store_root>/openspec/changes/<change>/` and pass `--store "
 
 Use `/openspec-propose` to create a change in the store. The change holds `proposal.md` with the what and why, plus the delta specs under `<store root>/openspec/changes/<change>/specs/<capability>/spec.md`. `design.md` records the approach when the change is architectural or cross-cutting, and `tasks.md` lists the ordered tasks, each with its failing test and verification command. Do not run `openspec propose` as a shell command.
 
-`orchestrator` is the only primary agent and the default. It owns the request, plan, task ledger, delegation, approvals, and final report. The other eight agents are subagents:
+`orchestrator` is the only primary agent and the default. It owns the request, plan, task ledger, delegation, approvals, and final report. The other ten agents are subagents:
 
 | Agent | Responsibility |
 | --- | --- |
 | `orchestrator` | Request, plan, ledger, delegation, approvals, and final report |
 | `research` | Current web evidence and cited notes under `research/` |
 | `copy-writer` | Finished prose and Excalidraw diagrams |
-| `design` | Two to four options, trade-offs, a recommendation, and a test strategy |
+| `design` | Economical default tier: two to four options, trade-offs, a recommendation, and a test strategy |
+| `design-intelligent` | Intelligent tier for high-complexity or high-risk escalation: the same design work as `design` |
 | `rubber-duck` | Adversarial critique with severity-ranked findings |
 | `task-enumerator` | Ordered, independently testable TDD tasks |
-| `implementer` | Red-green-refactor implementation with red and green evidence |
+| `implementer` | Economical default tier: red-green-refactor implementation with red and green evidence |
+| `implementer-intelligent` | Intelligent tier for high-complexity or high-risk escalation: the same implementation work as `implementer` |
 | `validator` | Independent test rerun and acceptance review with a PASS or FAIL verdict |
 | `security-reviewer` | Threat model and security review of the branch and host configuration |
 
@@ -269,7 +271,7 @@ docker volume rm opencode-config
 | `opencode.jsonc` | OpenCode project config; minimal, defines no MCP servers, and loads no plugin |
 | `.opencode/opencode.global.json` | Global control-plane config: default `orchestrator`, `AGENTS.md` instruction, worktree directory, and disabled `build` and `plan`; loads no plugin and denies `mcp.use *` and `plugin.use *` |
 | `.opencode/AGENTS.md` | Control-plane instructions: TDD policy, OpenSpec workflow, worker rules, host overlay, and repository paths |
-| `.opencode/agents/` | Nine agent definitions: one primary `orchestrator` and eight subagents |
+| `.opencode/agents/` | Eleven agent definitions: one primary `orchestrator` and ten subagents |
 | `.opencode/agents/research.md` | Research subagent definition and write/network permissions |
 | `.opencode/agents/copy-writer.md` | Copy writer subagent definition, skill routing, and prose and diagram permissions |
 | `.opencode/skills/` | Role skills, `run-research`, the native process skills, and the vendored writing skills |

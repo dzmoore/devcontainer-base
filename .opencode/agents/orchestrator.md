@@ -25,6 +25,9 @@ permissions:
     resource: design
     effect: allow
   - action: subagent
+    resource: design-intelligent
+    effect: allow
+  - action: subagent
     resource: rubber-duck
     effect: allow
   - action: subagent
@@ -32,6 +35,9 @@ permissions:
     effect: allow
   - action: subagent
     resource: implementer
+    effect: allow
+  - action: subagent
+    resource: implementer-intelligent
     effect: allow
   - action: subagent
     resource: validator

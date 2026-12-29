@@ -166,11 +166,13 @@ fi
 declare -A artifacts=(
   [task-enumerator]='openspec/changes/ proposal.md design.md tasks.md'
   [design]='openspec/changes/ proposal.md design.md'
+  [design-intelligent]='openspec/changes/ proposal.md design.md'
   [rubber-duck]='openspec/changes/ proposal.md design.md tasks.md'
   [implementer]='openspec/changes/ tasks.md'
+  [implementer-intelligent]='openspec/changes/ tasks.md'
   [validator]='openspec/changes/ tasks.md'
 )
-for agent in task-enumerator design rubber-duck implementer validator; do
+for agent in task-enumerator design design-intelligent rubber-duck implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   if [ ! -f "$path" ]; then
     bad "agent $agent exists ($path missing)"
@@ -191,9 +193,10 @@ done
 #     prompt actually uses.
 declare -A init_forbidden=(
   [implementer]='`openspec init` in the base'
+  [implementer-intelligent]='`openspec init` in the base'
   [validator]='never run `openspec init`'
 )
-for agent in implementer validator; do
+for agent in implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   contains "$path" "${init_forbidden[$agent]}" \
     "agent $agent forbids openspec init in the base"
@@ -202,13 +205,18 @@ done
 # 5. The implementer and validator still name the exact native skill IDs.
 declare -A skills=(
   [implementer]='test-driven-development systematic-debugging verification-before-completion receiving-code-review'
+  [implementer-intelligent]='test-driven-development systematic-debugging verification-before-completion receiving-code-review'
   [validator]='code-review verification-before-completion'
 )
-for agent in implementer validator; do
+for agent in implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   for skill in ${skills[$agent]}; do
     contains "$path" "$skill" "agent $agent names skill $skill"
   done
+done
+for agent in design design-intelligent; do
+  path=".opencode/agents/$agent.md"
+  contains "$path" 'design-proposal' "agent $agent names skill design-proposal"
 done
 
 # 6. The static devcontainer contract expects the narrowed orchestrator allow.

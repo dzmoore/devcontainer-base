@@ -1,7 +1,7 @@
 ---
-description: Implementation worker that makes one task pass with red-green-refactor TDD, reports RED and GREEN evidence, and never pushes or hard-resets. Does not ask the user or launch subagents.
+description: Economical implementation worker (default tier) that makes one task pass with red-green-refactor TDD, reports RED and GREEN evidence, and never pushes or hard-resets. Does not ask the user or launch subagents.
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/deepseek-v4.1-flash#max
 permissions:
   - action: edit
     resource: "*"

@@ -90,9 +90,10 @@ done
 # 5. The agent files still name the exact skill IDs they may load.
 declare -A allowed=(
   [implementer]="test-driven-development systematic-debugging verification-before-completion receiving-code-review"
+  [implementer-intelligent]="test-driven-development systematic-debugging verification-before-completion receiving-code-review"
   [validator]="code-review verification-before-completion"
 )
-for agent in implementer validator; do
+for agent in implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   if [ ! -f "$path" ]; then
     bad "agent $agent exists ($path missing)"

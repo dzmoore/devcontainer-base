@@ -187,7 +187,9 @@ openspec config set telemetry.enabled false
 
 ## Change an agent model
 
-Every agent file in `.opencode/agents/` has its own `model:` line. Every control-plane agent except the orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses `opencode-go/glm-5.3-flash`. The top-level `model` in `.opencode/opencode.global.json` stays `opencode-go/deepseek-v4.1-flash` as the default. To change one agent's model, edit its `model:` line and the matching static expectation in `test/devcontainer-smoke.sh` in the same change. The static suite checks the exact string for every agent, so a model edit without the test edit fails `static`.
+Every agent file in `.opencode/agents/` has its own `model:` line. The 11-agent control plane has an economical default tier and an intelligent sibling tier for `design` and `implementer`. `design` and `implementer` use `opencode-go/deepseek-v4.1-flash#max`. `design-intelligent` and `implementer-intelligent` use `opencode-go/kimi-k3.2-flash#max` for high-complexity or high-risk escalation. The `orchestrator` uses `opencode-go/glm-5.3-flash`. The other six subagents (`research`, `copy-writer`, `rubber-duck`, `task-enumerator`, `validator`, and `security-reviewer`) and the top-level `model` in `.opencode/opencode.global.json` stay `opencode-go/deepseek-v4.1-flash`.
+
+Sibling pairs (`design` with `design-intelligent`, and `implementer` with `implementer-intelligent`) keep identical prompt bodies and ordered permissions. Only the model and the tier-identifying `description` may differ, and `test/devcontainer-smoke.sh` enforces the parity. The static suite checks the exact model string for every agent, so a model edit without the test edit fails `static`. A model change updates the agent file, `.opencode/AGENTS.md`, `README.md`, `docs/configuration.md`, and the matching static expectation in `test/devcontainer-smoke.sh` in the same change.
 
 Apply the change to the running service:
 

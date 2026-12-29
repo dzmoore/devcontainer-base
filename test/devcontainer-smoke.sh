@@ -841,17 +841,6 @@ if readme_path.is_file():
     check('`/etc/opencode` to be mounted and read-only' in configuration_text,
           'docs/configuration.md smoke-real note must mention the /etc/opencode overlay')
 
-    control_section = section_text(
-        readme_text, 'Control plane and agent workflow')
-    check(control_section is not None,
-          'README.md missing the Control plane and agent workflow section')
-    if control_section is not None:
-        for role in ('orchestrator', 'research', 'copy-writer', 'design',
-                     'rubber-duck', 'task-enumerator', 'implementer',
-                     'validator', 'security-reviewer'):
-            check(role in control_section,
-                  f'README.md control plane section must name {role}')
-
     model_section = section_text(
         configuration_text, 'Change an agent model')
     check(model_section is not None,
@@ -1062,6 +1051,15 @@ check('cd "$clone_dir" && opencode --standalone debug agents' in smoke_body,
 check('clone inheritance: global link' in smoke_body
       and '$HOME/.config/opencode/' in smoke_body,
       'clone inheritance test must assert the global agent symlink')
+for link in ('agents/design-intelligent.md', 'agents/implementer-intelligent.md'):
+    check(link in smoke_body,
+          f'clone inheritance test must assert the global agent link {link}')
+for marker in ("'design-intelligent'", "'implementer-intelligent'",
+               "'kimi-k3.2-flash'",
+               "assert resolved.get('variant') == 'max'",
+               "assert model.get('variant') == 'max'"):
+    check(marker in smoke_body,
+          f'run_smoke must assert tier roster marker {marker!r}')
 
 copy_start = smoke_text.find('prepare_copy() {')
 copy_end = smoke_text.find('\n}\n\nlast_copy() {', copy_start)
@@ -1141,6 +1139,8 @@ if recreate_body:
     check(first_up != -1 and sentinel_pos > first_up and second_up > sentinel_pos,
           'run_recreate must write the sentinel between two devcontainer up runs')
     check('agents/orchestrator.md' in recreate_body
+          and 'agents/design-intelligent.md' in recreate_body
+          and 'agents/implementer-intelligent.md' in recreate_body
           and 'skills/orchestration' in recreate_body
           and '/workspace/.opencode' in recreate_body,
           'run_recreate must re-check the control-plane symlinks after recreation')
@@ -1909,33 +1909,107 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-agents = ['orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
-          'task-enumerator', 'implementer', 'validator', 'security-reviewer']
-agent_models = {name: 'opencode-go/deepseek-v4.1-flash' for name in agents}
-agent_models['orchestrator'] = 'opencode-go/glm-5.3-flash'
+agents = ['orchestrator', 'research', 'copy-writer', 'design',
+          'design-intelligent', 'rubber-duck', 'task-enumerator',
+          'implementer', 'implementer-intelligent', 'validator',
+          'security-reviewer']
+agent_models = {
+    'orchestrator': 'opencode-go/glm-5.3-flash',
+    'research': 'opencode-go/deepseek-v4.1-flash',
+    'copy-writer': 'opencode-go/deepseek-v4.1-flash',
+    'design': 'opencode-go/deepseek-v4.1-flash#max',
+    'design-intelligent': 'opencode-go/kimi-k3.2-flash#max',
+    'rubber-duck': 'opencode-go/deepseek-v4.1-flash',
+    'task-enumerator': 'opencode-go/deepseek-v4.1-flash',
+    'implementer': 'opencode-go/deepseek-v4.1-flash#max',
+    'implementer-intelligent': 'opencode-go/kimi-k3.2-flash#max',
+    'validator': 'opencode-go/deepseek-v4.1-flash',
+    'security-reviewer': 'opencode-go/deepseek-v4.1-flash',
+}
+check(len(agents) == 11 and len(set(agents)) == 11,
+      f'agent roster must list 11 unique agents, got {len(agents)}')
+check(agents[0] == 'orchestrator', 'agent roster must list orchestrator first')
 agent_files = {path.stem for path in agents_dir.glob('*.md')}
 check(agent_files == set(agent_models),
       'every .opencode/agents/*.md file must be in the model roster: '
       f'unmodelled={sorted(agent_files - set(agent_models))} '
       f'missing={sorted(set(agent_models) - agent_files)}')
-read_only = ('design', 'rubber-duck', 'task-enumerator', 'validator',
-             'security-reviewer')
+read_only = ('design', 'design-intelligent', 'rubber-duck', 'task-enumerator',
+             'validator', 'security-reviewer')
 workers = agents[1:]
 role_skills = ('orchestration', 'design-proposal', 'rubber-duck',
                'task-breakdown', 'code-review', 'security-review')
 
-def frontmatter(path):
-    text = path.read_text()
+def split_frontmatter_body(text):
     if not text.startswith('---\n'):
-        return None
+        return None, None
     end = text.find('\n---', 4)
     if end == -1:
-        return None
-    return text[4:end]
+        return None, None
+    return text[4:end], text[end + 5:]
+
+def frontmatter(path):
+    fm, _ = split_frontmatter_body(path.read_text())
+    return fm
 
 def scalar(fm, key):
-    match = re.search(rf'(?m)^{re.escape(key)}:\s*(.+?)\s*$', fm)
+    match = re.search(rf'(?m)^{re.escape(key)}:[ \t]*(.+?)[ \t]*$', fm)
     return match.group(1).strip().strip('"') if match else None
+
+def model_tuple(fields):
+    provider = fields.get('providerID') or fields.get('provider')
+    model_id = fields.get('model') or fields.get('id')
+    variant = fields.get('variant')
+    if not provider or not model_id:
+        return None
+    return (provider, model_id, variant)
+
+def parse_selector(value):
+    value = value.strip().strip('"\'')
+    variant = None
+    if '#' in value:
+        value, variant = value.rsplit('#', 1)
+    if '/' not in value:
+        return None
+    provider, model_id = value.split('/', 1)
+    if not provider or not model_id or (variant is not None and not variant):
+        return None
+    return (provider, model_id, variant)
+
+def parse_flow_model(value):
+    inner = value.strip()
+    if not (inner.startswith('{') and inner.endswith('}')):
+        return None
+    fields = {}
+    for part in inner[1:-1].split(','):
+        if ':' not in part:
+            return None
+        key, val = part.split(':', 1)
+        fields[key.strip().strip('"\'')] = val.strip().strip('"\'')
+    return model_tuple(fields)
+
+def parse_model(fm):
+    match = re.search(r'(?m)^model:[ \t]*(.*?)[ \t]*$', fm)
+    if match is None:
+        return None
+    value = match.group(1).strip()
+    if value:
+        if value.startswith('{'):
+            return parse_flow_model(value)
+        return parse_selector(value)
+    fields = {}
+    rest = fm[match.end():]
+    for line in rest.splitlines():
+        if not line.strip():
+            continue
+        if not re.match(r'^\s+', line):
+            break
+        field = re.match(
+            r'^\s+(providerID|provider|model|id|variant):[ \t]*(.+?)[ \t]*$',
+            line)
+        if field:
+            fields[field.group(1)] = field.group(2).strip().strip('"\'')
+    return model_tuple(fields)
 
 def permission_rules(fm):
     rules = []
@@ -1959,10 +2033,85 @@ def permission_rules(fm):
             current[match.group(1)] = match.group(2).strip().strip('"')
     return rules
 
+def effective(rules, action, resource):
+    result = 'allow'
+    for rule in rules:
+        if (fnmatch.fnmatchcase(action, rule.get('action', ''))
+                and fnmatch.fnmatchcase(resource, rule.get('resource', ''))):
+            result = rule.get('effect')
+    return result
+
 def has_rule(rules, action, resource, effect):
     return any(rule.get('action') == action
                and rule.get('resource') == resource
                and rule.get('effect') == effect for rule in rules)
+
+def frontmatter_fields(fm):
+    fields = {}
+    current = None
+    for line in fm.splitlines():
+        match = re.match(r'^([A-Za-z0-9_-]+):(.*)$', line)
+        if match:
+            current = match.group(1)
+            if current in fields:
+                fields[current] += '\n' + line
+            else:
+                fields[current] = line
+            continue
+        if current is not None:
+            fields[current] += '\n' + line
+    return {key: value.rstrip() for key, value in fields.items()}
+
+def compare_agent_pair(left_text, right_text, left_model, right_model):
+    errs = []
+    left_fm, left_body = split_frontmatter_body(left_text)
+    right_fm, right_body = split_frontmatter_body(right_text)
+    if left_fm is None or right_fm is None:
+        return ['missing or malformed frontmatter']
+    if left_body != right_body:
+        errs.append('body after frontmatter differs')
+    if permission_rules(left_fm) != permission_rules(right_fm):
+        errs.append('ordered permissions differ')
+    left_fields = frontmatter_fields(left_fm)
+    right_fields = frontmatter_fields(right_fm)
+    left_keys = set(left_fields) - {'model', 'description'}
+    right_keys = set(right_fields) - {'model', 'description'}
+    if left_keys != right_keys:
+        errs.append(
+            f'frontmatter keys differ: {sorted(left_keys)} vs {sorted(right_keys)}')
+    for key in sorted(left_keys & right_keys):
+        if left_fields[key] != right_fields[key]:
+            errs.append(f'frontmatter {key} differs')
+    if parse_model(left_fm) != parse_selector(left_model):
+        errs.append(f'economical model must be {left_model}')
+    if parse_model(right_fm) != parse_selector(right_model):
+        errs.append(f'intelligent model must be {right_model}')
+    left_desc = (scalar(left_fm, 'description') or '').lower()
+    right_desc = (scalar(right_fm, 'description') or '').lower()
+    if 'economical' not in left_desc or 'default' not in left_desc:
+        errs.append('economical description must name the economical default tier')
+    if ('intelligent' not in right_desc
+            or 'high-complexity' not in right_desc
+            or 'high-risk' not in right_desc):
+        errs.append(
+            'intelligent description must name high-complexity/high-risk escalation')
+    return errs
+
+selector_tier = 'opencode-go/deepseek-v4.1-flash#max'
+expected_tier = ('opencode-go', 'deepseek-v4.1-flash', 'max')
+check(parse_selector(selector_tier) == expected_tier,
+      'model parser self-test: scalar selector with variant')
+check(parse_model('model: ' + selector_tier + '\n') == expected_tier,
+      'model parser self-test: scalar frontmatter form')
+check(parse_model('model:\n  providerID: opencode-go\n  model: deepseek-v4.1-flash\n  variant: max\n')
+      == expected_tier,
+      'model parser self-test: expanded block mapping form')
+check(parse_model('model: {providerID: opencode-go, model: deepseek-v4.1-flash, variant: max}\n')
+      == expected_tier,
+      'model parser self-test: expanded inline mapping form')
+check(parse_model('model: opencode-go/glm-5.3-flash\n')
+      == ('opencode-go', 'glm-5.3-flash', None),
+      'model parser self-test: variantless selector')
 
 frontmatters = {}
 for name in agents:
@@ -1976,11 +2125,107 @@ for name in agents:
         continue
     frontmatters[name] = fm
     check(scalar(fm, 'mode') is not None, f'agent {name} missing mode')
-    check(scalar(fm, 'model') == agent_models[name],
+    check(parse_model(fm) == parse_selector(agent_models[name]),
           f'agent {name} model must be {agent_models[name]}')
     expected_mode = 'primary' if name == 'orchestrator' else 'subagent'
     check(scalar(fm, 'mode') == expected_mode,
           f'agent {name} must be mode: {expected_mode}')
+
+pair_specs = (
+    ('design', 'design-intelligent'),
+    ('implementer', 'implementer-intelligent'),
+)
+for economical, intelligent in pair_specs:
+    economical_path = agents_dir / f'{economical}.md'
+    intelligent_path = agents_dir / f'{intelligent}.md'
+    for name, path in ((economical, economical_path),
+                       (intelligent, intelligent_path)):
+        check(path.is_file() and not path.is_symlink(),
+              f'agent {name} must be a regular file')
+    if not economical_path.is_file() or not intelligent_path.is_file():
+        continue
+    pair_errors = compare_agent_pair(
+        economical_path.read_text(), intelligent_path.read_text(),
+        agent_models[economical], agent_models[intelligent])
+    for error in pair_errors:
+        check(False, f'{economical}/{intelligent} parity: {error}')
+
+fixture_left = (
+    '---\n'
+    'description: Economical worker (default tier)\n'
+    'mode: subagent\n'
+    'model: opencode-go/deepseek-v4.1-flash#max\n'
+    'permissions:\n'
+    '  - action: edit\n'
+    '    resource: "*"\n'
+    '    effect: deny\n'
+    '  - action: shell\n'
+    '    resource: "*"\n'
+    '    effect: deny\n'
+    '---\n'
+    '\n# Worker\n\nBody.\n'
+)
+fixture_right = (
+    fixture_left
+    .replace('Economical worker (default tier)',
+             'Intelligent worker for high-complexity or high-risk escalation')
+    .replace('opencode-go/deepseek-v4.1-flash#max',
+             'opencode-go/kimi-k3.2-flash#max')
+)
+econ_sel = 'opencode-go/deepseek-v4.1-flash#max'
+intel_sel = 'opencode-go/kimi-k3.2-flash#max'
+check(compare_agent_pair(fixture_left, fixture_right, econ_sel, intel_sel) == [],
+      'pair parity self-test: valid synthetic pair is accepted')
+
+def mutation_rejected(left, right, needle, label):
+    mutation_errors = compare_agent_pair(left, right, econ_sel, intel_sel)
+    check(any(needle in error for error in mutation_errors),
+          f'pair parity self-test rejects {label} (got {mutation_errors})')
+
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('Body.', 'Changed body.'),
+    'body', 'changed body')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace(
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'
+        '  - action: shell\n'
+        '    resource: "*"\n'
+        '    effect: deny\n',
+        '  - action: shell\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'),
+    'permission', 'permission order')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace(
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n',
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: allow\n'),
+    'permission', 'permission effect')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('mode: subagent', 'mode: primary'),
+    'mode', 'mode')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('opencode-go/kimi-k3.2-flash#max',
+                          'opencode-go/other-flash#max'),
+    'model', 'model')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('mode: subagent\n',
+                          'mode: subagent\nhidden: true\n'),
+    'key', 'extra frontmatter key')
 
 orchestrator = frontmatters.get('orchestrator')
 if orchestrator is not None:
@@ -2047,9 +2292,13 @@ if orchestrator is not None:
           'orchestrator must not allow edit on all of **/openspec/**')
     check(has_rule(rules, 'subagent', '*', 'deny'),
           'orchestrator must deny subagent *')
+    check(effective(rules, 'subagent', 'unknown-agent') == 'deny',
+          'orchestrator must deny an unknown subagent ID')
     for worker in workers:
         check(has_rule(rules, 'subagent', worker, 'allow'),
               f'orchestrator must allow subagent {worker}')
+        check(effective(rules, 'subagent', worker) == 'allow',
+              f'orchestrator must allow subagent {worker} effectively')
     check(has_rule(rules, 'question', '*', 'allow'),
           'orchestrator must allow question *')
     check(has_rule(rules, 'skill', '*', 'allow'),
@@ -2072,8 +2321,9 @@ for name in read_only:
         check(has_rule(rules, action, '*', 'deny'),
               f'{name} must deny {action} *')
 
-for name in ('orchestrator', 'copy-writer', 'design', 'rubber-duck',
-             'task-enumerator', 'implementer', 'validator', 'security-reviewer'):
+for name in ('orchestrator', 'copy-writer', 'design', 'design-intelligent',
+             'rubber-duck', 'task-enumerator', 'implementer',
+             'implementer-intelligent', 'validator', 'security-reviewer'):
     fm = frontmatters.get(name)
     if fm is None:
         continue
@@ -2082,6 +2332,7 @@ for name in ('orchestrator', 'copy-writer', 'design', 'rubber-duck',
           f'{name} must deny search-* *')
 
 strict_read_only = {'design': 'design-proposal',
+                    'design-intelligent': 'design-proposal',
                     'rubber-duck': 'rubber-duck',
                     'task-enumerator': 'task-breakdown'}
 for name, skill in strict_read_only.items():
@@ -2105,25 +2356,69 @@ for name in ('validator', 'security-reviewer'):
         check(has_rule(rules, 'shell', resource, 'deny'),
               f'{name} must deny shell {resource}')
 
-implementer = frontmatters.get('implementer')
-if implementer is not None:
-    rules = permission_rules(implementer)
+readonly_matrix = [
+    ('edit', 'README.md', 'deny'),
+    ('shell', 'echo hi', 'deny'),
+    ('execute', 'python3', 'deny'),
+    ('webfetch', 'https://example.invalid', 'deny'),
+    ('websearch', 'query', 'deny'),
+    ('question', 'user', 'deny'),
+    ('subagent', 'implementer', 'deny'),
+    ('skill', 'design-proposal', 'allow'),
+    ('skill', 'test-driven-development', 'deny'),
+    ('search-parallel_web_search', '*', 'deny'),
+]
+for name in ('design', 'design-intelligent'):
+    fm = frontmatters.get(name)
+    if fm is None:
+        continue
+    rules = permission_rules(fm)
+    for action, resource, expected in readonly_matrix:
+        actual = effective(rules, action, resource)
+        check(actual == expected,
+              f'{name} permission matrix: {action} {resource} '
+              f'expected {expected}, got {actual}')
+
+implementer_matrix = [
+    ('edit', 'src/app.py', 'allow'),
+    ('shell', 'git status', 'allow'),
+    ('shell', 'git push origin main', 'deny'),
+    ('shell', 'git reset --hard HEAD', 'deny'),
+    ('question', 'user', 'deny'),
+    ('subagent', 'design', 'deny'),
+    ('search-parallel_web_search', '*', 'deny'),
+    ('skill', 'test-driven-development', 'allow'),
+    ('skill', 'systematic-debugging', 'allow'),
+    ('skill', 'verification-before-completion', 'allow'),
+    ('skill', 'receiving-code-review', 'allow'),
+    ('skill', 'design-proposal', 'deny'),
+]
+for name in ('implementer', 'implementer-intelligent'):
+    fm = frontmatters.get(name)
+    if fm is None:
+        continue
+    rules = permission_rules(fm)
     check(has_rule(rules, 'edit', '*', 'allow'),
-          'implementer must allow edit *')
+          f'{name} must allow edit *')
     check(has_rule(rules, 'question', '*', 'deny'),
-          'implementer must deny question *')
+          f'{name} must deny question *')
     check(has_rule(rules, 'subagent', '*', 'deny'),
-          'implementer must deny subagent *')
+          f'{name} must deny subagent *')
     check(has_rule(rules, 'shell', '*', 'allow'),
-          'implementer must allow shell *')
+          f'{name} must allow shell *')
     check(has_rule(rules, 'shell', 'git push*', 'deny'),
-          'implementer must deny git push')
+          f'{name} must deny git push')
     check(has_rule(rules, 'shell', 'git reset --hard*', 'deny'),
-          'implementer must deny git reset --hard')
+          f'{name} must deny git reset --hard')
     for skill in ('test-driven-development', 'systematic-debugging',
                   'verification-before-completion', 'receiving-code-review'):
         check(has_rule(rules, 'skill', skill, 'allow'),
-              f'implementer must allow skill {skill}')
+              f'{name} must allow skill {skill}')
+    for action, resource, expected in implementer_matrix:
+        actual = effective(rules, action, resource)
+        check(actual == expected,
+              f'{name} permission matrix: {action} {resource} '
+              f'expected {expected}, got {actual}')
 
 research = frontmatters.get('research')
 if research is not None:
@@ -2166,10 +2461,66 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
     check(skill in found_skills, f'writing skill {skill} missing')
 
 agents_doc = ' '.join((repo / '.opencode' / 'AGENTS.md').read_text().split())
-check('Every control-plane agent except the orchestrator uses '
-      '`opencode-go/deepseek-v4.1-flash`; the orchestrator uses '
-      '`opencode-go/glm-5.3-flash`.' in agents_doc,
-      'AGENTS.md must document the per-agent model split')
+tiered_agents_markers = (
+    '`design` and `implementer` use `opencode-go/deepseek-v4.1-flash#max`',
+    '`design-intelligent` and `implementer-intelligent` use '
+    '`opencode-go/kimi-k3.2-flash#max`',
+    '`orchestrator` uses `opencode-go/glm-5.3-flash`',
+    'The other six subagents and the top-level default',
+    '`opencode-go/deepseek-v4.1-flash`',
+    'editing the agent file, `.opencode/AGENTS.md`, `README.md`, '
+    '`docs/configuration.md`, and the matching static expectation in '
+    '`test/devcontainer-smoke.sh` in the same change',
+)
+for marker in tiered_agents_markers:
+    check(marker in agents_doc,
+          f'AGENTS.md must document the tiered model roster marker {marker!r}')
+
+def heading_section(text, title):
+    match = re.search(r'(?m)^(#{2,4}) ' + re.escape(title) + r'$', text)
+    if match is None:
+        return None
+    level = len(match.group(1))
+    rest = text[match.end():]
+    following = re.search(r'(?m)^#{1,%d} ' % level, rest)
+    return rest[:following.start()] if following else rest
+
+readme_path = repo / 'README.md'
+readme_text = readme_path.read_text() if readme_path.is_file() else ''
+control_section = heading_section(
+    readme_text, 'Control plane and agent workflow')
+check(control_section is not None,
+      'README.md missing the Control plane and agent workflow section')
+if control_section is not None:
+    for role in ('orchestrator', 'research', 'copy-writer', 'design',
+                 'design-intelligent', 'rubber-duck', 'task-enumerator',
+                 'implementer', 'implementer-intelligent', 'validator',
+                 'security-reviewer'):
+        check(role in control_section,
+              f'README.md control plane section must name {role}')
+for phrase in ('other eight agents', 'Nine agent definitions',
+               'eight subagents'):
+    check(phrase not in readme_text,
+          f'README.md must not contain the old count phrase {phrase!r}')
+
+security_skill_path = skills_dir / 'security-review' / 'SKILL.md'
+if security_skill_path.is_file():
+    security_text = security_skill_path.read_text()
+    non_research_parenthetical = re.search(
+        r'every non-research agent \(([^)]*)\)', security_text)
+    check(non_research_parenthetical is not None,
+          'security-review skill must list every non-research control-plane agent in parentheses')
+    if non_research_parenthetical:
+        listed_non_research = set(re.findall(
+            r'`([^`]+)`', non_research_parenthetical.group(1)))
+        expected_non_research = {
+            'orchestrator', 'copy-writer', 'design', 'design-intelligent',
+            'rubber-duck', 'task-enumerator', 'implementer',
+            'implementer-intelligent', 'validator', 'security-reviewer',
+        }
+        check(listed_non_research == expected_non_research,
+              'security-review skill must list exactly the ten non-research '
+              f'control-plane agents, got {sorted(listed_non_research)}')
 
 if errors:
     for error in errors:
@@ -2468,20 +2819,37 @@ if ! opencode --standalone debug agents >"$agents_file" 2>"$agents_err"; then
 elif ! python3 - "$agents_file" <<'PY'
 import json, sys
 agents = {a['id']: a for a in json.load(open(sys.argv[1]))}
-expected = {'orchestrator','research','copy-writer','design','rubber-duck',
-            'task-enumerator','implementer','validator','security-reviewer'}
+expected = {'orchestrator', 'research', 'copy-writer', 'design',
+            'design-intelligent', 'rubber-duck', 'task-enumerator',
+            'implementer', 'implementer-intelligent', 'validator',
+            'security-reviewer'}
 missing = expected - agents.keys()
 assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
-runtime_models = {'orchestrator': 'glm-5.3-flash'}
+runtime_models = {
+    'orchestrator': 'glm-5.3-flash',
+    'research': 'deepseek-v4.1-flash',
+    'copy-writer': 'deepseek-v4.1-flash',
+    'design': 'deepseek-v4.1-flash',
+    'design-intelligent': 'kimi-k3.2-flash',
+    'rubber-duck': 'deepseek-v4.1-flash',
+    'task-enumerator': 'deepseek-v4.1-flash',
+    'implementer': 'deepseek-v4.1-flash',
+    'implementer-intelligent': 'kimi-k3.2-flash',
+    'validator': 'deepseek-v4.1-flash',
+    'security-reviewer': 'deepseek-v4.1-flash',
+}
+tier_agents = {'design', 'design-intelligent', 'implementer',
+               'implementer-intelligent'}
 for name in expected:
     resolved = agents[name]['model']
     assert resolved.get('providerID') == 'opencode-go', name
     # OpenCode 2.3.0 reports the model id under 'id'; older shapes used 'model'.
-    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
-    assert resolved.get('id', resolved.get('model')) == expected_id, name
+    assert resolved.get('id', resolved.get('model')) == runtime_models[name], name
+    if name in tier_agents:
+        assert resolved.get('variant') == 'max', (name, resolved)
 print('PASS: control-plane agents')
 PY
 then
@@ -2578,26 +2946,43 @@ PY
           && python3 - "$test_root/clone-agents.json" <<'PY'
 import json, sys
 agents = {a['id']: a for a in json.load(open(sys.argv[1]))}
-expected = {'orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
-            'task-enumerator', 'implementer', 'validator', 'security-reviewer'}
+expected = {'orchestrator', 'research', 'copy-writer', 'design',
+            'design-intelligent', 'rubber-duck', 'task-enumerator',
+            'implementer', 'implementer-intelligent', 'validator',
+            'security-reviewer'}
 missing = expected - agents.keys()
 assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
-runtime_models = {'orchestrator': 'glm-5.3-flash'}
+runtime_models = {
+    'orchestrator': 'glm-5.3-flash',
+    'research': 'deepseek-v4.1-flash',
+    'copy-writer': 'deepseek-v4.1-flash',
+    'design': 'deepseek-v4.1-flash',
+    'design-intelligent': 'kimi-k3.2-flash',
+    'rubber-duck': 'deepseek-v4.1-flash',
+    'task-enumerator': 'deepseek-v4.1-flash',
+    'implementer': 'deepseek-v4.1-flash',
+    'implementer-intelligent': 'kimi-k3.2-flash',
+    'validator': 'deepseek-v4.1-flash',
+    'security-reviewer': 'deepseek-v4.1-flash',
+}
+tier_agents = {'design', 'design-intelligent', 'implementer',
+               'implementer-intelligent'}
 for name in expected:
     model = agents[name]['model']
     assert model.get('providerID') == 'opencode-go', name
-    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
-    assert model.get('id', model.get('model')) == expected_id, name
+    assert model.get('id', model.get('model')) == runtime_models[name], name
+    if name in tier_agents:
+        assert model.get('variant') == 'max', (name, model)
 PY
       then
         pass "clone inheritance: agents, modes, and models"
       else
         bad "clone inheritance: agents, modes, and models"
       fi
-      for link in agents/orchestrator.md agents/research.md skills/orchestration; do
+      for link in agents/orchestrator.md agents/research.md agents/design-intelligent.md agents/implementer-intelligent.md skills/orchestration; do
         check "clone inheritance: global link $link" test -L "$HOME/.config/opencode/$link"
       done
       if ( cd "$clone_dir" && REPO_ROOT="$test_root" repo worktree smoke-wt smoke-branch ) >"$test_root/worktree.log" 2>&1; then
@@ -2767,7 +3152,7 @@ if grep -qF 'smoke-sentinel' "$cli" 2>/dev/null; then
 else
   bad "recreate: cli.json sentinel lost"
 fi
-for link in agents/orchestrator.md skills/orchestration; do
+for link in agents/orchestrator.md agents/design-intelligent.md agents/implementer-intelligent.md skills/orchestration; do
   target="$(readlink "$HOME/.config/opencode/$link" 2>/dev/null || true)"
   case "$target" in
     /workspace/.opencode/*) pass "recreate: $link link" ;;

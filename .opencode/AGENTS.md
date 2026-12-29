@@ -9,11 +9,16 @@ It applies in `/workspace` and in every clone under `/workspace/repos`.
   delegation, approvals, and final report.
 - All other agents are subagents. They receive a complete brief from the
   orchestrator and report back to it.
-- Agent files own model selection. Every control-plane agent except the
-  orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses
-  `opencode-go/glm-5.3-flash`. Change a model by editing the agent file and the
-  matching static expectation in `test/devcontainer-smoke.sh` in the same
-  change.
+- Agent files own model selection. The 11-agent roster has an economical default
+  tier and an intelligent sibling for design and implementation: `design` and
+  `implementer` use `opencode-go/deepseek-v4.1-flash#max`, while
+  `design-intelligent` and `implementer-intelligent` use
+  `opencode-go/kimi-k3.2-flash#max`. `orchestrator` uses
+  `opencode-go/glm-5.3-flash`. The other six subagents and the top-level default
+  in `.opencode/opencode.global.json` stay `opencode-go/deepseek-v4.1-flash`.
+  Change a model by editing the agent file, `.opencode/AGENTS.md`, `README.md`,
+  `docs/configuration.md`, and the matching static expectation in
+  `test/devcontainer-smoke.sh` in the same change.
 - Do not push, merge, publish, or run a destructive operation without explicit
   user approval.
 

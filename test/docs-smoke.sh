@@ -594,9 +594,17 @@ fi
 #     prose, so each missing marker is a normal FAIL.
 for needle in \
   'opencode-go/glm-5.3-flash' \
-  'opencode-go/deepseek-v4.1-flash'; do
+  'opencode-go/deepseek-v4.1-flash' \
+  'opencode-go/deepseek-v4.1-flash#max' \
+  'opencode-go/kimi-k3.2-flash' \
+  'opencode-go/kimi-k3.2-flash#max' \
+  'design-intelligent' \
+  'implementer-intelligent'; do
   contains "$configuration" "$needle" \
     "docs/configuration.md documents the model split marker: $needle"
+done
+for needle in 'other eight agents' 'Nine agent definitions' 'eight subagents'; do
+  absent "$readme" "$needle" "README.md does not contain old count $needle"
 done
 for needle in \
   'opencode-config' \
