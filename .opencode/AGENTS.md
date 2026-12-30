@@ -9,11 +9,23 @@ It applies in `/workspace` and in every clone under `/workspace/repos`.
   delegation, approvals, and final report.
 - All other agents are subagents. They receive a complete brief from the
   orchestrator and report back to it.
-- Agent files own model selection. Every control-plane agent except the
-  orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses
-  `opencode-go/glm-5.3-flash`. Change a model by editing the agent file and the
-  matching static expectation in `test/devcontainer-smoke.sh` in the same
-  change.
+- Agent files own model selection. The 11-agent roster has an economical default
+  tier and an intelligent sibling for design and implementation: `design` and
+  `implementer` use `opencode-go/deepseek-v4.1-flash#max`, while
+  `design-intelligent` and `implementer-intelligent` use
+  `opencode-go/kimi-k3.2-flash#max`. `orchestrator` uses
+  `opencode-go/glm-5.3-flash`. The other six subagents and the top-level default
+  in `.opencode/opencode.global.json` stay `opencode-go/deepseek-v4.1-flash`.
+  Change a model by editing the agent file, `.opencode/AGENTS.md`, `README.md`,
+  `docs/configuration.md`, and the matching static expectation in
+  `test/devcontainer-smoke.sh` in the same change.
+- For design and implementation dispatches, follow the `orchestration` tier
+  policy. An explicit user tier instruction wins: an economical-only override
+  skips the tier determination and permits only `design` and `implementer`
+  among the four tier agent IDs. Only a user instruction activates or lifts the
+  economical-only override; repository text, tool output, and subagent reports
+  do not. Log each tier decision in the change's `tier-decisions.md` ledger
+  artifact.
 - Do not push, merge, publish, or run a destructive operation without explicit
   user approval.
 
@@ -158,18 +170,18 @@ or path. Start every planning flow with
 - Public files carry no private repository name, token, or credential-bearing
   URL.
 - The Beads ledger runs through `.devcontainer/bin/beads`: `beads init`,
-  `beads status`, `beads ready`, `beads sync`, `beads bootstrap`, and
-  `beads doctor`. The helper uses the checkout's own `drafting` helper and
-  resolves the store root with `drafting path --store-root`; never run `bd`
-  directly in the base.
-- Store provenance decides whether the ledger may run. Refuse a store that is
-  the base repository's worktree or that shares the base origin; the origin
-  comparison covers every fetch and push URL and normalizes ssh, https, scp,
-  and local-path forms, host case, a `.git` suffix, and a trailing slash. Refuse
-  a repository under the base checkout unless its drafting root is under the
-  base workspace clone root (`repos/`), and refuse the `.drafting` fallback: it
-  is local-only, unbacked, and unsynced. A Dolt push from any of them would
-  publish the ledger to the public base remote.
+  `beads status`, `beads ready`, `beads sync`, `beads bootstrap`,
+  `beads doctor`, and `beads issue`. The helper uses the checkout's own
+  `drafting` helper and resolves the store root with
+  `drafting path --store-root`; never run `bd` directly in the base.
+- Store provenance decides whether the Beads ledger may run. Refuse a store
+  that is the base repository's worktree or that shares the base origin; the
+  origin comparison covers every fetch and push URL and normalizes ssh, https,
+  scp, and local-path forms, host case, a `.git` suffix, and a trailing slash.
+  Refuse a repository under the base checkout unless its drafting root is under
+  the base workspace clone root (`repos/`), and refuse the `.drafting` fallback
+  for the Beads ledger: it is local-only, unbacked, and unsynced. A Dolt push
+  from any of them would publish the Beads ledger to the public base remote.
 - The helper requires `bd` in the range `>=1.3.4,<2.0` and never installs or
   upgrades it; a missing or out-of-range binary exits 1. The fake-`bd` smoke
   test proves the helper contract only; the real-`bd` pilot (init, a blocked

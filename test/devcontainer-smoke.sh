@@ -802,7 +802,8 @@ if readme_path.is_file():
                    'render-excalidraw.sh', 'diagramming-processes'):
         check(marker in configuration_text,
               f'docs/configuration.md missing {marker}')
-    for heading in ('Copy writer subagent', 'Diagrams'):
+    for heading in ('Copy writer subagent', 'Diagrams',
+                    'Design and implementation model tiers'):
         check(heading_exists(configuration_text, heading),
               f'docs/configuration.md missing the {heading} heading')
     check(heading_exists(configuration_text, 'Host MCP and agent overrides'),
@@ -840,17 +841,6 @@ if readme_path.is_file():
           'README.md must say two read-only bind mounts remain after Brave removal')
     check('`/etc/opencode` to be mounted and read-only' in configuration_text,
           'docs/configuration.md smoke-real note must mention the /etc/opencode overlay')
-
-    control_section = section_text(
-        readme_text, 'Control plane and agent workflow')
-    check(control_section is not None,
-          'README.md missing the Control plane and agent workflow section')
-    if control_section is not None:
-        for role in ('orchestrator', 'research', 'copy-writer', 'design',
-                     'rubber-duck', 'task-enumerator', 'implementer',
-                     'validator', 'security-reviewer'):
-            check(role in control_section,
-                  f'README.md control plane section must name {role}')
 
     model_section = section_text(
         configuration_text, 'Change an agent model')
@@ -1062,6 +1052,15 @@ check('cd "$clone_dir" && opencode --standalone debug agents' in smoke_body,
 check('clone inheritance: global link' in smoke_body
       and '$HOME/.config/opencode/' in smoke_body,
       'clone inheritance test must assert the global agent symlink')
+for link in ('agents/design-intelligent.md', 'agents/implementer-intelligent.md'):
+    check(link in smoke_body,
+          f'clone inheritance test must assert the global agent link {link}')
+for marker in ("'design-intelligent'", "'implementer-intelligent'",
+               "'kimi-k3.2-flash'",
+               "assert resolved.get('variant') == 'max'",
+               "assert model.get('variant') == 'max'"):
+    check(marker in smoke_body,
+          f'run_smoke must assert tier roster marker {marker!r}')
 
 copy_start = smoke_text.find('prepare_copy() {')
 copy_end = smoke_text.find('\n}\n\nlast_copy() {', copy_start)
@@ -1141,6 +1140,8 @@ if recreate_body:
     check(first_up != -1 and sentinel_pos > first_up and second_up > sentinel_pos,
           'run_recreate must write the sentinel between two devcontainer up runs')
     check('agents/orchestrator.md' in recreate_body
+          and 'agents/design-intelligent.md' in recreate_body
+          and 'agents/implementer-intelligent.md' in recreate_body
           and 'skills/orchestration' in recreate_body
           and '/workspace/.opencode' in recreate_body,
           'run_recreate must re-check the control-plane symlinks after recreation')
@@ -1339,6 +1340,11 @@ if apt_block:
             rf'(?m)^\s*{debian_pkg}(?:[:=][^\s#\\]+)?\s*(?:#.*)?\\?\s*$',
             apt_block.group(0)) is None,
               f'Dockerfile apt block must not install Debian {debian_pkg}')
+
+# --- pinned OpenCode CLI ---
+opencode_version_arg = re.search(r'^ARG OPENCODE_VERSION=2\.6\.7\s*$', dockerfile, re.M)
+check(opencode_version_arg is not None,
+      'Dockerfile must pin ARG OPENCODE_VERSION=2.6.7')
 
 # --- pinned OpenSpec standalone CLI ---
 openspec_version = re.search(r'^ARG OPENSPEC_VERSION=(\S+)\s*$', dockerfile, re.M)
@@ -1731,6 +1737,14 @@ check("bd version | grep -qF '${bd_expected#v}'" in pre_body,
       'run_pre_smoke must check the bd version')
 check('check "run: sudo bd version" sudo -n bd version' in pre_body,
       'run_pre_smoke must run sudo bd version')
+check('opencode_expected="$(arg OPENCODE_VERSION)"' in pre_body,
+      'run_pre_smoke must parse OPENCODE_VERSION')
+opencode_pre_compare = (
+    'check_eq "opencode version" "$opencode_expected" '
+    '"$(opencode --version | sed -e \'s/^opencode //\' -e \'s/^v//\')"')
+check(opencode_pre_compare in pre_body,
+      'run_pre_smoke must compare normalized opencode --version '
+      'to the OPENCODE_VERSION ARG')
 check('bd_expected="$(arg BD_VERSION)"' in smoke_body,
       'run_smoke must parse BD_VERSION')
 check("bd version | grep -qF '${bd_expected#v}'" in smoke_body,
@@ -1878,6 +1892,1000 @@ for p in (repo / '.devcontainer').glob('*'):
         if '/home/vscode' in text or 'vscode:vscode' in text:
             errors.append(f'vscode path/user reference in {p.relative_to(repo)}')
 
+# --- control-plane workflow diagram ---
+diagram_src_rel = 'docs/diagrams/control-plane-workflow.excalidraw'
+diagram_png_rel = 'docs/diagrams/control-plane-workflow.png'
+DIAGRAM_SHAPES = {'rectangle', 'diamond', 'ellipse'}
+DIAGRAM_BOUND_CONTAINERS = DIAGRAM_SHAPES | {'arrow'}
+DIAGRAM_BG_COLORS = {
+    '#a5d8ff', '#b2f2bb', '#ffd43b', '#ffc9c9', '#e9ecef', 'transparent'}
+DIAGRAM_MAX_ACTIVE = 24
+DIAGRAM_FONT_FAMILY = 5
+DIAGRAM_FONT_MIN = 16
+DIAGRAM_FONT_MAX = 24
+
+
+def diagram_is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def diagram_is_font_size(value):
+    return (diagram_is_number(value)
+            and DIAGRAM_FONT_MIN <= value <= DIAGRAM_FONT_MAX)
+
+
+def diagram_has_token(text, token):
+    pattern = r'(?<![A-Za-z0-9_-])' + re.escape(token) + r'(?![A-Za-z0-9_-])'
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def diagram_source_errors(raw):
+    errs = []
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode('utf-8')
+        except UnicodeDecodeError as exc:
+            return [f'diagram source must be UTF-8 JSON: {exc}']
+    if not isinstance(raw, str):
+        return ['diagram source must be JSON text']
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        return [f'diagram source is not valid JSON: {exc}']
+    if not isinstance(data, dict):
+        return ['diagram source top-level value must be an object']
+    if data.get('type') != 'excalidraw':
+        errs.append(
+            f"diagram source type must be 'excalidraw', got {data.get('type')!r}")
+    if data.get('version') != 2:
+        errs.append(f'diagram source version must be 2, got {data.get("version")!r}')
+    app_state = data.get('appState')
+    if not isinstance(app_state, dict):
+        errs.append('diagram source appState must be an object')
+    else:
+        view_bg = app_state.get('viewBackgroundColor')
+        if not (isinstance(view_bg, str) and view_bg.lower() == '#ffffff'):
+            errs.append(
+                f'diagram appState viewBackgroundColor must be #ffffff, got {view_bg!r}')
+    files = data.get('files')
+    if not isinstance(files, dict):
+        errs.append('diagram source files must be an object')
+    elements = data.get('elements')
+    if not isinstance(elements, list):
+        errs.append('diagram source elements must be a list')
+        return errs
+
+    parsed = []
+    seen_ids = set()
+    duplicate_ids = set()
+    for index, elem in enumerate(elements):
+        if not isinstance(elem, dict):
+            errs.append(f'diagram element {index} must be an object')
+            continue
+        elem_id = elem.get('id')
+        if not isinstance(elem_id, str) or not elem_id.strip():
+            errs.append(f'diagram element {index} missing a non-empty string id')
+            continue
+        if elem_id in seen_ids and elem_id not in duplicate_ids:
+            errs.append(f'diagram contains duplicate element id {elem_id!r}')
+            duplicate_ids.add(elem_id)
+        seen_ids.add(elem_id)
+        if elem.get('isDeleted'):
+            errs.append(f'diagram contains deleted tombstone {elem_id!r}')
+        parsed.append(elem)
+
+    active = [e for e in parsed if not e.get('isDeleted')]
+    if len(active) > DIAGRAM_MAX_ACTIVE:
+        errs.append(
+            f'diagram has {len(active)} active elements, max {DIAGRAM_MAX_ACTIVE}')
+    by_id = {e['id']: e for e in active}
+
+    for elem in active:
+        bound = elem.get('boundElements')
+        if bound is not None and not isinstance(bound, list):
+            errs.append(
+                f'diagram element {elem["id"]!r} boundElements must be a list or null')
+        elif isinstance(bound, list) and any(not isinstance(item, dict) for item in bound):
+            errs.append(
+                f'diagram element {elem["id"]!r} boundElements entries must be objects')
+
+    def bound_entries(elem):
+        bound = elem.get('boundElements')
+        if not isinstance(bound, list):
+            return []
+        return [item for item in bound if isinstance(item, dict)]
+
+    shapes = [e for e in active if e.get('type') in DIAGRAM_SHAPES]
+    texts = [e for e in active if e.get('type') == 'text']
+    arrows = [e for e in active if e.get('type') == 'arrow']
+    text_by_id = {t['id']: t for t in texts}
+
+    def arrow_labels(arrow):
+        aid = arrow['id']
+        return [
+            label for label in texts
+            if label.get('containerId') == aid
+            and isinstance(label.get('text'), str)
+            and any(entry.get('type') == 'text' and entry.get('id') == label['id']
+                    for entry in bound_entries(arrow))
+        ]
+
+    def shape_label_text(shape):
+        sid = shape['id']
+        return '\n'.join(
+            label.get('text') for label in texts
+            if label.get('containerId') == sid
+            and isinstance(label.get('text'), str))
+
+    for text_elem in texts:
+        tid = text_elem['id']
+        text_value = text_elem.get('text')
+        if not isinstance(text_value, str) or not text_value.strip():
+            errs.append(f'diagram text {tid!r} must have non-empty text')
+        font_family = text_elem.get('fontFamily')
+        if not (diagram_is_number(font_family)
+                and font_family == DIAGRAM_FONT_FAMILY):
+            errs.append(
+                f'diagram text {tid!r} fontFamily must be {DIAGRAM_FONT_FAMILY}, got {font_family!r}')
+        font_size = text_elem.get('fontSize')
+        if not diagram_is_font_size(font_size):
+            errs.append(
+                f'diagram text {tid!r} fontSize must be {DIAGRAM_FONT_MIN}-{DIAGRAM_FONT_MAX}, got {font_size!r}')
+
+    for shape in shapes:
+        sid = shape['id']
+        if 'text' in shape:
+            errs.append(
+                f'diagram shape {sid!r} must not carry an inline text property')
+        entries = bound_entries(shape)
+        listed_text_ids = [
+            entry.get('id') for entry in entries if entry.get('type') == 'text']
+        container_texts = [t for t in texts if t.get('containerId') == sid]
+        if len(container_texts) != 1:
+            errs.append(
+                f'diagram shape {sid!r} must have exactly one bound text element, found {len(container_texts)}')
+        if len(listed_text_ids) != 1:
+            errs.append(
+                f'diagram shape {sid!r} boundElements must list exactly one bound text element, found {len(listed_text_ids)}')
+        for listed_id in listed_text_ids:
+            listed_text = (text_by_id.get(listed_id)
+                           if isinstance(listed_id, str) else None)
+            if listed_text is None:
+                errs.append(
+                    f'diagram shape {sid!r} boundElements lists missing text {listed_id!r}')
+            elif listed_text.get('containerId') != sid:
+                errs.append(
+                    f'diagram shape {sid!r} boundElements text {listed_id!r} has a non-reciprocal containerId')
+        if len(container_texts) == 1 and len(listed_text_ids) == 1:
+            if container_texts[0]['id'] != listed_text_ids[0]:
+                errs.append(
+                    f'diagram shape {sid!r} label {container_texts[0]["id"]!r} is not reciprocal with boundElements text {listed_text_ids[0]!r}')
+
+    for arrow in arrows:
+        aid = arrow['id']
+        stroke = arrow.get('strokeColor')
+        if not (isinstance(stroke, str) and stroke.lower() == '#1e1e1e'):
+            errs.append(
+                f'diagram arrow {aid!r} strokeColor must be #1e1e1e, got {stroke!r}')
+        roughness = arrow.get('roughness')
+        if not (diagram_is_number(roughness) and roughness == 1):
+            errs.append(
+                f'diagram arrow {aid!r} roughness must be 1, got {roughness!r}')
+        stroke_width = arrow.get('strokeWidth')
+        if not (diagram_is_number(stroke_width) and stroke_width == 2):
+            errs.append(
+                f'diagram arrow {aid!r} strokeWidth must be 2, got {stroke_width!r}')
+        points = arrow.get('points')
+        if not isinstance(points, list) or len(points) < 2:
+            errs.append(f'diagram arrow {aid!r} must have at least two points')
+        else:
+            first = points[0]
+            if not (isinstance(first, (list, tuple)) and len(first) == 2
+                    and all(diagram_is_number(v) and v == 0 for v in first)):
+                errs.append(
+                    f'diagram arrow {aid!r} points must start with numeric [0, 0], got {first!r}')
+        for field in ('startBinding', 'endBinding'):
+            binding = arrow.get(field)
+            target_id = binding.get('elementId') if isinstance(binding, dict) else None
+            if not isinstance(target_id, str) or not target_id:
+                errs.append(f'diagram arrow {aid!r} missing {field} elementId')
+                continue
+            if target_id not in by_id:
+                errs.append(
+                    f'diagram arrow {aid!r} {field} references unknown element {target_id!r}')
+                continue
+            target = by_id[target_id]
+            if target.get('type') not in DIAGRAM_SHAPES:
+                errs.append(
+                    f'diagram arrow {aid!r} {field} must bind to an active non-arrow shape, got {target.get("type")!r}')
+                continue
+            if not any(entry.get('type') == 'arrow' and entry.get('id') == aid
+                       for entry in bound_entries(target)):
+                errs.append(
+                    f'diagram arrow {aid!r} must be listed in {field} shape {target_id!r} boundElements')
+        for entry in bound_entries(arrow):
+            if entry.get('type') != 'text':
+                continue
+            label_id = entry.get('id')
+            label = text_by_id.get(label_id) if isinstance(label_id, str) else None
+            if label is None:
+                errs.append(
+                    f'diagram arrow {aid!r} boundElements lists missing text {label_id!r}')
+            elif label.get('containerId') != aid:
+                errs.append(
+                    f'diagram arrow {aid!r} boundElements lists text {label_id!r} with a non-reciprocal containerId')
+
+    for text_elem in texts:
+        tid = text_elem['id']
+        container_id = text_elem.get('containerId')
+        if not isinstance(container_id, str) or not container_id:
+            errs.append(
+                f'diagram text {tid!r} must be bound to a shape or arrow, got containerId {container_id!r}')
+            continue
+        container = by_id.get(container_id)
+        if container is None:
+            errs.append(
+                f'diagram text {tid!r} must be bound to an active shape or arrow, containerId {container_id!r} is unknown')
+            continue
+        container_type = container.get('type')
+        if container_type in DIAGRAM_SHAPES:
+            if not any(entry.get('type') == 'text' and entry.get('id') == tid
+                       for entry in bound_entries(container)):
+                errs.append(
+                    f'diagram text {tid!r} must be listed in shape {container_id!r} boundElements')
+        elif container_type == 'arrow':
+            if not any(entry.get('type') == 'text' and entry.get('id') == tid
+                       for entry in bound_entries(container)):
+                errs.append(
+                    f'diagram arrow label {tid!r} must be listed in arrow {container_id!r} boundElements')
+            label_position = text_elem.get('labelPosition')
+            if not (diagram_is_number(label_position) and label_position == 0.5):
+                errs.append(
+                    f'diagram arrow label {tid!r} labelPosition must be 0.5, got {label_position!r}')
+        else:
+            errs.append(
+                f'diagram text {tid!r} must be bound to a shape or arrow, got container type {container_type!r}')
+
+    outgoing_from_diamond = {}
+    for arrow in arrows:
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        if not isinstance(start_id, str) or not isinstance(end_id, str):
+            continue
+        start_target = by_id.get(start_id)
+        end_target = by_id.get(end_id)
+        if (start_target is not None and start_target.get('type') == 'diamond'
+                and end_target is not None
+                and end_target.get('type') in DIAGRAM_SHAPES):
+            outgoing_from_diamond[start_id] = (
+                outgoing_from_diamond.get(start_id, 0) + 1)
+    if not any(count >= 2 for count in outgoing_from_diamond.values()):
+        errs.append(
+            'diagram must have at least one diamond with at least two outgoing bound arrows')
+
+    boxes = []
+    for shape in shapes:
+        sid = shape['id']
+        values = [shape.get(key) for key in ('x', 'y', 'width', 'height')]
+        if (not all(diagram_is_number(v) for v in values)
+                or values[2] <= 0 or values[3] <= 0):
+            errs.append(
+                f'diagram shape {sid!r} must have numeric x, y, width, height with positive size')
+            continue
+        boxes.append((sid, values[0], values[1], values[2], values[3]))
+    for i in range(len(boxes)):
+        sid_a, ax, ay, aw, ah = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            sid_b, bx, by, bw, bh = boxes[j]
+            if ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah:
+                errs.append(f'diagram shapes {sid_a!r} and {sid_b!r} overlap')
+
+    for shape in shapes:
+        sid = shape['id']
+        background = shape.get('backgroundColor')
+        if not (isinstance(background, str)
+                and background.lower() in DIAGRAM_BG_COLORS):
+            errs.append(
+                f'diagram shape {sid!r} backgroundColor must use the palette, got {background!r}')
+        fill_style = shape.get('fillStyle')
+        if fill_style != 'solid':
+            errs.append(
+                f'diagram shape {sid!r} fillStyle must be solid, got {fill_style!r}')
+        stroke = shape.get('strokeColor')
+        if not (isinstance(stroke, str) and stroke.lower() == '#1e1e1e'):
+            errs.append(
+                f'diagram shape {sid!r} strokeColor must be #1e1e1e, got {stroke!r}')
+        roughness = shape.get('roughness')
+        if not (diagram_is_number(roughness) and roughness == 1):
+            errs.append(
+                f'diagram shape {sid!r} roughness must be 1, got {roughness!r}')
+        stroke_width = shape.get('strokeWidth')
+        if not (diagram_is_number(stroke_width) and stroke_width == 2):
+            errs.append(
+                f'diagram shape {sid!r} strokeWidth must be 2, got {stroke_width!r}')
+
+    bound_texts = [
+        t for t in texts
+        if isinstance(t.get('containerId'), str)
+        and by_id.get(t['containerId'], {}).get('type') in DIAGRAM_BOUND_CONTAINERS
+    ]
+    bound_label_text = '\n'.join(
+        t.get('text') for t in bound_texts if isinstance(t.get('text'), str))
+    for token in ('OpenSpec', 'Beads', 'design', 'implementer',
+                  'design-intelligent', 'implementer-intelligent',
+                  'override', 'validator', 'copy-writer', 'security-reviewer',
+                  'PASS'):
+        if not diagram_has_token(bound_label_text, token):
+            errs.append(
+                f'diagram bound labels missing semantic token {token!r}')
+    if not re.search(r'(?<![A-Za-z0-9_])(?:complexity|risk)(?![A-Za-z0-9_])',
+                     bound_label_text, re.IGNORECASE):
+        errs.append(
+            "diagram bound labels missing semantic token 'complexity' or 'risk'")
+
+    decision_missing = None
+    for diamond in (shape for shape in shapes if shape.get('type') == 'diamond'):
+        branch_labels = []
+        for arrow in arrows:
+            start = arrow.get('startBinding')
+            end = arrow.get('endBinding')
+            start_id = start.get('elementId') if isinstance(start, dict) else None
+            end_id = end.get('elementId') if isinstance(end, dict) else None
+            if start_id != diamond['id']:
+                continue
+            end_target = by_id.get(end_id) if isinstance(end_id, str) else None
+            if (end_target is None
+                    or end_target.get('type') not in DIAGRAM_SHAPES):
+                continue
+            branch_labels.extend(
+                ' '.join(label['text'].split()).lower()
+                for label in arrow_labels(arrow))
+        missing = [
+            branch for branch in ('no (default)', 'yes')
+            if branch not in branch_labels
+        ]
+        if not missing:
+            decision_missing = []
+            break
+        if decision_missing is None or len(missing) < len(decision_missing):
+            decision_missing = missing
+    if decision_missing is None:
+        decision_missing = ['no (default)', 'yes']
+    if decision_missing:
+        missing_text = ', '.join(repr(branch) for branch in decision_missing)
+        errs.append(
+            "diagram decision diamond outgoing arrows must carry bound labels "
+            f"'no (default)' and 'yes' (missing {missing_text})")
+
+    validator_shape_ids = {
+        shape['id'] for shape in shapes
+        if diagram_has_token(shape_label_text(shape), 'validator')}
+    gate_shape_ids = {
+        shape['id'] for shape in shapes
+        if (diagram_has_token(shape_label_text(shape), 'copy-writer')
+            or diagram_has_token(shape_label_text(shape), 'security-reviewer'))}
+    pass_arrow_found = False
+    for arrow in arrows:
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        if (not isinstance(start_id, str) or not isinstance(end_id, str)
+                or start_id not in validator_shape_ids
+                or end_id not in gate_shape_ids):
+            continue
+        if any(diagram_has_token(label['text'], 'PASS')
+               for label in arrow_labels(arrow)):
+            pass_arrow_found = True
+            break
+    if not pass_arrow_found:
+        errs.append(
+            'diagram must include a validator-to-gates arrow with a bound text label containing PASS')
+
+    rework_found = False
+    for arrow in arrows:
+        if arrow.get('strokeStyle') != 'dashed':
+            continue
+        start = arrow.get('startBinding')
+        end = arrow.get('endBinding')
+        start_id = start.get('elementId') if isinstance(start, dict) else None
+        end_id = end.get('elementId') if isinstance(end, dict) else None
+        start_target = by_id.get(start_id) if isinstance(start_id, str) else None
+        end_target = by_id.get(end_id) if isinstance(end_id, str) else None
+        if (start_target is None or start_target.get('type') not in DIAGRAM_SHAPES
+                or end_target is None
+                or end_target.get('type') not in DIAGRAM_SHAPES):
+            continue
+        if any(diagram_has_token(label['text'], 'fail')
+               and diagram_has_token(label['text'], 'rework')
+               for label in arrow_labels(arrow)):
+            rework_found = True
+            break
+    if not rework_found:
+        errs.append(
+            'diagram must include a dashed FAIL/rework arrow labeled and bound at both ends')
+
+    return errs
+
+
+def diagram_png_errors(raw):
+    if not isinstance(raw, (bytes, bytearray)):
+        return ['diagram PNG must be bytes']
+    data = bytes(raw)
+    signature = b'\x89PNG\r\n\x1a\n'
+    if len(data) < 24:
+        return ['diagram PNG is too short to contain a signature and IHDR header']
+    errs = []
+    if data[:8] != signature:
+        errs.append('diagram PNG signature must be \\x89PNG\\r\\n\\x1a\\n')
+    if data[12:16] != b'IHDR':
+        errs.append('diagram PNG must have an IHDR chunk at bytes 12:16')
+    width = int.from_bytes(data[16:20], 'big')
+    height = int.from_bytes(data[20:24], 'big')
+    if width <= 0 or height <= 0:
+        errs.append(
+            f'diagram PNG dimensions must be positive, got {width}x{height}')
+    return errs
+
+
+def diagram_file_errors(path, rel):
+    if path.is_symlink():
+        return [f'{rel} must be a regular file, not a symlink']
+    if not path.exists():
+        return [f'{rel} missing']
+    if not path.is_file():
+        return [f'{rel} must be a regular file']
+    return []
+
+
+def diagram_artifact_errors(repo_path):
+    errs = []
+    src_path = repo_path / diagram_src_rel
+    png_path = repo_path / diagram_png_rel
+    src_file_errors = diagram_file_errors(src_path, diagram_src_rel)
+    errs.extend(src_file_errors)
+    if not src_file_errors:
+        try:
+            source_raw = src_path.read_bytes()
+        except OSError as exc:
+            errs.append(f'{diagram_src_rel} could not be read: {exc}')
+        else:
+            if not source_raw:
+                errs.append(f'{diagram_src_rel} must not be empty')
+            else:
+                errs.extend(
+                    f'{diagram_src_rel}: {msg}'
+                    for msg in diagram_source_errors(source_raw))
+    png_file_errors = diagram_file_errors(png_path, diagram_png_rel)
+    errs.extend(png_file_errors)
+    if not png_file_errors:
+        try:
+            png_raw = png_path.read_bytes()
+        except OSError as exc:
+            errs.append(f'{diagram_png_rel} could not be read: {exc}')
+        else:
+            if len(png_raw) <= 1000:
+                errs.append(
+                    f'{diagram_png_rel} must be larger than 1000 bytes, got {len(png_raw)}')
+            errs.extend(
+                f'{diagram_png_rel}: {msg}'
+                for msg in diagram_png_errors(png_raw))
+    return errs
+
+
+DIAGRAM_README_HEADING = 'Control plane and agent workflow'
+DIAGRAM_MARKDOWN_IMAGE_RE = re.compile(
+    r'!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[^)]*)?\s*\)')
+DIAGRAM_MARKDOWN_LINK_RE = re.compile(
+    r'(?<!!)\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[^)]*)?\s*\)')
+
+
+def diagram_readme_errors(readme_text):
+    errs = []
+    section = section_text(readme_text, DIAGRAM_README_HEADING)
+    if section is None:
+        return [f'README.md missing the {DIAGRAM_README_HEADING} section']
+    section_images = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(section)]
+    section_links = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_LINK_RE.finditer(section)]
+    if diagram_png_rel not in section_images:
+        errs.append(
+            f'README.md {DIAGRAM_README_HEADING} section must embed '
+            f'{diagram_png_rel} as a Markdown image')
+    if diagram_src_rel not in section_links:
+        errs.append(
+            f'README.md {DIAGRAM_README_HEADING} section must link '
+            f'{diagram_src_rel}')
+    all_images = [
+        m.group(1) for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(readme_text)]
+    if any('.excalidraw' in target.lower() for target in all_images):
+        errs.append(
+            'README.md must not embed a .excalidraw source as a Markdown image')
+    quick_start = find_heading(readme_text, 'Quick start')
+    png_images = [
+        m for m in DIAGRAM_MARKDOWN_IMAGE_RE.finditer(readme_text)
+        if m.group(1) == diagram_png_rel]
+    if quick_start is None:
+        errs.append('README.md missing the Quick start section')
+    elif png_images and not any(m.start() > quick_start.end() for m in png_images):
+        errs.append(
+            f'README.md must place the {diagram_png_rel} image after the '
+            'Quick start heading')
+    return errs
+
+
+def diagram_readme_self_tests():
+    failures = []
+
+    def expect_rejection(name, errs, needle):
+        if not errs:
+            failures.append(f'{name}: expected rejection, got no errors')
+        elif not any(needle.lower() in str(err).lower() for err in errs):
+            failures.append(
+                f'{name}: expected error containing {needle!r}, got {errs!r}')
+
+    image = f'![Control-plane workflow diagram]({diagram_png_rel})'
+    link = f'[Editable Excalidraw source]({diagram_src_rel})'
+    valid = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'{link}\n'
+    )
+    valid_errors = diagram_readme_errors(valid)
+    if valid_errors:
+        failures.append(
+            f'valid README fixture: expected no errors, got {valid_errors!r}')
+
+    outside = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        'No diagram here.\n\n'
+        '### Other section\n\n'
+        f'{image}\n\n'
+        f'{link}\n'
+    )
+    outside_errors = diagram_readme_errors(outside)
+    expect_rejection(
+        'image outside section', outside_errors, 'must embed')
+    expect_rejection(
+        'source link outside section', outside_errors, 'must link')
+
+    missing_link = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n'
+    )
+    expect_rejection(
+        'missing source link', diagram_readme_errors(missing_link),
+        'must link')
+
+    embedded_source = (
+        '## Quick start\n\n'
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'![Workflow source]({diagram_src_rel})\n\n'
+        f'{link}\n'
+    )
+    expect_rejection(
+        'embedded excalidraw image', diagram_readme_errors(embedded_source),
+        'must not embed')
+
+    png_before_quick_start = (
+        f'### {DIAGRAM_README_HEADING}\n\n'
+        f'{image}\n\n'
+        f'{link}\n\n'
+        '## Quick start\n'
+    )
+    expect_rejection(
+        'image before Quick start',
+        diagram_readme_errors(png_before_quick_start),
+        'after the Quick start')
+    return failures
+
+
+def diagram_valid_fixture():
+    def shape_pair(sid, kind, x, y, width, height, background,
+                   label_id, label_text, arrow_ids=()):
+        shape_elem = {
+            'id': sid,
+            'type': kind,
+            'x': x,
+            'y': y,
+            'width': width,
+            'height': height,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': background,
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': {'type': 3} if kind == 'rectangle' else None,
+            'boundElements': [{'type': 'text', 'id': label_id}]
+                              + [{'type': 'arrow', 'id': aid} for aid in arrow_ids],
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+        }
+        label_elem = {
+            'id': label_id,
+            'type': 'text',
+            'x': x + 10,
+            'y': y + 10,
+            'width': width - 20,
+            'height': height - 20,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': 'transparent',
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': None,
+            'boundElements': None,
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+            'text': label_text,
+            'originalText': label_text,
+            'fontSize': 18,
+            'fontFamily': 5,
+            'textAlign': 'center',
+            'verticalAlign': 'middle',
+            'containerId': sid,
+            'lineHeight': 1.25,
+            'baseline': 18,
+        }
+        return [shape_elem, label_elem]
+
+    def arrow_pair(aid, start_id, end_id, label=None, dashed=False):
+        arrow_elem = {
+            'id': aid,
+            'type': 'arrow',
+            'x': 0,
+            'y': 0,
+            'width': 0,
+            'height': 100,
+            'angle': 0,
+            'strokeColor': '#1e1e1e',
+            'backgroundColor': 'transparent',
+            'fillStyle': 'solid',
+            'strokeWidth': 2,
+            'strokeStyle': 'dashed' if dashed else 'solid',
+            'roughness': 1,
+            'opacity': 100,
+            'groupIds': [],
+            'frameId': None,
+            'roundness': {'type': 2},
+            'boundElements': ([{'type': 'text', 'id': f'{aid}-label'}]
+                              if label is not None else None),
+            'updated': 1706659200000,
+            'link': None,
+            'locked': False,
+            'isDeleted': False,
+            'points': [[0, 0], [0, 100]],
+            'lastCommittedPoint': None,
+            'startBinding': {
+                'elementId': start_id, 'mode': 'orbit', 'fixedPoint': [0.5, 1]},
+            'endBinding': {
+                'elementId': end_id, 'mode': 'orbit', 'fixedPoint': [0.5, 0]},
+            'startArrowhead': None,
+            'endArrowhead': 'arrow',
+        }
+        elems = [arrow_elem]
+        if label is not None:
+            elems.append({
+                'id': f'{aid}-label',
+                'type': 'text',
+                'x': 0,
+                'y': 0,
+                'width': 120,
+                'height': 24,
+                'angle': 0,
+                'strokeColor': '#1e1e1e',
+                'backgroundColor': 'transparent',
+                'fillStyle': 'solid',
+                'strokeWidth': 2,
+                'strokeStyle': 'solid',
+                'roughness': 1,
+                'opacity': 100,
+                'groupIds': [],
+                'frameId': None,
+                'roundness': None,
+                'boundElements': None,
+                'updated': 1706659200000,
+                'link': None,
+                'locked': False,
+                'isDeleted': False,
+                'text': label,
+                'originalText': label,
+                'fontSize': 16,
+                'fontFamily': 5,
+                'textAlign': 'center',
+                'verticalAlign': 'middle',
+                'containerId': aid,
+                'lineHeight': 1.25,
+                'baseline': 15,
+                'labelPosition': 0.5,
+            })
+        return elems
+
+    elements = []
+    elements += shape_pair(
+        'plan', 'rectangle', 40, 40, 260, 100, '#a5d8ff',
+        'plan-label', 'Orchestrator plans OpenSpec change and Beads issues',
+        ('plan-to-decision',))
+    elements += shape_pair(
+        'decision', 'diamond', 380, 30, 220, 140, '#ffd43b',
+        'decision-label', 'Tier decision: override or complexity/risk guard',
+        ('plan-to-decision', 'decision-to-economical', 'decision-to-intelligent'))
+    elements += shape_pair(
+        'economical', 'rectangle', 40, 240, 260, 100, '#b2f2bb',
+        'economical-label', 'Economical workers: design and implementer',
+        ('decision-to-economical', 'economical-to-validator', 'validator-rework'))
+    elements += shape_pair(
+        'intelligent', 'rectangle', 380, 240, 300, 100, '#b2f2bb',
+        'intelligent-label',
+        'Intelligent workers: design-intelligent and implementer-intelligent',
+        ('decision-to-intelligent', 'intelligent-to-validator'))
+    elements += shape_pair(
+        'validator', 'rectangle', 40, 420, 320, 100, '#e9ecef',
+        'validator-label', 'validator: PASS closes Beads; FAIL reworks',
+        ('economical-to-validator', 'intelligent-to-validator',
+         'validator-to-gates', 'validator-rework'))
+    elements += shape_pair(
+        'gates', 'rectangle', 440, 420, 300, 100, '#ffc9c9',
+        'gates-label', 'Gates: copy-writer then security-reviewer',
+        ('validator-to-gates',))
+    elements += arrow_pair('plan-to-decision', 'plan', 'decision')
+    elements += arrow_pair(
+        'decision-to-economical', 'decision', 'economical', 'no (default)')
+    elements += arrow_pair(
+        'decision-to-intelligent', 'decision', 'intelligent', 'yes')
+    elements += arrow_pair(
+        'economical-to-validator', 'economical', 'validator')
+    elements += arrow_pair(
+        'intelligent-to-validator', 'intelligent', 'validator')
+    elements += arrow_pair(
+        'validator-to-gates', 'validator', 'gates', 'PASS')
+    elements += arrow_pair(
+        'validator-rework', 'validator', 'economical',
+        'validator FAIL: rework', dashed=True)
+    return {
+        'type': 'excalidraw',
+        'version': 2,
+        'source': 'https://excalidraw.com',
+        'elements': elements,
+        'appState': {'viewBackgroundColor': '#ffffff', 'gridSize': 20},
+        'files': {},
+    }
+
+
+def diagram_png_fixture(width=640, height=400):
+    return (b'\x89PNG\r\n\x1a\n'
+            + (13).to_bytes(4, 'big')
+            + b'IHDR'
+            + width.to_bytes(4, 'big')
+            + height.to_bytes(4, 'big')
+            + b'\x08\x06\x00\x00\x00'
+            + b'\x00\x00\x00\x00')
+
+
+def diagram_checker_self_tests():
+    failures = []
+
+    def expect_rejection(name, errs, needle):
+        if not errs:
+            failures.append(f'{name}: expected rejection, got no errors')
+        elif not any(needle.lower() in str(err).lower() for err in errs):
+            failures.append(
+                f'{name}: expected error containing {needle!r}, got {errs!r}')
+
+    def source_for(data):
+        return diagram_source_errors(json.dumps(data).encode('utf-8'))
+
+    def drop_arrow_label(fixture, arrow_id, label_id):
+        fixture['elements'] = [
+            elem for elem in fixture['elements']
+            if not (elem.get('type') == 'text' and elem.get('id') == label_id)
+        ]
+        for elem in fixture['elements']:
+            if elem.get('id') == arrow_id:
+                kept = [
+                    entry for entry in (elem.get('boundElements') or [])
+                    if not (entry.get('type') == 'text'
+                            and entry.get('id') == label_id)
+                ]
+                elem['boundElements'] = kept or None
+
+    base = diagram_valid_fixture()
+    base_errors = source_for(base)
+    if base_errors:
+        failures.append(f'valid fixture: expected no errors, got {base_errors!r}')
+    png = diagram_png_fixture()
+    png_errors = diagram_png_errors(png)
+    if png_errors:
+        failures.append(f'valid PNG fixture: expected no errors, got {png_errors!r}')
+
+    expect_rejection('bad JSON', diagram_source_errors(b'{"type":'), 'valid JSON')
+    bad_envelope = diagram_valid_fixture()
+    bad_envelope['type'] = 'drawing'
+    bad_envelope['version'] = 1
+    bad_envelope_errors = source_for(bad_envelope)
+    expect_rejection('bad envelope type', bad_envelope_errors, 'type')
+    expect_rejection('bad envelope version', bad_envelope_errors, 'version')
+
+    duplicate = diagram_valid_fixture()
+    duplicate['elements'].append(
+        json.loads(json.dumps(duplicate['elements'][0])))
+    expect_rejection('duplicate IDs', source_for(duplicate), 'duplicate')
+
+    over_limit = diagram_valid_fixture()
+    for extra in (1, 2):
+        over_limit['elements'].append(
+            {'id': f'extra-line-{extra}', 'type': 'line'})
+    expect_rejection(
+        '>24 active elements', source_for(over_limit), 'active elements')
+
+    missing_label = diagram_valid_fixture()
+    missing_label['elements'] = [
+        e for e in missing_label['elements'] if e.get('id') != 'plan-label']
+    for elem in missing_label['elements']:
+        if elem.get('id') == 'plan':
+            elem['boundElements'] = [
+                entry for entry in (elem.get('boundElements') or [])
+                if entry.get('id') != 'plan-label']
+    expect_rejection('missing bound label', source_for(missing_label), 'bound text')
+
+    wrong_font = diagram_valid_fixture()
+    for elem in wrong_font['elements']:
+        if elem.get('id') == 'plan-label':
+            elem['fontFamily'] = 1
+    expect_rejection('wrong font', source_for(wrong_font), 'fontFamily')
+
+    wrong_size = diagram_valid_fixture()
+    for elem in wrong_size['elements']:
+        if elem.get('id') == 'plan-label':
+            elem['fontSize'] = 40
+    expect_rejection('wrong font size', source_for(wrong_size), 'fontSize')
+
+    missing_binding = diagram_valid_fixture()
+    for elem in missing_binding['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem.pop('startBinding', None)
+    expect_rejection(
+        'missing arrow binding', source_for(missing_binding), 'startBinding')
+
+    overlap = diagram_valid_fixture()
+    for elem in overlap['elements']:
+        if elem.get('id') == 'economical':
+            elem['y'] = 100
+    expect_rejection('overlapping boxes', source_for(overlap), 'overlap')
+
+    bad_palette = diagram_valid_fixture()
+    for elem in bad_palette['elements']:
+        if elem.get('id') == 'plan':
+            elem['backgroundColor'] = '#ff00ff'
+    expect_rejection('bad palette', source_for(bad_palette), 'palette')
+
+    bad_canvas = diagram_valid_fixture()
+    bad_canvas['appState']['viewBackgroundColor'] = '#000000'
+    expect_rejection(
+        'bad canvas background', source_for(bad_canvas), 'viewBackgroundColor')
+
+    no_rework = diagram_valid_fixture()
+    for elem in no_rework['elements']:
+        if elem.get('id') == 'validator-rework':
+            elem['strokeStyle'] = 'solid'
+    expect_rejection('missing dashed rework path', source_for(no_rework), 'dashed')
+
+    missing_marker = diagram_valid_fixture()
+    for elem in missing_marker['elements']:
+        if elem.get('id') == 'gates-label':
+            elem['text'] = 'Gates: copy-writer'
+    expect_rejection(
+        'missing semantic marker', source_for(missing_marker), 'security-reviewer')
+
+    hyphen_siblings = diagram_valid_fixture()
+    for elem in hyphen_siblings['elements']:
+        if elem.get('id') == 'economical-label':
+            elem['text'] = 'Economical workers'
+    hyphen_errors = source_for(hyphen_siblings)
+    expect_rejection('design token boundary', hyphen_errors, "'design'")
+    expect_rejection('implementer token boundary', hyphen_errors, "'implementer'")
+
+    missing_pass_arrow = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_pass_arrow, 'validator-to-gates', 'validator-to-gates-label')
+    expect_rejection(
+        'missing PASS arrow label', source_for(missing_pass_arrow),
+        'validator-to-gates arrow with a bound text label containing PASS')
+
+    missing_no_label = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_no_label, 'decision-to-economical',
+        'decision-to-economical-label')
+    expect_rejection(
+        'missing no/default arrow label', source_for(missing_no_label),
+        "missing 'no (default)'")
+
+    missing_yes_label = diagram_valid_fixture()
+    drop_arrow_label(
+        missing_yes_label, 'decision-to-intelligent',
+        'decision-to-intelligent-label')
+    expect_rejection(
+        'missing yes arrow label', source_for(missing_yes_label),
+        "missing 'yes'")
+
+    bad_arrow_stroke = diagram_valid_fixture()
+    for elem in bad_arrow_stroke['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['strokeColor'] = '#ff0000'
+    expect_rejection(
+        'bad arrow strokeColor', source_for(bad_arrow_stroke),
+        "arrow 'plan-to-decision' strokeColor")
+
+    bad_arrow_roughness = diagram_valid_fixture()
+    for elem in bad_arrow_roughness['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['roughness'] = 2
+    expect_rejection(
+        'wrong arrow roughness', source_for(bad_arrow_roughness),
+        "arrow 'plan-to-decision' roughness")
+
+    bad_arrow_width = diagram_valid_fixture()
+    for elem in bad_arrow_width['elements']:
+        if elem.get('id') == 'plan-to-decision':
+            elem['strokeWidth'] = 4
+    expect_rejection(
+        'wrong arrow strokeWidth', source_for(bad_arrow_width),
+        "arrow 'plan-to-decision' strokeWidth")
+
+    bad_fill_style = diagram_valid_fixture()
+    for elem in bad_fill_style['elements']:
+        if elem.get('id') == 'plan':
+            elem['fillStyle'] = 'hachure'
+    expect_rejection(
+        'wrong shape fillStyle', source_for(bad_fill_style),
+        "shape 'plan' fillStyle")
+
+    bad_png = b'\x00' * 8 + diagram_png_fixture()[8:]
+    expect_rejection('bad PNG signature', diagram_png_errors(bad_png), 'signature')
+
+    return failures
+
+
+diagram_self_test_failures = diagram_checker_self_tests()
+if diagram_self_test_failures:
+    for failure in diagram_self_test_failures:
+        errors.append(f'diagram checker self-test: {failure}')
+else:
+    print('PASS: diagram checker fault self-tests')
+errors.extend(diagram_artifact_errors(repo))
+diagram_readme_self_test_failures = diagram_readme_self_tests()
+if diagram_readme_self_test_failures:
+    for failure in diagram_readme_self_test_failures:
+        errors.append(f'diagram README checker self-test: {failure}')
+else:
+    print('PASS: diagram README checker self-tests')
+errors.extend(diagram_readme_errors(readme_text))
+for rel in (diagram_png_rel, diagram_src_rel):
+    target = repo / rel
+    check(target.is_file() and not target.is_symlink(),
+          f'README.md diagram target {rel} must be an existing regular file')
+
 if errors:
     for e in errors:
         print(f'FAIL: {e}')
@@ -1896,33 +2904,107 @@ def check(cond, msg):
     if not cond:
         errors.append(msg)
 
-agents = ['orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
-          'task-enumerator', 'implementer', 'validator', 'security-reviewer']
-agent_models = {name: 'opencode-go/deepseek-v4.1-flash' for name in agents}
-agent_models['orchestrator'] = 'opencode-go/glm-5.3-flash'
+agents = ['orchestrator', 'research', 'copy-writer', 'design',
+          'design-intelligent', 'rubber-duck', 'task-enumerator',
+          'implementer', 'implementer-intelligent', 'validator',
+          'security-reviewer']
+agent_models = {
+    'orchestrator': 'opencode-go/glm-5.3-flash',
+    'research': 'opencode-go/deepseek-v4.1-flash',
+    'copy-writer': 'opencode-go/deepseek-v4.1-flash',
+    'design': 'opencode-go/deepseek-v4.1-flash#max',
+    'design-intelligent': 'opencode-go/kimi-k3.2-flash#max',
+    'rubber-duck': 'opencode-go/deepseek-v4.1-flash',
+    'task-enumerator': 'opencode-go/deepseek-v4.1-flash',
+    'implementer': 'opencode-go/deepseek-v4.1-flash#max',
+    'implementer-intelligent': 'opencode-go/kimi-k3.2-flash#max',
+    'validator': 'opencode-go/deepseek-v4.1-flash',
+    'security-reviewer': 'opencode-go/deepseek-v4.1-flash',
+}
+check(len(agents) == 11 and len(set(agents)) == 11,
+      f'agent roster must list 11 unique agents, got {len(agents)}')
+check(agents[0] == 'orchestrator', 'agent roster must list orchestrator first')
 agent_files = {path.stem for path in agents_dir.glob('*.md')}
 check(agent_files == set(agent_models),
       'every .opencode/agents/*.md file must be in the model roster: '
       f'unmodelled={sorted(agent_files - set(agent_models))} '
       f'missing={sorted(set(agent_models) - agent_files)}')
-read_only = ('design', 'rubber-duck', 'task-enumerator', 'validator',
-             'security-reviewer')
+read_only = ('design', 'design-intelligent', 'rubber-duck', 'task-enumerator',
+             'validator', 'security-reviewer')
 workers = agents[1:]
 role_skills = ('orchestration', 'design-proposal', 'rubber-duck',
                'task-breakdown', 'code-review', 'security-review')
 
-def frontmatter(path):
-    text = path.read_text()
+def split_frontmatter_body(text):
     if not text.startswith('---\n'):
-        return None
+        return None, None
     end = text.find('\n---', 4)
     if end == -1:
-        return None
-    return text[4:end]
+        return None, None
+    return text[4:end], text[end + 5:]
+
+def frontmatter(path):
+    fm, _ = split_frontmatter_body(path.read_text())
+    return fm
 
 def scalar(fm, key):
-    match = re.search(rf'(?m)^{re.escape(key)}:\s*(.+?)\s*$', fm)
+    match = re.search(rf'(?m)^{re.escape(key)}:[ \t]*(.+?)[ \t]*$', fm)
     return match.group(1).strip().strip('"') if match else None
+
+def model_tuple(fields):
+    provider = fields.get('providerID') or fields.get('provider')
+    model_id = fields.get('model') or fields.get('id')
+    variant = fields.get('variant')
+    if not provider or not model_id:
+        return None
+    return (provider, model_id, variant)
+
+def parse_selector(value):
+    value = value.strip().strip('"\'')
+    variant = None
+    if '#' in value:
+        value, variant = value.rsplit('#', 1)
+    if '/' not in value:
+        return None
+    provider, model_id = value.split('/', 1)
+    if not provider or not model_id or (variant is not None and not variant):
+        return None
+    return (provider, model_id, variant)
+
+def parse_flow_model(value):
+    inner = value.strip()
+    if not (inner.startswith('{') and inner.endswith('}')):
+        return None
+    fields = {}
+    for part in inner[1:-1].split(','):
+        if ':' not in part:
+            return None
+        key, val = part.split(':', 1)
+        fields[key.strip().strip('"\'')] = val.strip().strip('"\'')
+    return model_tuple(fields)
+
+def parse_model(fm):
+    match = re.search(r'(?m)^model:[ \t]*(.*?)[ \t]*$', fm)
+    if match is None:
+        return None
+    value = match.group(1).strip()
+    if value:
+        if value.startswith('{'):
+            return parse_flow_model(value)
+        return parse_selector(value)
+    fields = {}
+    rest = fm[match.end():]
+    for line in rest.splitlines():
+        if not line.strip():
+            continue
+        if not re.match(r'^\s+', line):
+            break
+        field = re.match(
+            r'^\s+(providerID|provider|model|id|variant):[ \t]*(.+?)[ \t]*$',
+            line)
+        if field:
+            fields[field.group(1)] = field.group(2).strip().strip('"\'')
+    return model_tuple(fields)
 
 def permission_rules(fm):
     rules = []
@@ -1946,10 +3028,85 @@ def permission_rules(fm):
             current[match.group(1)] = match.group(2).strip().strip('"')
     return rules
 
+def effective(rules, action, resource):
+    result = 'allow'
+    for rule in rules:
+        if (fnmatch.fnmatchcase(action, rule.get('action', ''))
+                and fnmatch.fnmatchcase(resource, rule.get('resource', ''))):
+            result = rule.get('effect')
+    return result
+
 def has_rule(rules, action, resource, effect):
     return any(rule.get('action') == action
                and rule.get('resource') == resource
                and rule.get('effect') == effect for rule in rules)
+
+def frontmatter_fields(fm):
+    fields = {}
+    current = None
+    for line in fm.splitlines():
+        match = re.match(r'^([A-Za-z0-9_-]+):(.*)$', line)
+        if match:
+            current = match.group(1)
+            if current in fields:
+                fields[current] += '\n' + line
+            else:
+                fields[current] = line
+            continue
+        if current is not None:
+            fields[current] += '\n' + line
+    return {key: value.rstrip() for key, value in fields.items()}
+
+def compare_agent_pair(left_text, right_text, left_model, right_model):
+    errs = []
+    left_fm, left_body = split_frontmatter_body(left_text)
+    right_fm, right_body = split_frontmatter_body(right_text)
+    if left_fm is None or right_fm is None:
+        return ['missing or malformed frontmatter']
+    if left_body != right_body:
+        errs.append('body after frontmatter differs')
+    if permission_rules(left_fm) != permission_rules(right_fm):
+        errs.append('ordered permissions differ')
+    left_fields = frontmatter_fields(left_fm)
+    right_fields = frontmatter_fields(right_fm)
+    left_keys = set(left_fields) - {'model', 'description'}
+    right_keys = set(right_fields) - {'model', 'description'}
+    if left_keys != right_keys:
+        errs.append(
+            f'frontmatter keys differ: {sorted(left_keys)} vs {sorted(right_keys)}')
+    for key in sorted(left_keys & right_keys):
+        if left_fields[key] != right_fields[key]:
+            errs.append(f'frontmatter {key} differs')
+    if parse_model(left_fm) != parse_selector(left_model):
+        errs.append(f'economical model must be {left_model}')
+    if parse_model(right_fm) != parse_selector(right_model):
+        errs.append(f'intelligent model must be {right_model}')
+    left_desc = (scalar(left_fm, 'description') or '').lower()
+    right_desc = (scalar(right_fm, 'description') or '').lower()
+    if 'economical' not in left_desc or 'default' not in left_desc:
+        errs.append('economical description must name the economical default tier')
+    if ('intelligent' not in right_desc
+            or 'high-complexity' not in right_desc
+            or 'high-risk' not in right_desc):
+        errs.append(
+            'intelligent description must name high-complexity/high-risk escalation')
+    return errs
+
+selector_tier = 'opencode-go/deepseek-v4.1-flash#max'
+expected_tier = ('opencode-go', 'deepseek-v4.1-flash', 'max')
+check(parse_selector(selector_tier) == expected_tier,
+      'model parser self-test: scalar selector with variant')
+check(parse_model('model: ' + selector_tier + '\n') == expected_tier,
+      'model parser self-test: scalar frontmatter form')
+check(parse_model('model:\n  providerID: opencode-go\n  model: deepseek-v4.1-flash\n  variant: max\n')
+      == expected_tier,
+      'model parser self-test: expanded block mapping form')
+check(parse_model('model: {providerID: opencode-go, model: deepseek-v4.1-flash, variant: max}\n')
+      == expected_tier,
+      'model parser self-test: expanded inline mapping form')
+check(parse_model('model: opencode-go/glm-5.3-flash\n')
+      == ('opencode-go', 'glm-5.3-flash', None),
+      'model parser self-test: variantless selector')
 
 frontmatters = {}
 for name in agents:
@@ -1963,11 +3120,107 @@ for name in agents:
         continue
     frontmatters[name] = fm
     check(scalar(fm, 'mode') is not None, f'agent {name} missing mode')
-    check(scalar(fm, 'model') == agent_models[name],
+    check(parse_model(fm) == parse_selector(agent_models[name]),
           f'agent {name} model must be {agent_models[name]}')
     expected_mode = 'primary' if name == 'orchestrator' else 'subagent'
     check(scalar(fm, 'mode') == expected_mode,
           f'agent {name} must be mode: {expected_mode}')
+
+pair_specs = (
+    ('design', 'design-intelligent'),
+    ('implementer', 'implementer-intelligent'),
+)
+for economical, intelligent in pair_specs:
+    economical_path = agents_dir / f'{economical}.md'
+    intelligent_path = agents_dir / f'{intelligent}.md'
+    for name, path in ((economical, economical_path),
+                       (intelligent, intelligent_path)):
+        check(path.is_file() and not path.is_symlink(),
+              f'agent {name} must be a regular file')
+    if not economical_path.is_file() or not intelligent_path.is_file():
+        continue
+    pair_errors = compare_agent_pair(
+        economical_path.read_text(), intelligent_path.read_text(),
+        agent_models[economical], agent_models[intelligent])
+    for error in pair_errors:
+        check(False, f'{economical}/{intelligent} parity: {error}')
+
+fixture_left = (
+    '---\n'
+    'description: Economical worker (default tier)\n'
+    'mode: subagent\n'
+    'model: opencode-go/deepseek-v4.1-flash#max\n'
+    'permissions:\n'
+    '  - action: edit\n'
+    '    resource: "*"\n'
+    '    effect: deny\n'
+    '  - action: shell\n'
+    '    resource: "*"\n'
+    '    effect: deny\n'
+    '---\n'
+    '\n# Worker\n\nBody.\n'
+)
+fixture_right = (
+    fixture_left
+    .replace('Economical worker (default tier)',
+             'Intelligent worker for high-complexity or high-risk escalation')
+    .replace('opencode-go/deepseek-v4.1-flash#max',
+             'opencode-go/kimi-k3.2-flash#max')
+)
+econ_sel = 'opencode-go/deepseek-v4.1-flash#max'
+intel_sel = 'opencode-go/kimi-k3.2-flash#max'
+check(compare_agent_pair(fixture_left, fixture_right, econ_sel, intel_sel) == [],
+      'pair parity self-test: valid synthetic pair is accepted')
+
+def mutation_rejected(left, right, needle, label):
+    mutation_errors = compare_agent_pair(left, right, econ_sel, intel_sel)
+    check(any(needle in error for error in mutation_errors),
+          f'pair parity self-test rejects {label} (got {mutation_errors})')
+
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('Body.', 'Changed body.'),
+    'body', 'changed body')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace(
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'
+        '  - action: shell\n'
+        '    resource: "*"\n'
+        '    effect: deny\n',
+        '  - action: shell\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n'),
+    'permission', 'permission order')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace(
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: deny\n',
+        '  - action: edit\n'
+        '    resource: "*"\n'
+        '    effect: allow\n'),
+    'permission', 'permission effect')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('mode: subagent', 'mode: primary'),
+    'mode', 'mode')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('opencode-go/kimi-k3.2-flash#max',
+                          'opencode-go/other-flash#max'),
+    'model', 'model')
+mutation_rejected(
+    fixture_left,
+    fixture_right.replace('mode: subagent\n',
+                          'mode: subagent\nhidden: true\n'),
+    'key', 'extra frontmatter key')
 
 orchestrator = frontmatters.get('orchestrator')
 if orchestrator is not None:
@@ -2034,9 +3287,13 @@ if orchestrator is not None:
           'orchestrator must not allow edit on all of **/openspec/**')
     check(has_rule(rules, 'subagent', '*', 'deny'),
           'orchestrator must deny subagent *')
+    check(effective(rules, 'subagent', 'unknown-agent') == 'deny',
+          'orchestrator must deny an unknown subagent ID')
     for worker in workers:
         check(has_rule(rules, 'subagent', worker, 'allow'),
               f'orchestrator must allow subagent {worker}')
+        check(effective(rules, 'subagent', worker) == 'allow',
+              f'orchestrator must allow subagent {worker} effectively')
     check(has_rule(rules, 'question', '*', 'allow'),
           'orchestrator must allow question *')
     check(has_rule(rules, 'skill', '*', 'allow'),
@@ -2059,8 +3316,9 @@ for name in read_only:
         check(has_rule(rules, action, '*', 'deny'),
               f'{name} must deny {action} *')
 
-for name in ('orchestrator', 'copy-writer', 'design', 'rubber-duck',
-             'task-enumerator', 'implementer', 'validator', 'security-reviewer'):
+for name in ('orchestrator', 'copy-writer', 'design', 'design-intelligent',
+             'rubber-duck', 'task-enumerator', 'implementer',
+             'implementer-intelligent', 'validator', 'security-reviewer'):
     fm = frontmatters.get(name)
     if fm is None:
         continue
@@ -2069,6 +3327,7 @@ for name in ('orchestrator', 'copy-writer', 'design', 'rubber-duck',
           f'{name} must deny search-* *')
 
 strict_read_only = {'design': 'design-proposal',
+                    'design-intelligent': 'design-proposal',
                     'rubber-duck': 'rubber-duck',
                     'task-enumerator': 'task-breakdown'}
 for name, skill in strict_read_only.items():
@@ -2092,25 +3351,69 @@ for name in ('validator', 'security-reviewer'):
         check(has_rule(rules, 'shell', resource, 'deny'),
               f'{name} must deny shell {resource}')
 
-implementer = frontmatters.get('implementer')
-if implementer is not None:
-    rules = permission_rules(implementer)
+readonly_matrix = [
+    ('edit', 'README.md', 'deny'),
+    ('shell', 'echo hi', 'deny'),
+    ('execute', 'python3', 'deny'),
+    ('webfetch', 'https://example.invalid', 'deny'),
+    ('websearch', 'query', 'deny'),
+    ('question', 'user', 'deny'),
+    ('subagent', 'implementer', 'deny'),
+    ('skill', 'design-proposal', 'allow'),
+    ('skill', 'test-driven-development', 'deny'),
+    ('search-parallel_web_search', '*', 'deny'),
+]
+for name in ('design', 'design-intelligent'):
+    fm = frontmatters.get(name)
+    if fm is None:
+        continue
+    rules = permission_rules(fm)
+    for action, resource, expected in readonly_matrix:
+        actual = effective(rules, action, resource)
+        check(actual == expected,
+              f'{name} permission matrix: {action} {resource} '
+              f'expected {expected}, got {actual}')
+
+implementer_matrix = [
+    ('edit', 'src/app.py', 'allow'),
+    ('shell', 'git status', 'allow'),
+    ('shell', 'git push origin main', 'deny'),
+    ('shell', 'git reset --hard HEAD', 'deny'),
+    ('question', 'user', 'deny'),
+    ('subagent', 'design', 'deny'),
+    ('search-parallel_web_search', '*', 'deny'),
+    ('skill', 'test-driven-development', 'allow'),
+    ('skill', 'systematic-debugging', 'allow'),
+    ('skill', 'verification-before-completion', 'allow'),
+    ('skill', 'receiving-code-review', 'allow'),
+    ('skill', 'design-proposal', 'deny'),
+]
+for name in ('implementer', 'implementer-intelligent'):
+    fm = frontmatters.get(name)
+    if fm is None:
+        continue
+    rules = permission_rules(fm)
     check(has_rule(rules, 'edit', '*', 'allow'),
-          'implementer must allow edit *')
+          f'{name} must allow edit *')
     check(has_rule(rules, 'question', '*', 'deny'),
-          'implementer must deny question *')
+          f'{name} must deny question *')
     check(has_rule(rules, 'subagent', '*', 'deny'),
-          'implementer must deny subagent *')
+          f'{name} must deny subagent *')
     check(has_rule(rules, 'shell', '*', 'allow'),
-          'implementer must allow shell *')
+          f'{name} must allow shell *')
     check(has_rule(rules, 'shell', 'git push*', 'deny'),
-          'implementer must deny git push')
+          f'{name} must deny git push')
     check(has_rule(rules, 'shell', 'git reset --hard*', 'deny'),
-          'implementer must deny git reset --hard')
+          f'{name} must deny git reset --hard')
     for skill in ('test-driven-development', 'systematic-debugging',
                   'verification-before-completion', 'receiving-code-review'):
         check(has_rule(rules, 'skill', skill, 'allow'),
-              f'implementer must allow skill {skill}')
+              f'{name} must allow skill {skill}')
+    for action, resource, expected in implementer_matrix:
+        actual = effective(rules, action, resource)
+        check(actual == expected,
+              f'{name} permission matrix: {action} {resource} '
+              f'expected {expected}, got {actual}')
 
 research = frontmatters.get('research')
 if research is not None:
@@ -2153,10 +3456,66 @@ for skill in ('technical-writing', 'writing-design-docs', 'recording-decisions',
     check(skill in found_skills, f'writing skill {skill} missing')
 
 agents_doc = ' '.join((repo / '.opencode' / 'AGENTS.md').read_text().split())
-check('Every control-plane agent except the orchestrator uses '
-      '`opencode-go/deepseek-v4.1-flash`; the orchestrator uses '
-      '`opencode-go/glm-5.3-flash`.' in agents_doc,
-      'AGENTS.md must document the per-agent model split')
+tiered_agents_markers = (
+    '`design` and `implementer` use `opencode-go/deepseek-v4.1-flash#max`',
+    '`design-intelligent` and `implementer-intelligent` use '
+    '`opencode-go/kimi-k3.2-flash#max`',
+    '`orchestrator` uses `opencode-go/glm-5.3-flash`',
+    'The other six subagents and the top-level default',
+    '`opencode-go/deepseek-v4.1-flash`',
+    'editing the agent file, `.opencode/AGENTS.md`, `README.md`, '
+    '`docs/configuration.md`, and the matching static expectation in '
+    '`test/devcontainer-smoke.sh` in the same change',
+)
+for marker in tiered_agents_markers:
+    check(marker in agents_doc,
+          f'AGENTS.md must document the tiered model roster marker {marker!r}')
+
+def heading_section(text, title):
+    match = re.search(r'(?m)^(#{2,4}) ' + re.escape(title) + r'$', text)
+    if match is None:
+        return None
+    level = len(match.group(1))
+    rest = text[match.end():]
+    following = re.search(r'(?m)^#{1,%d} ' % level, rest)
+    return rest[:following.start()] if following else rest
+
+readme_path = repo / 'README.md'
+readme_text = readme_path.read_text() if readme_path.is_file() else ''
+control_section = heading_section(
+    readme_text, 'Control plane and agent workflow')
+check(control_section is not None,
+      'README.md missing the Control plane and agent workflow section')
+if control_section is not None:
+    for role in ('orchestrator', 'research', 'copy-writer', 'design',
+                 'design-intelligent', 'rubber-duck', 'task-enumerator',
+                 'implementer', 'implementer-intelligent', 'validator',
+                 'security-reviewer'):
+        check(role in control_section,
+              f'README.md control plane section must name {role}')
+for phrase in ('other eight agents', 'Nine agent definitions',
+               'eight subagents'):
+    check(phrase not in readme_text,
+          f'README.md must not contain the old count phrase {phrase!r}')
+
+security_skill_path = skills_dir / 'security-review' / 'SKILL.md'
+if security_skill_path.is_file():
+    security_text = security_skill_path.read_text()
+    non_research_parenthetical = re.search(
+        r'every non-research agent \(([^)]*)\)', security_text)
+    check(non_research_parenthetical is not None,
+          'security-review skill must list every non-research control-plane agent in parentheses')
+    if non_research_parenthetical:
+        listed_non_research = set(re.findall(
+            r'`([^`]+)`', non_research_parenthetical.group(1)))
+        expected_non_research = {
+            'orchestrator', 'copy-writer', 'design', 'design-intelligent',
+            'rubber-duck', 'task-enumerator', 'implementer',
+            'implementer-intelligent', 'validator', 'security-reviewer',
+        }
+        check(listed_non_research == expected_non_research,
+              'security-review skill must list exactly the ten non-research '
+              f'control-plane agents, got {sorted(listed_non_research)}')
 
 if errors:
     for error in errors:
@@ -2246,14 +3605,17 @@ glow_expected="$(arg GLOW_VERSION)"
 kubectl_expected="$(arg KUBECTL_VERSION)"
 helm_expected="$(arg HELM_VERSION)"
 bd_expected="$(arg BD_VERSION)"
+opencode_expected="$(arg OPENCODE_VERSION)"
 check "dockerfile: GLOW_VERSION" test -n "$glow_expected"
 check "dockerfile: KUBECTL_VERSION" test -n "$kubectl_expected"
 check "dockerfile: HELM_VERSION" test -n "$helm_expected"
 check "dockerfile: BD_VERSION" test -n "$bd_expected"
+check "dockerfile: OPENCODE_VERSION" test -n "$opencode_expected"
 check_eq "kubectl version" "$kubectl_expected" \
   "$(kubectl version --client -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
 check_eq "helm version" "$helm_expected" \
   "$(helm version --template '{{.Version}}')"
+check_eq "opencode version" "$opencode_expected" "$(opencode --version | sed -e 's/^opencode //' -e 's/^v//')"
 check "run: bd" bd version
 check "run: bd version" bash -c "bd version | grep -qF '${bd_expected#v}'"
 check "run: sudo bd version" sudo -n bd version
@@ -2452,20 +3814,37 @@ if ! opencode --standalone debug agents >"$agents_file" 2>"$agents_err"; then
 elif ! python3 - "$agents_file" <<'PY'
 import json, sys
 agents = {a['id']: a for a in json.load(open(sys.argv[1]))}
-expected = {'orchestrator','research','copy-writer','design','rubber-duck',
-            'task-enumerator','implementer','validator','security-reviewer'}
+expected = {'orchestrator', 'research', 'copy-writer', 'design',
+            'design-intelligent', 'rubber-duck', 'task-enumerator',
+            'implementer', 'implementer-intelligent', 'validator',
+            'security-reviewer'}
 missing = expected - agents.keys()
 assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
-runtime_models = {'orchestrator': 'glm-5.3-flash'}
+runtime_models = {
+    'orchestrator': 'glm-5.3-flash',
+    'research': 'deepseek-v4.1-flash',
+    'copy-writer': 'deepseek-v4.1-flash',
+    'design': 'deepseek-v4.1-flash',
+    'design-intelligent': 'kimi-k3.2-flash',
+    'rubber-duck': 'deepseek-v4.1-flash',
+    'task-enumerator': 'deepseek-v4.1-flash',
+    'implementer': 'deepseek-v4.1-flash',
+    'implementer-intelligent': 'kimi-k3.2-flash',
+    'validator': 'deepseek-v4.1-flash',
+    'security-reviewer': 'deepseek-v4.1-flash',
+}
+tier_agents = {'design', 'design-intelligent', 'implementer',
+               'implementer-intelligent'}
 for name in expected:
     resolved = agents[name]['model']
     assert resolved.get('providerID') == 'opencode-go', name
     # OpenCode 2.3.0 reports the model id under 'id'; older shapes used 'model'.
-    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
-    assert resolved.get('id', resolved.get('model')) == expected_id, name
+    assert resolved.get('id', resolved.get('model')) == runtime_models[name], name
+    if name in tier_agents:
+        assert resolved.get('variant') == 'max', (name, resolved)
 print('PASS: control-plane agents')
 PY
 then
@@ -2562,26 +3941,43 @@ PY
           && python3 - "$test_root/clone-agents.json" <<'PY'
 import json, sys
 agents = {a['id']: a for a in json.load(open(sys.argv[1]))}
-expected = {'orchestrator', 'research', 'copy-writer', 'design', 'rubber-duck',
-            'task-enumerator', 'implementer', 'validator', 'security-reviewer'}
+expected = {'orchestrator', 'research', 'copy-writer', 'design',
+            'design-intelligent', 'rubber-duck', 'task-enumerator',
+            'implementer', 'implementer-intelligent', 'validator',
+            'security-reviewer'}
 missing = expected - agents.keys()
 assert not missing, f'missing agents: {sorted(missing)}'
 assert agents['orchestrator']['mode'] == 'primary'
 for name in expected - {'orchestrator'}:
     assert agents[name]['mode'] == 'subagent', name
-runtime_models = {'orchestrator': 'glm-5.3-flash'}
+runtime_models = {
+    'orchestrator': 'glm-5.3-flash',
+    'research': 'deepseek-v4.1-flash',
+    'copy-writer': 'deepseek-v4.1-flash',
+    'design': 'deepseek-v4.1-flash',
+    'design-intelligent': 'kimi-k3.2-flash',
+    'rubber-duck': 'deepseek-v4.1-flash',
+    'task-enumerator': 'deepseek-v4.1-flash',
+    'implementer': 'deepseek-v4.1-flash',
+    'implementer-intelligent': 'kimi-k3.2-flash',
+    'validator': 'deepseek-v4.1-flash',
+    'security-reviewer': 'deepseek-v4.1-flash',
+}
+tier_agents = {'design', 'design-intelligent', 'implementer',
+               'implementer-intelligent'}
 for name in expected:
     model = agents[name]['model']
     assert model.get('providerID') == 'opencode-go', name
-    expected_id = runtime_models.get(name, 'deepseek-v4.1-flash')
-    assert model.get('id', model.get('model')) == expected_id, name
+    assert model.get('id', model.get('model')) == runtime_models[name], name
+    if name in tier_agents:
+        assert model.get('variant') == 'max', (name, model)
 PY
       then
         pass "clone inheritance: agents, modes, and models"
       else
         bad "clone inheritance: agents, modes, and models"
       fi
-      for link in agents/orchestrator.md agents/research.md skills/orchestration; do
+      for link in agents/orchestrator.md agents/research.md agents/design-intelligent.md agents/implementer-intelligent.md skills/orchestration; do
         check "clone inheritance: global link $link" test -L "$HOME/.config/opencode/$link"
       done
       if ( cd "$clone_dir" && REPO_ROOT="$test_root" repo worktree smoke-wt smoke-branch ) >"$test_root/worktree.log" 2>&1; then
@@ -2751,7 +4147,7 @@ if grep -qF 'smoke-sentinel' "$cli" 2>/dev/null; then
 else
   bad "recreate: cli.json sentinel lost"
 fi
-for link in agents/orchestrator.md skills/orchestration; do
+for link in agents/orchestrator.md agents/design-intelligent.md agents/implementer-intelligent.md skills/orchestration; do
   target="$(readlink "$HOME/.config/opencode/$link" 2>/dev/null || true)"
   case "$target" in
     /workspace/.opencode/*) pass "recreate: $link link" ;;

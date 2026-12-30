@@ -20,6 +20,8 @@ To rebuild an existing container after a change:
 devcontainer up --workspace-folder . --remove-existing-container
 ```
 
+OpenCode 2.6.x rejects Linux x64 CPUs missing `SSE4.2+POPCNT`. An OpenCode bump needs an image rebuild and a container recreate. Agent and skill config changes apply with `opencode reload` or a new session.
+
 > [!NOTE]
 > The runtime smoke test derives the expected yq, kubectl, and Helm versions from their `ARG`s in `.devcontainer/Dockerfile`, so the assertions stay in step with the pins automatically. It derives the expected timezone from the effective `TZ`. The `pre` mode runs before `post-create.sh` reconciles a `containerEnv` override; its `env: TZ` check compares against a literal `containerEnv.TZ` when one is set, and otherwise checks that `TZ` is non-empty for the `DEVCONTAINER_TZ` template. Its `/etc/localtime`, `/etc/timezone`, and offset checks compare against the image baseline from `ARG TZ`.
 
@@ -185,13 +187,40 @@ openspec config set telemetry.enabled false
 
 ## Change an agent model
 
-Every agent file in `.opencode/agents/` has its own `model:` line. Every control-plane agent except the orchestrator uses `opencode-go/deepseek-v4.1-flash`; the orchestrator uses `opencode-go/glm-5.3-flash`. The top-level `model` in `.opencode/opencode.global.json` stays `opencode-go/deepseek-v4.1-flash` as the default. To change one agent's model, edit its `model:` line and the matching static expectation in `test/devcontainer-smoke.sh` in the same change. The static suite checks the exact string for every agent, so a model edit without the test edit fails `static`.
+Every agent file in `.opencode/agents/` has its own `model:` line. The 11-agent control plane has an economical default tier and an intelligent sibling tier for `design` and `implementer`. `design` and `implementer` use `opencode-go/deepseek-v4.1-flash#max`. `design-intelligent` and `implementer-intelligent` use `opencode-go/kimi-k3.2-flash#max` for high-complexity or high-risk escalation. The `orchestrator` uses `opencode-go/glm-5.3-flash`. The other six subagents (`research`, `copy-writer`, `rubber-duck`, `task-enumerator`, `validator`, and `security-reviewer`) and the top-level `model` in `.opencode/opencode.global.json` stay `opencode-go/deepseek-v4.1-flash`.
+
+Sibling pairs (`design` with `design-intelligent`, and `implementer` with `implementer-intelligent`) keep identical prompt bodies and ordered permissions. Only the model and the tier-identifying `description` may differ, and `test/devcontainer-smoke.sh` enforces the parity. The static suite checks the exact model string for every agent, so a model edit without the test edit fails `static`. A model change updates the agent file, `.opencode/AGENTS.md`, `README.md`, `docs/configuration.md`, and the matching static expectation in `test/devcontainer-smoke.sh` in the same change.
 
 Apply the change to the running service:
 
 ```bash
 opencode reload
 ```
+
+### Design and implementation model tiers
+
+The cost and performance figures in this section are dated 2026-12-28. They are user-provided and were not independently fetched or verified. They compare the economical tier (`opencode-go/deepseek-v4.1-flash#max`) with the intelligent tier (`opencode-go/kimi-k3.2-flash#max`).
+
+| Metric | DeepSeek V4.1 Flash `#max` | Kimi K3.2 Flash `#max` |
+| --- | --- | --- |
+| Artificial Analysis score | 40 | 44 |
+| Benchmark cost per task | ~$1.17 | ~$1.64 |
+| Basic OpenCode Go monthly limit | $100 | $15 |
+
+Benchmark cost per task is not subscription quota draw. The $15 Kimi monthly limit is 15% of the $100 DeepSeek monthly limit.
+
+Per-million-token rates:
+
+| Model | Input | Output | Cache read | Cache write |
+| --- | --- | --- | --- | --- |
+| DeepSeek V4.1 Flash `#max` | $0.15 | $0.60 | $0.003 | Not supplied |
+| Kimi K3.2 Flash `#max` | $0.30 | $1.20 | $0.006 | $0.30 |
+
+DeepSeek peak windows apply on weekdays 01:00-04:00 and 06:00-10:00 UTC. During those DeepSeek peak windows the per-million-token rates are $0.30 input, $1.20 output, and $0.006 cache read.
+
+DeepSeek cache-write price was not supplied and is not invented.
+
+Selection is governed by complexity/risk and the override, not the clock. An explicit economical-only user override restricts design and implementation dispatches to `design` and `implementer`.
 
 ## Host MCP and agent overrides
 

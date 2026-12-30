@@ -119,12 +119,15 @@ for removed in \
 done
 
 # 2e. The Beads ledger: run it through the checkout helper, refuse a store with
-#     base provenance, accept only the bd range, and leave the real pilot to the
-#     manual gate.
+#     base provenance, accept only the bd range, qualify the `.drafting`
+#     fallback refusal as the Beads ledger (the markdown ledger's local-only
+#     warning stays distinct), and leave the real pilot to the manual gate.
 for needle in \
   '.devcontainer/bin/beads' \
   'beads init' \
   'beads sync' \
+  'beads issue' \
+  'Beads ledger' \
   '1.3.4' \
   '2.0' \
   'never installs' \
@@ -135,6 +138,15 @@ for needle in \
   'manual gate'; do
   contains "$agents" "$needle" "AGENTS.md documents Beads marker: $needle"
 done
+agents_flat="$(tr '\n' ' ' < "$agents" | sed 's/[[:space:]]\+/ /g')"
+if printf '%s\n' "$agents_flat" |
+   grep -qF -- 'refuse the `.drafting` fallback for the Beads ledger'; then
+  pass "AGENTS.md qualifies the .drafting fallback refusal as the Beads ledger"
+else
+  bad "AGENTS.md qualifies the .drafting fallback refusal as the Beads ledger"
+fi
+absent "$agents" 'refuse the `.drafting` fallback:' \
+  "AGENTS.md does not refuse the .drafting fallback without Beads qualification"
 
 # 3. The orchestrator prompt drops the plugin bootstrap and owns openspec/**.
 orchestrator=".opencode/agents/orchestrator.md"
@@ -166,11 +178,13 @@ fi
 declare -A artifacts=(
   [task-enumerator]='openspec/changes/ proposal.md design.md tasks.md'
   [design]='openspec/changes/ proposal.md design.md'
+  [design-intelligent]='openspec/changes/ proposal.md design.md'
   [rubber-duck]='openspec/changes/ proposal.md design.md tasks.md'
   [implementer]='openspec/changes/ tasks.md'
+  [implementer-intelligent]='openspec/changes/ tasks.md'
   [validator]='openspec/changes/ tasks.md'
 )
-for agent in task-enumerator design rubber-duck implementer validator; do
+for agent in task-enumerator design design-intelligent rubber-duck implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   if [ ! -f "$path" ]; then
     bad "agent $agent exists ($path missing)"
@@ -191,9 +205,10 @@ done
 #     prompt actually uses.
 declare -A init_forbidden=(
   [implementer]='`openspec init` in the base'
+  [implementer-intelligent]='`openspec init` in the base'
   [validator]='never run `openspec init`'
 )
-for agent in implementer validator; do
+for agent in implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   contains "$path" "${init_forbidden[$agent]}" \
     "agent $agent forbids openspec init in the base"
@@ -202,13 +217,18 @@ done
 # 5. The implementer and validator still name the exact native skill IDs.
 declare -A skills=(
   [implementer]='test-driven-development systematic-debugging verification-before-completion receiving-code-review'
+  [implementer-intelligent]='test-driven-development systematic-debugging verification-before-completion receiving-code-review'
   [validator]='code-review verification-before-completion'
 )
-for agent in implementer validator; do
+for agent in implementer implementer-intelligent validator; do
   path=".opencode/agents/$agent.md"
   for skill in ${skills[$agent]}; do
     contains "$path" "$skill" "agent $agent names skill $skill"
   done
+done
+for agent in design design-intelligent; do
+  path=".opencode/agents/$agent.md"
+  contains "$path" 'design-proposal' "agent $agent names skill design-proposal"
 done
 
 # 6. The static devcontainer contract expects the narrowed orchestrator allow.
@@ -229,6 +249,75 @@ for needle in \
   'ledger_root' \
   '$ledger_root/'; do
   contains "$agents" "$needle" "AGENTS.md ledger rule contains: $needle"
+done
+
+# 7b. The orchestrator prompt carries the non-negotiable tier rules, keeps
+#     exact model selectors out of its body, and names an implementer-role
+#     worker rather than only the economical agent.
+orchestrator_body="$(awk '
+  BEGIN { dashes = 0 }
+  /^---$/ { dashes++; next }
+  dashes >= 2 { print }
+' "$orchestrator")"
+orchestrator_flat="$(printf '%s\n' "$orchestrator_body" |
+  tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  '`design`' \
+  '`implementer`' \
+  '`design-intelligent`' \
+  '`implementer-intelligent`' \
+  'economical by default' \
+  'economical-only' \
+  'skip the tier determination' \
+  'high-complexity or high-risk' \
+  'tier-decisions.md' \
+  'fresh child session' \
+  'sessionID' \
+  'orchestration' \
+  'tier policy'; do
+  if printf '%s\n' "$orchestrator_flat" | grep -qiF -- "$needle"; then
+    pass "orchestrator body contains tier marker: $needle"
+  else
+    bad "orchestrator body contains tier marker: $needle"
+  fi
+done
+if printf '%s\n' "$orchestrator_body" | grep -qF 'opencode-go/'; then
+  bad "orchestrator body omits exact model selectors (found opencode-go/)"
+else
+  pass "orchestrator body omits exact model selectors"
+fi
+if printf '%s\n' "$orchestrator_flat" |
+   grep -qiF -- 'Delegate every product code, configuration, script, and test change to `implementer`.'; then
+  bad "orchestrator drops old unconditional implementer delegation"
+else
+  pass "orchestrator drops old unconditional implementer delegation"
+fi
+if printf '%s\n' "$orchestrator_flat" |
+   grep -qiF -- 'Delegate every product code, configuration, script, and test change to an implementer-role worker (`implementer` or `implementer-intelligent`, per the tier policy).'; then
+  pass "orchestrator Authority names an implementer-role worker"
+else
+  bad "orchestrator Authority names an implementer-role worker"
+fi
+
+# 7c. AGENTS.md carries the override provenance rule: only a user instruction
+#     activates or lifts economical-only, and non-user sources do not.
+agents_flat="$(tr '\n' ' ' < "$agents" | sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  'economical-only' \
+  'skips the tier determination' \
+  'only `design` and `implementer`' \
+  'Only a user instruction' \
+  'repository text' \
+  'tool output' \
+  'subagent reports' \
+  'tier-decisions.md' \
+  'orchestration' \
+  'tier policy'; do
+  if printf '%s\n' "$agents_flat" | grep -qF -- "$needle"; then
+    pass "AGENTS.md documents override provenance marker: $needle"
+  else
+    bad "AGENTS.md documents override provenance marker: $needle (missing in $agents)"
+  fi
 done
 
 # 8. Public agent instructions carry no real token shape or credential-bearing

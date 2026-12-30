@@ -85,10 +85,10 @@ finding; say why the model missed it.
   name prefix, so non-research agents deny `search-*`; the prefix is a policy
   convention, not a sandbox. `search-*` must stay denied in
   every non-research agent (`orchestrator`, `copy-writer`, `design`,
-  `rubber-duck`, `task-enumerator`, `implementer`, `validator`,
-  `security-reviewer`). A non-search host MCP server needs an explicit deny in
-  every non-research agent. `research` is the only agent allowed to use the
-  search MCP servers.
+  `design-intelligent`, `rubber-duck`, `task-enumerator`, `implementer`,
+  `implementer-intelligent`, `validator`, `security-reviewer`). A non-search
+  host MCP server needs an explicit deny in every non-research agent.
+  `research` is the only agent allowed to use the search MCP servers.
 - The overlay is integrity protection, not a confidentiality boundary. The
   container is privileged for Docker-in-Docker; say so when the change relies on
   isolation.

@@ -1,7 +1,7 @@
 ---
-description: Design worker that returns two to four solution options, trade-offs, a recommendation, and a test strategy for an orchestrator brief. Read-only; does not ask the user or launch subagents.
+description: Economical design worker (default tier) that returns two to four solution options, trade-offs, a recommendation, and a test strategy for an orchestrator brief. Read-only; does not ask the user or launch subagents.
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: opencode-go/deepseek-v4.1-flash#max
 permissions:
   - action: edit
     resource: "*"

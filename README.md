@@ -8,7 +8,7 @@ A reusable Dev Container that turns a fresh checkout into a ready-to-code Linux 
 
 [![Dev Containers](https://img.shields.io/badge/Dev_Containers-spec-2753E3?style=flat-square&logo=visualstudiocode&logoColor=white)](https://containers.dev)
 [![Debian 12](https://img.shields.io/badge/Debian-12-A81D33?style=flat-square&logo=debian&logoColor=white)](https://www.debian.org)
-[![OpenCode](https://img.shields.io/badge/OpenCode-2.5.1-000000?style=flat-square)](https://opencode.ai)
+[![OpenCode](https://img.shields.io/badge/OpenCode-2.6.7-000000?style=flat-square)](https://opencode.ai)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](LICENSE)
 
 </div>
@@ -123,6 +123,12 @@ The repository is a base configuration, not a published container image. It has 
 
 `.opencode/` is the canonical control plane. `post-create.sh` symlinks its global config, agents, and skills into `~/.config/opencode/`, so the workspace and every clone under `/workspace/repos` use the same agents and skills.
 
+![Control-plane workflow with OpenSpec planning, Beads task tracking, model tier choice, and validation gates](docs/diagrams/control-plane-workflow.png)
+
+The diagram covers the orchestrator's OpenSpec change and Beads issue planning, the tier decision, and the validator PASS and FAIL/rework loop into the copy-writer and security-reviewer gates. The agent table below lists the specialist roles that are not drawn as boxes.
+
+[Editable Excalidraw source](docs/diagrams/control-plane-workflow.excalidraw)
+
 The base has no local `openspec/` root, and its control-plane specs and changes live in its source store at `<drafting root>/stores/<store-id>/`. `.devcontainer/Dockerfile` installs the pinned OpenSpec 2.1.1 standalone binary at `/usr/local/bin/openspec`, so the CLI does not depend on the nvm-managed Node.js. `post-create.sh` verifies the exact `2.1.1` version instead of installing it.
 
 Resolve the planning root and store ID from the helper before planning:
@@ -138,28 +144,32 @@ Read changes under `<store_root>/openspec/changes/<change>/` and pass `--store "
 
 Use `/openspec-propose` to create a change in the store. The change holds `proposal.md` with the what and why, plus the delta specs under `<store root>/openspec/changes/<change>/specs/<capability>/spec.md`. `design.md` records the approach when the change is architectural or cross-cutting, and `tasks.md` lists the ordered tasks, each with its failing test and verification command. Do not run `openspec propose` as a shell command.
 
-`orchestrator` is the only primary agent and the default. It owns the request, plan, task ledger, delegation, approvals, and final report. The other eight agents are subagents:
+`orchestrator` is the only primary agent and the default. It owns the request, plan, task ledger, delegation, approvals, and final report. The other ten agents are subagents:
 
 | Agent | Responsibility |
 | --- | --- |
 | `orchestrator` | Request, plan, ledger, delegation, approvals, and final report |
 | `research` | Current web evidence and cited notes under `research/` |
 | `copy-writer` | Finished prose and Excalidraw diagrams |
-| `design` | Two to four options, trade-offs, a recommendation, and a test strategy |
+| `design` | Economical default tier: two to four options, trade-offs, a recommendation, and a test strategy |
+| `design-intelligent` | Intelligent tier for high-complexity or high-risk escalation: the same design work as `design` |
 | `rubber-duck` | Adversarial critique with severity-ranked findings |
 | `task-enumerator` | Ordered, independently testable TDD tasks |
-| `implementer` | Red-green-refactor implementation with red and green evidence |
+| `implementer` | Economical default tier: red-green-refactor implementation with red and green evidence |
+| `implementer-intelligent` | Intelligent tier for high-complexity or high-risk escalation: the same implementation work as `implementer` |
 | `validator` | Independent test rerun and acceptance review with a PASS or FAIL verdict |
 | `security-reviewer` | Threat model and security review of the branch and host configuration |
+
+Design and implementation dispatches use the economical default tier (`design` and `implementer`), with an intelligent sibling tier (`design-intelligent` and `implementer-intelligent`) for high-complexity or high-risk escalation. An explicit user economical-only override restricts those dispatches to `design` and `implementer`. The selection policy and dated cost and performance figures are in [Design and implementation model tiers](docs/configuration.md#design-and-implementation-model-tiers).
 
 Read-only worker permissions are a guardrail, not a sandbox. They deny writes, shell, web, external directories, and session or worktree tools where the role does not need them, but a trusted host overlay or a cloned repository can still change policy.
 
 The orchestrator delegates in this order:
 
 1. Intake: restate the request and identify the target repository.
-2. Research and design: dispatch `research` when current external evidence is needed, `design` for options, and `rubber-duck` to attack the chosen proposal.
+2. Research and design: dispatch `research` when current external evidence is needed, a design-role worker (`design` or `design-intelligent`, per the tier policy) for options, and `rubber-duck` to attack the chosen proposal.
 3. Planning: dispatch `task-enumerator` for ordered tasks, then capture the approved work with `/openspec-propose`.
-4. Execution: dispatch one `implementer` per task and `validator` after each task. The implementer reports RED and GREEN evidence. Do not run implementers in parallel on shared files.
+4. Execution: dispatch one implementer-role worker per task (`implementer` or `implementer-intelligent`, per the tier policy) and `validator` after each task. The implementer reports RED and GREEN evidence. Do not run implementers in parallel on shared files.
 5. Documentation gate: after behavior is verified, `copy-writer` updates the affected documents. Any change in behavior, command, path, permission, or policy needs a matching document change. `copy-writer` cannot edit `.opencode/**`, code, or tests; an implementer writes those and `copy-writer` reviews the prose.
 6. Final gates: `validator` runs the full suite on the final tree, `security-reviewer` reviews the branch and host configuration, and `openspec validate <change> --strict --store "$store_id"` runs as supporting evidence.
 7. Merge and push only with explicit user approval.
@@ -197,7 +207,7 @@ Exceptions require explicit user approval. The orchestrator records the approval
 | **Containers** | Docker-in-Docker, Docker Compose, Buildx |
 | **Kubernetes** | kubectl, Helm, kind, kubectx, kubens |
 | **CLI tools** | git, GitHub CLI (`gh`), fzf, ripgrep (`rg`), Glow (`glow`) with `less` pager, curl, OpenSSH client, unzip, zip, yq |
-| **AI & workflow** | OpenCode 2.5.1, OpenSpec 2.1.1, Neovim 0.12.6, Starship 1.27.0 |
+| **AI & workflow** | OpenCode 2.6.7, OpenSpec 2.1.1, Neovim 0.12.6, Starship 1.27.0 |
 | **Rendering** | Firefox ESR (headless) for the official Excalidraw CLI and PNG diagram rendering |
 | **Shell** | aliases from `aliases.sh`, a `k` wrapper (`k ns`, `k ctx`, otherwise kubectl), kubectl and Helm completion, bracketed paste, TERM fallback, Starship prompt |
 | **Persistence** | named volumes for OpenCode, OpenTUI, uv, Neovim, and Kubernetes config; repo clones live in the workspace |
@@ -213,7 +223,7 @@ Exceptions require explicit user approval. The orchestrator records the approval
 | [Glow](https://github.com/charmbracelet/glow) | `v3.0.0` |
 | [kubectl](https://kubernetes.io/docs/reference/kubectl/) | `v1.37.2` |
 | [Helm](https://helm.sh) | `v4.3.1` |
-| [OpenCode](https://opencode.ai) | `2.5.1` |
+| [OpenCode](https://opencode.ai) | `2.6.7` |
 | [Neovim](https://neovim.io) | `v0.12.6` |
 | [Starship](https://starship.rs) | `v1.27.0` |
 | [nvm](https://github.com/nvm-sh/nvm) | `v0.41.0` |
@@ -269,7 +279,7 @@ docker volume rm opencode-config
 | `opencode.jsonc` | OpenCode project config; minimal, defines no MCP servers, and loads no plugin |
 | `.opencode/opencode.global.json` | Global control-plane config: default `orchestrator`, `AGENTS.md` instruction, worktree directory, and disabled `build` and `plan`; loads no plugin and denies `mcp.use *` and `plugin.use *` |
 | `.opencode/AGENTS.md` | Control-plane instructions: TDD policy, OpenSpec workflow, worker rules, host overlay, and repository paths |
-| `.opencode/agents/` | Nine agent definitions: one primary `orchestrator` and eight subagents |
+| `.opencode/agents/` | Eleven agent definitions: one primary `orchestrator` and ten subagents |
 | `.opencode/agents/research.md` | Research subagent definition and write/network permissions |
 | `.opencode/agents/copy-writer.md` | Copy writer subagent definition, skill routing, and prose and diagram permissions |
 | `.opencode/skills/` | Role skills, `run-research`, the native process skills, and the vendored writing skills |
@@ -286,6 +296,8 @@ docker volume rm opencode-config
 | `docs/migrations/2026-11-20-openspec.md` | OpenSpec adoption for an existing adopter checkout |
 | `docs/migrations/2026-11-21-node-nvm.md` | Node.js, nvm, OpenSpec, and pnpm migration steps for an existing checkout |
 | `docs/migrations/2026-12-07-drafting-store.md` | Rootless base migration: resolve the store root, set `store_path`, and route OpenSpec commands |
+| `docs/diagrams/control-plane-workflow.png` | Rendered control-plane workflow diagram embedded in the README |
+| `docs/diagrams/control-plane-workflow.excalidraw` | Editable Excalidraw source for the control-plane workflow diagram |
 | `NOTICE` | Third-party writing skills and OpenSpec attribution |
 | `scripts/render-excalidraw.sh` | Render `.excalidraw` sources to PNG beside them |
 | `scripts/update-writing-skills.sh` | Refresh or verify the vendored writing skills |

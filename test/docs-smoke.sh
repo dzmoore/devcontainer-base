@@ -185,6 +185,27 @@ else
   fi
 fi
 
+# 1e-bis. The Change tool versions section documents the OpenCode 2.6.x
+#         Linux x64 CPU floor and the rebuild/reload rollout note.
+tool_versions_section="$(awk '
+  $0 == "## Change tool versions" { in_section = 1; next }
+  in_section && /^## / { exit }
+  in_section { print }
+' "$configuration")"
+for needle in 'SSE4.2+POPCNT' 'opencode reload'; do
+  if printf '%s\n' "$tool_versions_section" | grep -qF -- "$needle"; then
+    pass "docs/configuration.md Change tool versions contains $needle"
+  else
+    bad "docs/configuration.md Change tool versions contains $needle (missing in '## Change tool versions')"
+  fi
+done
+if printf '%s\n' "$tool_versions_section" | grep -qiE 'rebuild' &&
+   printf '%s\n' "$tool_versions_section" | grep -qiE 'recreat'; then
+  pass "docs/configuration.md Change tool versions documents rebuild and recreate"
+else
+  bad "docs/configuration.md Change tool versions documents rebuild and recreate"
+fi
+
 # 1f. The base is rootless: its planning root is the configured drafting store
 #     root, not a local openspec/ tree. The control-plane section resolves the
 #     store root and store ID and does not tell the base to run openspec init;
@@ -573,9 +594,17 @@ fi
 #     prose, so each missing marker is a normal FAIL.
 for needle in \
   'opencode-go/glm-5.3-flash' \
-  'opencode-go/deepseek-v4.1-flash'; do
+  'opencode-go/deepseek-v4.1-flash' \
+  'opencode-go/deepseek-v4.1-flash#max' \
+  'opencode-go/kimi-k3.2-flash' \
+  'opencode-go/kimi-k3.2-flash#max' \
+  'design-intelligent' \
+  'implementer-intelligent'; do
   contains "$configuration" "$needle" \
     "docs/configuration.md documents the model split marker: $needle"
+done
+for needle in 'other eight agents' 'Nine agent definitions' 'eight subagents'; do
+  absent "$readme" "$needle" "README.md does not contain old count $needle"
 done
 for needle in \
   'opencode-config' \
@@ -618,6 +647,118 @@ if [ -f "$troubleshooting" ] &&
 else
   bad "docs/troubleshooting.md gives the actionable .drafting ownership fix (missing 'sudo chown -R ... .drafting')"
 fi
+
+# 7h. Task 3.1: the dated tier cost reference under the agent-model section
+#     and the README tier summary, link, and cleaned delegation wording. The
+#     copy-writer owns the prose, so missing markers are normal FAILs.
+model_section="$(awk '
+  $0 == "## Change an agent model" { in_section = 1; next }
+  in_section && /^## / { exit }
+  in_section { print }
+' "$configuration")"
+tier_heading='### Design and implementation model tiers'
+if printf '%s\n' "$model_section" | grep -qxF -- "$tier_heading"; then
+  pass "docs/configuration.md has $tier_heading under Change an agent model"
+else
+  bad "docs/configuration.md has $tier_heading under Change an agent model"
+fi
+tier_section="$(awk -v heading="$tier_heading" '
+  $0 == heading { in_section = 1; next }
+  in_section && (/^## / || /^### /) { exit }
+  in_section { print }
+' "$configuration")"
+tier_flat="$(printf '%s\n' "$tier_section" | tr '\n' ' ' |
+  sed 's/[[:space:]]\+/ /g')"
+for needle in \
+  '2026-12-28' \
+  'user-provided' \
+  'not independently' \
+  'Artificial Analysis' \
+  '44' \
+  '40' \
+  '$1.64' \
+  '$1.17' \
+  '$100' \
+  '$15' \
+  '15%' \
+  '$0.15' \
+  '$0.60' \
+  '$0.003' \
+  '$0.30' \
+  '$1.20' \
+  '$0.006' \
+  'cache write' \
+  'weekdays' \
+  '01:00-04:00' \
+  '06:00-10:00' \
+  'UTC' \
+  'DeepSeek' \
+  'clock' \
+  'quota'; do
+  if printf '%s\n' "$tier_flat" | grep -qiF -- "$needle"; then
+    pass "docs/configuration.md tier section contains $needle"
+  else
+    bad "docs/configuration.md tier section contains $needle (missing in '$tier_heading')"
+  fi
+done
+if printf '%s\n' "$tier_flat" |
+   grep -qiE '\b(not|no)\b[^.]{0,100}\bquota\b|\bquota\b[^.]{0,100}\b(not|no)\b'; then
+  pass "docs/configuration.md tier section says benchmark cost is not a quota draw"
+else
+  bad "docs/configuration.md tier section says benchmark cost is not a quota draw (need 'quota' near 'not'/'not measured')"
+fi
+if printf '%s\n' "$tier_flat" |
+   grep -qiE '\b(not|never|rather than|instead of|regardless of)\b[^.]{0,80}\bclock\b|\bclock\b[^.]{0,80}\b(not|never)\b'; then
+  pass "docs/configuration.md tier section says selection is not clock-based"
+else
+  bad "docs/configuration.md tier section says selection is not clock-based (need 'clock' near not/never/rather than)"
+fi
+if printf '%s\n' "$tier_flat" |
+   grep -qiE '(cache write|cache-write)[^.]{0,120}\b(not|no)\b[^.]{0,40}\b(supplied|provided|given|invented|documented|listed)\b|\b(not|no)\b[^.]{0,40}\b(supplied|provided|given|invented|documented|listed)\b[^.]{0,120}(cache write|cache-write)'; then
+  pass "docs/configuration.md tier section says DeepSeek cache-write price is not supplied"
+else
+  bad "docs/configuration.md tier section says DeepSeek cache-write price is not supplied (need cache write/cache-write near 'not supplied'/'not provided')"
+fi
+
+readme_control_section="$(sed -n '/^### Control plane and agent workflow$/,/^### /p' "$readme")"
+readme_control_flat="$(printf '%s\n' "$readme_control_section" | tr '\n' ' ' |
+  sed 's/[[:space:]]\+/ /g')"
+if printf '%s\n' "$readme_control_flat" | grep -qiF -- 'economical default'; then
+  pass "README control-plane section names the economical default tier"
+else
+  bad "README control-plane section names the economical default tier"
+fi
+if printf '%s\n' "$readme_control_flat" | grep -qiF -- 'economical-only override'; then
+  pass "README control-plane section names the economical-only override"
+else
+  bad "README control-plane section names the economical-only override"
+fi
+if printf '%s\n' "$readme_control_flat" | grep -qiF -- 'high-complexity or high-risk'; then
+  pass "README control-plane section names high-complexity/high-risk escalation"
+else
+  bad "README control-plane section names high-complexity/high-risk escalation"
+fi
+if printf '%s\n' "$readme_control_flat" |
+   grep -qF -- 'docs/configuration.md#design-and-implementation-model-tiers'; then
+  pass "README control-plane section links the dated tier reference"
+else
+  bad "README control-plane section links docs/configuration.md#design-and-implementation-model-tiers"
+fi
+if grep -qF '#max' "$readme"; then
+  bad "README.md does not embed exact #max model selectors"
+else
+  pass "README.md does not embed exact #max model selectors"
+fi
+readme_flat="$(tr '\n' ' ' < "$readme" | sed 's/[[:space:]]\+/ /g')"
+for removed in \
+  'dispatch one `implementer` per task' \
+  '`design` for options'; do
+  if printf '%s\n' "$readme_flat" | grep -qiF -- "$removed"; then
+    bad "README.md drops old unconditional delegation wording: $removed"
+  else
+    pass "README.md drops old unconditional delegation wording: $removed"
+  fi
+done
 
 # 8. Every in-page README anchor and every README link to a docs heading
 #    resolves. This covers the top navigation, the moved configuration anchors
